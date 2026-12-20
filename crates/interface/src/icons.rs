@@ -320,3 +320,61 @@ pub fn draw_page_design_icon(
     }
 }
 
+/// Ícono vectorial de Deshacer (flecha curva hacia la izquierda).
+pub fn draw_undo_icon(painter: &Painter, rect: Rect, color: Color) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    // Punta de flecha izquierda
+    painter.draw_polyline_round(
+        &[
+            (cx - 2.5, cy - 6.0),
+            (cx - 6.5, cy - 2.5),
+            (cx - 2.5, cy + 1.0),
+        ],
+        1.8,
+        color,
+    );
+    // Arco hacia la derecha y abajo
+    painter.draw_polyline_round(
+        &[
+            (cx - 6.0, cy - 2.5),
+            (cx + 2.5, cy - 2.5),
+            (cx + 5.5, cy - 0.5),
+            (cx + 6.0, cy + 2.5),
+            (cx + 4.0, cy + 5.0),
+            (cx + 0.5, cy + 5.5),
+        ],
+        1.8,
+        color,
+    );
+}
+
+/// Ícono vectorial de Rehacer (flecha curva hacia la derecha).
+pub fn draw_redo_icon(painter: &Painter, rect: Rect, color: Color) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    // Punta de flecha derecha
+    painter.draw_polyline_round(
+        &[
+            (cx + 2.5, cy - 6.0),
+            (cx + 6.5, cy - 2.5),
+            (cx + 2.5, cy + 1.0),
+        ],
+        1.8,
+        color,
+    );
+    // Arco hacia la izquierda y abajo
+    painter.draw_polyline_round(
+        &[
+            (cx + 6.0, cy - 2.5),
+            (cx - 2.5, cy - 2.5),
+            (cx - 5.5, cy - 0.5),
+            (cx - 6.0, cy + 2.5),
+            (cx - 4.0, cy + 5.0),
+            (cx - 0.5, cy + 5.5),
+        ],
+        1.8,
+        color,
+    );
+}
+

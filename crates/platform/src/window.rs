@@ -256,6 +256,7 @@ impl WindowState {
         match msg {
             WM_LBUTTONDOWN => {
                 let pe = PointerEvent {
+                    pointer_id: 0,
                     kind: PointerKind::Mouse,
                     phase: PointerPhase::Down,
                     x,
@@ -275,6 +276,7 @@ impl WindowState {
             }
             WM_MOUSEMOVE if self.mouse_drawing => {
                 let pe = PointerEvent {
+                    pointer_id: 0,
                     kind: PointerKind::Mouse,
                     phase: PointerPhase::Move,
                     x,
@@ -293,6 +295,7 @@ impl WindowState {
             WM_LBUTTONUP if self.mouse_drawing => {
                 self.mouse_drawing = false;
                 let pe = PointerEvent {
+                    pointer_id: 0,
                     kind: PointerKind::Mouse,
                     phase: PointerPhase::Up,
                     x,
@@ -345,18 +348,20 @@ impl WindowState {
             return PointerResult::Consumed;
         }
 
-        if event.kind == PointerKind::Pen {
+        if event.kind == PointerKind::Pen || event.kind == PointerKind::Touch {
             let res = self.handler.on_pointer(event);
             if res == PointerResult::Consumed {
                 unsafe {
-                    match event.phase {
-                        PointerPhase::Down => {
-                            let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
+                    if event.kind == PointerKind::Pen {
+                        match event.phase {
+                            PointerPhase::Down => {
+                                let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
+                            }
+                            PointerPhase::Up => {
+                                let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
+                            }
+                            PointerPhase::Move => {}
                         }
-                        PointerPhase::Up => {
-                            let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
-                        }
-                        PointerPhase::Move => {}
                     }
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }

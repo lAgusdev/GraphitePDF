@@ -1,5 +1,6 @@
 mod color_picker;
 mod export_modal;
+mod i18n;
 mod icons;
 mod template_modal;
 mod theme;

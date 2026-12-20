@@ -14,17 +14,19 @@ use graphite_core::{
 };
 use pdf::Document as PdfDocument;
 use platform::{
-    Color, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerPhase, PointerResult, Rect,
-    TextAlign,
+    Color, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerKind, PointerPhase,
+    PointerResult, Rect, TextAlign,
 };
 
 use crate::{
     color_picker::{ColorPickerAction, ColorPickerModal},
     export_modal::{ExportModal, ExportModalAction},
+    i18n::Lang,
     icons::{
         draw_export_icon, draw_home_icon, draw_import_icon, draw_page_design_icon,
-        draw_pen_style_icon, draw_scribble_icon, draw_shape_icon, draw_snap_shape_icon,
-        draw_soft_shadow, draw_straighten_icon, draw_theme_icon, draw_tool_icon,
+        draw_pen_style_icon, draw_redo_icon, draw_scribble_icon, draw_shape_icon,
+        draw_snap_shape_icon, draw_soft_shadow, draw_straighten_icon, draw_theme_icon,
+        draw_tool_icon, draw_undo_icon,
     },
     template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_line_color},
     theme::Theme,
@@ -245,14 +247,20 @@ impl NotebookTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverTarget {
     Logo,
+    TabScrollLeft,
+    TabScrollRight,
     Tab(usize),
     TabClose(usize),
     NewTabBtn,
+    ExportPdfBtn,
     SaveBtn,
     PresentBtn,
+    LangToggle,
     DefaultTemplateBtn,
     ThemeToggle,
     Tool(Tool),
+    UndoBtn,
+    RedoBtn,
     Color(usize),
     ColorDelete(usize),
     CustomColorBtn,
@@ -343,6 +351,7 @@ const ALL_SHAPES: [ShapeKind; 4] = [
 
 pub struct UiState {
     pub theme: Theme,
+    pub lang: Lang,
     pub screen: Screen,
     pub presentation_mode: bool,
     pub tabs: Vec<NotebookTab>,
@@ -373,11 +382,16 @@ pub struct UiState {
     creating_folder: bool,
     new_folder_name: String,
     home_drag: Option<HomeDrag>,
+    touch_points: Vec<(u32, f32, f32)>,
+    touch_tap_start: Option<Instant>,
+    touch_max_fingers: usize,
+    touch_moved_far: bool,
     last_click: Option<(Instant, HoverTarget)>,
     left_anim: f32,
     right_anim: f32,
     picker_anim: f32,
     next_notebook_num: usize,
+    tab_scroll_start: usize,
     pending_open_paths: Vec<PathBuf>,
     status_hint: Option<String>,
     hover: Option<HoverTarget>,
@@ -395,6 +409,31 @@ impl UiState {
             0xF59E0B, // Ámbar
         ];
         let library = LibraryStore::open_default();
+        let lang = library
+            .as_ref()
+            .and_then(|l| l.get_pref("ui_lang"))
+            .and_then(|c| Lang::from_code(&c))
+            .unwrap_or_else(|| {
+                if platform::system_prefers_spanish() {
+                    Lang::Es
+                } else {
+                    Lang::En
+                }
+            });
+        let prefer_dark = library
+            .as_ref()
+            .and_then(|l| l.get_pref("ui_theme"))
+            .map(|v| v != "light")
+            .unwrap_or_else(platform::system_prefers_dark_theme);
+        let theme = if prefer_dark {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        let mut initial_presets = initial_presets;
+        let base_ink = if prefer_dark { 0xF4F4F5 } else { 0x18181B };
+        initial_presets[0] = base_ink;
+
         let default_template = library
             .as_ref()
             .and_then(|l| l.get_pref("default_page_template"))
@@ -413,12 +452,14 @@ impl UiState {
             .map(|l| l.list_recents(None))
             .unwrap_or_default();
 
+        let first_title = lang.tr("Cuaderno 1", "Notebook 1").to_string();
         Self {
-            theme: Theme::dark(),
+            theme,
+            lang,
             screen: Screen::Notebook(0),
             presentation_mode: false,
             tabs: vec![NotebookTab::blank(
-                "Cuaderno 1".to_string(),
+                first_title,
                 1,
                 default_template,
                 default_paper,
@@ -435,7 +476,7 @@ impl UiState {
             scribble_erase_enabled: true,
             auto_shape_snap_enabled: true,
             preset_colors: initial_presets,
-            active_color_hex: 0xF4F4F5,
+            active_color_hex: base_ink,
             color_picker: ColorPickerModal::new(0xA855F7),
             export_modal: ExportModal::new(),
             template_modal: TemplateModal::new(default_template, default_paper),
@@ -450,11 +491,16 @@ impl UiState {
             creating_folder: false,
             new_folder_name: String::new(),
             home_drag: None,
+            touch_points: Vec::new(),
+            touch_tap_start: None,
+            touch_max_fingers: 0,
+            touch_moved_far: false,
             last_click: None,
             left_anim: 1.0,
             right_anim: 1.0,
             picker_anim: 0.0,
             next_notebook_num: 2,
+            tab_scroll_start: 0,
             pending_open_paths: Vec::new(),
             status_hint: None,
             hover: None,
@@ -513,20 +559,21 @@ impl UiState {
     }
 
     fn dynamic_tool_label(&self, tool: Tool) -> &'static str {
+        let l = self.lang;
         match tool {
-            Tool::Select => "Selector",
+            Tool::Select => l.tr("Selector", "Select"),
             Tool::Pen => match self.active_pen_style {
-                PenStyle::Pen => "Lápiz",
-                PenStyle::Brush => "Pincel",
-                PenStyle::Highlighter => "Resaltar",
+                PenStyle::Pen => l.tr("Lápiz", "Pen"),
+                PenStyle::Brush => l.tr("Pincel", "Brush"),
+                PenStyle::Highlighter => l.tr("Resaltar", "Highlight"),
             },
-            Tool::Eraser => "Borrador",
-            Tool::Text => "Texto",
+            Tool::Eraser => l.tr("Borrador", "Eraser"),
+            Tool::Text => l.tr("Texto", "Text"),
             Tool::Shapes => match self.active_shape {
-                ShapeKind::Line => "Línea",
-                ShapeKind::Arrow => "Flecha",
-                ShapeKind::Rect => "Cuadro",
-                ShapeKind::Circle => "Círculo",
+                ShapeKind::Line => l.tr("Línea", "Line"),
+                ShapeKind::Arrow => l.tr("Flecha", "Arrow"),
+                ShapeKind::Rect => l.tr("Cuadro", "Rect"),
+                ShapeKind::Circle => l.tr("Círculo", "Circle"),
             },
         }
     }
@@ -632,7 +679,9 @@ impl UiState {
         );
         tab.folder_id = self.selected_folder;
         self.tabs.push(tab);
-        self.screen = Screen::Notebook(self.tabs.len() - 1);
+        let new_idx = self.tabs.len() - 1;
+        self.screen = Screen::Notebook(new_idx);
+        self.ensure_tab_visible(new_idx);
         self.status_hint = None;
     }
 
@@ -714,6 +763,37 @@ impl UiState {
             return;
         };
         self.open_pdf_path(&path);
+    }
+
+    fn export_current_pdf(&mut self) -> bool {
+        let Screen::Notebook(idx) = self.screen else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
+        };
+        tab.text_boxes.finish_editing();
+        let title = tab.title.clone();
+        let Some(out_path) = platform::save_pdf_file(&title) else {
+            return false;
+        };
+        let snap = tab.to_snapshot();
+        match pdf::export_notebook_to_pdf(&out_path, &snap) {
+            Ok(()) => {
+                self.status_hint = Some(
+                    self.lang
+                        .tr("PDF exportado correctamente", "PDF exported successfully")
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                self.status_hint = Some(format!(
+                    "{}: {err}",
+                    self.lang.tr("Error al exportar PDF", "PDF export error")
+                ));
+            }
+        }
+        true
     }
 
     fn save_current_notebook(&mut self) -> bool {
@@ -1152,6 +1232,13 @@ impl UiState {
     }
 
     fn is_over_ui(&self, _tab_idx: usize, x: f32, y: f32) -> bool {
+        if self.pending_close.is_some()
+            || self.rename_dialog.is_some()
+            || self.template_modal.open
+            || self.export_modal.open
+        {
+            return true;
+        }
         if self.presentation_mode {
             return self.present_bar_rect().contains(x, y);
         }
@@ -1180,11 +1267,117 @@ impl UiState {
         }
     }
 
-    /// Procesa entrada de lápiz Windows Ink (con presión) o mouse sobre el lienzo.
+    /// Procesa entrada de lápiz Windows Ink (con presión), gestos táctiles (1 dedo pan / 2 dedos pinch-zoom) o mouse.
     pub fn on_pointer(&mut self, event: PointerEvent) -> PointerResult {
         let Screen::Notebook(tab_idx) = self.screen else {
+            self.touch_points.clear();
             return PointerResult::Ignored;
         };
+
+        // Gestos táctiles nativos (PT_TOUCH): 1 dedo desplaza, 2 dedos pinch-to-zoom + pan,
+        // tap rápido de 2 dedos = Deshacer, tap rápido de 3 dedos = Rehacer (estilo Noteastic)
+        if event.kind == PointerKind::Touch {
+            match event.phase {
+                PointerPhase::Down => {
+                    if self.is_over_ui(tab_idx, event.x, event.y) {
+                        return PointerResult::Ignored;
+                    }
+                    if self.touch_points.is_empty() {
+                        self.touch_tap_start = Some(Instant::now());
+                        self.touch_max_fingers = 0;
+                        self.touch_moved_far = false;
+                    }
+                    self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
+                    self.touch_points.push((event.pointer_id, event.x, event.y));
+                    self.touch_max_fingers = self.touch_max_fingers.max(self.touch_points.len());
+                    return PointerResult::Consumed;
+                }
+                PointerPhase::Move => {
+                    if self.touch_points.is_empty() {
+                        return PointerResult::Ignored;
+                    }
+                    let prev_pts = self.touch_points.clone();
+                    if let Some(slot) = self
+                        .touch_points
+                        .iter_mut()
+                        .find(|(id, _, _)| *id == event.pointer_id)
+                    {
+                        if (event.x - slot.1).hypot(event.y - slot.2) > 4.0 {
+                            self.touch_moved_far = true;
+                        }
+                        slot.1 = event.x;
+                        slot.2 = event.y;
+                    } else {
+                        return PointerResult::Ignored;
+                    }
+
+                    if prev_pts.len() >= 2 && self.touch_points.len() >= 2 {
+                        let (_, ax0, ay0) = prev_pts[0];
+                        let (_, bx0, by0) = prev_pts[1];
+                        let (_, ax1, ay1) = self.touch_points[0];
+                        let (_, bx1, by1) = self.touch_points[1];
+                        let d0 = ((bx0 - ax0).hypot(by0 - ay0)).max(1.0);
+                        let d1 = ((bx1 - ax1).hypot(by1 - ay1)).max(1.0);
+                        let mx0 = (ax0 + bx0) * 0.5;
+                        let my0 = (ay0 + by0) * 0.5;
+                        let mx1 = (ax1 + bx1) * 0.5;
+                        let my1 = (ay1 + by1) * 0.5;
+
+                        if (d1 - d0).abs() > 3.0 || (mx1 - mx0).hypot(my1 - my0) > 3.0 {
+                            self.touch_moved_far = true;
+                        }
+                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                            let ratio = (d1 / d0).clamp(0.85, 1.15);
+                            tab.zoom = (tab.zoom * ratio).clamp(0.5, 3.0);
+                            tab.scroll_x -= mx1 - mx0;
+                            tab.scroll_y -= my1 - my0;
+                        }
+                        self.clamp_tab_scroll(tab_idx);
+                    } else if prev_pts.len() == 1 && self.touch_points.len() == 1 {
+                        let dx = self.touch_points[0].1 - prev_pts[0].1;
+                        let dy = self.touch_points[0].2 - prev_pts[0].2;
+                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                            tab.scroll_x -= dx;
+                            tab.scroll_y -= dy;
+                        }
+                        self.clamp_tab_scroll(tab_idx);
+                    }
+                    return PointerResult::Consumed;
+                }
+                PointerPhase::Up => {
+                    let had = self.touch_points.iter().any(|(id, _, _)| *id == event.pointer_id);
+                    self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
+                    if self.touch_points.is_empty() {
+                        if !self.touch_moved_far
+                            && let Some(t0) = self.touch_tap_start.take()
+                            && t0.elapsed().as_millis() < 320
+                        {
+                            if self.touch_max_fingers == 2 {
+                                if let Some(tab) = self.tabs.get_mut(tab_idx)
+                                    && tab.undo()
+                                {
+                                    self.autosave_tab(tab_idx);
+                                }
+                            } else if self.touch_max_fingers == 3 {
+                                if let Some(tab) = self.tabs.get_mut(tab_idx)
+                                    && tab.redo()
+                                {
+                                    self.autosave_tab(tab_idx);
+                                }
+                            }
+                        }
+                        self.touch_tap_start = None;
+                        self.touch_max_fingers = 0;
+                        self.touch_moved_far = false;
+                    }
+                    return if had {
+                        PointerResult::Consumed
+                    } else {
+                        PointerResult::Ignored
+                    };
+                }
+            }
+        }
 
         let using_eraser = event.is_eraser || self.active_tool == Tool::Eraser;
         let using_pen = !using_eraser && self.active_tool == Tool::Pen;
@@ -1540,21 +1733,100 @@ impl UiState {
         ((len as f32) * 7.6 + 52.0).clamp(164.0, 236.0)
     }
 
-    fn tab_rect(&self, idx: usize) -> Rect {
-        let mut x = 94.0;
-        for i in 0..idx {
-            x += self.tab_width(i) + 6.0;
-        }
-        Rect {
-            x,
-            y: 5.0,
-            w: self.tab_width(idx),
-            h: 30.0,
+    fn show_export_pdf_btn(&self) -> bool {
+        matches!(self.screen, Screen::Notebook(_)) && !self.active_tab_is_pdf()
+    }
+
+    fn right_controls_left_x(&self) -> f32 {
+        match self.screen {
+            Screen::Home => self.lang_rect().x,
+            Screen::Notebook(_) => {
+                if self.show_export_pdf_btn() {
+                    self.export_pdf_btn_rect().x
+                } else {
+                    self.save_btn_rect().x
+                }
+            }
         }
     }
 
-    fn tab_close_rect(&self, idx: usize) -> Rect {
-        let t = self.tab_rect(idx);
+    /// Calcula qué pestañas caben en la barra superior, si hay overflow y los rects exactos.
+    /// Devuelve `(overflows, vec_de_(tab_idx, rect), right_edge_despues_de_tabs)`.
+    fn visible_tab_slots(&self) -> (bool, Vec<(usize, Rect)>, f32) {
+        let start_x = 94.0;
+        let right_limit = (self.right_controls_left_x() - 10.0).max(start_x + 120.0);
+
+        let total_w: f32 = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| self.tab_width(i) + 6.0)
+            .sum();
+
+        // Si todas caben junto al botón '+', no mostramos flechas
+        if start_x + total_w + 28.0 <= right_limit {
+            let mut x = start_x;
+            let mut out = Vec::with_capacity(self.tabs.len());
+            for i in 0..self.tabs.len() {
+                let w = self.tab_width(i);
+                out.push((i, Rect { x, y: 5.0, w, h: 30.0 }));
+                x += w + 6.0;
+            }
+            return (false, out, x);
+        }
+
+        // Con overflow: reservamos ‹ (24+4) a la izquierda y › (24+4) + '+' (28) a la derecha
+        let tabs_left = start_x + 28.0;
+        let tabs_max_x = (right_limit - 58.0).max(tabs_left + 80.0);
+        let first = self
+            .tab_scroll_start
+            .min(self.tabs.len().saturating_sub(1));
+
+        let mut x = tabs_left;
+        let mut out = Vec::new();
+        for i in first..self.tabs.len() {
+            let w = self.tab_width(i);
+            if !out.is_empty() && x + w > tabs_max_x {
+                break;
+            }
+            let clamped_w = w.min((tabs_max_x - x).max(80.0));
+            out.push((i, Rect { x, y: 5.0, w: clamped_w, h: 30.0 }));
+            x += clamped_w + 6.0;
+        }
+        (true, out, x)
+    }
+
+    fn tab_scroll_left_rect(&self) -> Rect {
+        Rect { x: 94.0, y: 6.0, w: 24.0, h: 28.0 }
+    }
+
+    fn tab_scroll_right_rect(&self) -> Rect {
+        let (_, _, end_x) = self.visible_tab_slots();
+        Rect { x: end_x, y: 6.0, w: 24.0, h: 28.0 }
+    }
+
+    fn ensure_tab_visible(&mut self, idx: usize) {
+        if self.tabs.is_empty() {
+            self.tab_scroll_start = 0;
+            return;
+        }
+        if idx < self.tab_scroll_start {
+            self.tab_scroll_start = idx;
+            return;
+        }
+        loop {
+            let (overflows, slots, _) = self.visible_tab_slots();
+            if !overflows || slots.iter().any(|(i, _)| *i == idx) {
+                break;
+            }
+            if self.tab_scroll_start + 1 >= self.tabs.len() {
+                break;
+            }
+            self.tab_scroll_start += 1;
+        }
+    }
+
+    fn tab_close_rect_for(t: Rect) -> Rect {
         Rect {
             x: t.x + t.w - 24.0,
             y: t.y + 5.0,
@@ -1564,14 +1836,22 @@ impl UiState {
     }
 
     fn new_tab_rect(&self) -> Rect {
-        let mut x = 94.0;
-        for i in 0..self.tabs.len() {
-            x += self.tab_width(i) + 6.0;
-        }
+        let (overflows, _, end_x) = self.visible_tab_slots();
+        let x = if overflows { end_x + 28.0 } else { end_x };
         Rect {
             x,
             y: 6.0,
             w: 28.0,
+            h: 28.0,
+        }
+    }
+
+    fn export_pdf_btn_rect(&self) -> Rect {
+        let save_r = self.save_btn_rect();
+        Rect {
+            x: (save_r.x - 102.0).max(200.0),
+            y: 6.0,
+            w: 94.0,
             h: 28.0,
         }
     }
@@ -1599,6 +1879,15 @@ impl UiState {
         }
     }
 
+    fn lang_rect(&self) -> Rect {
+        Rect {
+            x: (self.last_width - 270.0).max(200.0),
+            y: 6.0,
+            w: 38.0,
+            h: 28.0,
+        }
+    }
+
     fn default_template_rect(&self) -> Rect {
         Rect {
             x: (self.last_width - 224.0).max(200.0),
@@ -1617,10 +1906,10 @@ impl UiState {
         }
     }
 
-    // --- Layout de la isla flotante (pill) centrada: 5 botones de ancho uniforme con contenido centrado ---
+    // --- Layout de la isla flotante (pill) centrada: 5 herramientas + separador + Deshacer / Rehacer ---
 
     fn pill_rect(&self) -> Rect {
-        let pill_w = 584.0;
+        let pill_w = 672.0;
         Rect {
             x: ((self.last_width - pill_w) / 2.0).max(16.0),
             y: STRIP_H + 14.0,
@@ -1635,6 +1924,26 @@ impl UiState {
             x: pill.x + 10.0 + (idx as f32) * 114.0,
             y: pill.y + 6.0,
             w: 108.0,
+            h: 38.0,
+        }
+    }
+
+    fn undo_btn_rect(&self) -> Rect {
+        let pill = self.pill_rect();
+        Rect {
+            x: pill.x + 586.0,
+            y: pill.y + 6.0,
+            w: 36.0,
+            h: 38.0,
+        }
+    }
+
+    fn redo_btn_rect(&self) -> Rect {
+        let pill = self.pill_rect();
+        Rect {
+            x: pill.x + 626.0,
+            y: pill.y + 6.0,
+            w: 36.0,
             h: 38.0,
         }
     }
@@ -1991,16 +2300,26 @@ impl UiState {
         if self.logo_rect().contains(x, y) {
             return Some(HoverTarget::Logo);
         }
-        for i in 0..self.tabs.len() {
-            if self.tab_close_rect(i).contains(x, y) {
+        let (overflows, slots, _) = self.visible_tab_slots();
+        if overflows && self.tab_scroll_left_rect().contains(x, y) {
+            return Some(HoverTarget::TabScrollLeft);
+        }
+        for (i, r) in slots {
+            if Self::tab_close_rect_for(r).contains(x, y) {
                 return Some(HoverTarget::TabClose(i));
             }
-            if self.tab_rect(i).contains(x, y) {
+            if r.contains(x, y) {
                 return Some(HoverTarget::Tab(i));
             }
         }
+        if overflows && self.tab_scroll_right_rect().contains(x, y) {
+            return Some(HoverTarget::TabScrollRight);
+        }
         if self.new_tab_rect().contains(x, y) {
             return Some(HoverTarget::NewTabBtn);
+        }
+        if self.show_export_pdf_btn() && self.export_pdf_btn_rect().contains(x, y) {
+            return Some(HoverTarget::ExportPdfBtn);
         }
         if matches!(self.screen, Screen::Notebook(_)) && self.save_btn_rect().contains(x, y) {
             return Some(HoverTarget::SaveBtn);
@@ -2008,7 +2327,10 @@ impl UiState {
         if self.active_tab_is_pdf() && self.present_btn_rect().contains(x, y) {
             return Some(HoverTarget::PresentBtn);
         }
-        // Botones de Hoja predeterminada y Claro / Oscuro ÚNICAMENTE en la pantalla de Inicio
+        // Botones de Idioma, Hoja predeterminada y Claro / Oscuro ÚNICAMENTE en la pantalla de Inicio
+        if self.screen == Screen::Home && self.lang_rect().contains(x, y) {
+            return Some(HoverTarget::LangToggle);
+        }
         if self.screen == Screen::Home && self.default_template_rect().contains(x, y) {
             return Some(HoverTarget::DefaultTemplateBtn);
         }
@@ -2085,6 +2407,12 @@ impl UiState {
                     if self.tool_rect(i).contains(x, y) {
                         return Some(HoverTarget::Tool(tool));
                     }
+                }
+                if self.undo_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::UndoBtn);
+                }
+                if self.redo_btn_rect().contains(x, y) {
+                    return Some(HoverTarget::RedoBtn);
                 }
                 if self.show_right_colors() {
                     for i in 0..self.preset_colors.len() {
@@ -2388,6 +2716,7 @@ impl UiState {
                         ColorPickerAction::None => false,
                     }
                 }
+                Some(HoverTarget::ExportPdfBtn) => self.export_current_pdf(),
                 Some(HoverTarget::SaveBtn) => self.save_current_notebook(),
                 Some(HoverTarget::PresentBtn) | Some(HoverTarget::PresentExit) => {
                     self.toggle_presentation_mode()
@@ -2407,6 +2736,22 @@ impl UiState {
                         Tool::Eraser
                     };
                     true
+                }
+                Some(HoverTarget::TabScrollLeft) => {
+                    if self.tab_scroll_start > 0 {
+                        self.tab_scroll_start -= 1;
+                        return true;
+                    }
+                    false
+                }
+                Some(HoverTarget::TabScrollRight) => {
+                    let (_, slots, _) = self.visible_tab_slots();
+                    let last_visible = slots.last().map(|(i, _)| *i).unwrap_or(0);
+                    if last_visible + 1 < self.tabs.len() {
+                        self.tab_scroll_start += 1;
+                        return true;
+                    }
+                    false
                 }
                 Some(HoverTarget::Logo) => {
                     self.screen = Screen::Home;
@@ -2569,6 +2914,13 @@ impl UiState {
                     }
                     false
                 }
+                Some(HoverTarget::LangToggle) => {
+                    self.lang = self.lang.toggle();
+                    if let Some(lib) = &self.library {
+                        lib.set_pref("ui_lang", self.lang.code());
+                    }
+                    true
+                }
                 Some(HoverTarget::DefaultTemplateBtn) => {
                     self.template_modal
                         .open_with(self.default_template, self.default_paper);
@@ -2582,6 +2934,9 @@ impl UiState {
                     } else {
                         Theme::dark()
                     };
+                    if let Some(lib) = &self.library {
+                        lib.set_pref("ui_theme", if self.theme.is_dark { "dark" } else { "light" });
+                    }
                     // Ajusta el primer color predeterminado (tinta base) según el tema
                     if let Some(first) = self.preset_colors.first_mut() {
                         if was_dark && *first == 0xF4F4F5 {
@@ -2616,6 +2971,28 @@ impl UiState {
                         self.right_anim = 0.0;
                     }
                     true
+                }
+                Some(HoverTarget::UndoBtn) => {
+                    if let Screen::Notebook(idx) = self.screen
+                        && let Some(tab) = self.tabs.get_mut(idx)
+                        && tab.undo()
+                    {
+                        self.autosave_tab(idx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Some(HoverTarget::RedoBtn) => {
+                    if let Screen::Notebook(idx) = self.screen
+                        && let Some(tab) = self.tabs.get_mut(idx)
+                        && tab.redo()
+                    {
+                        self.autosave_tab(idx);
+                        true
+                    } else {
+                        false
+                    }
                 }
                 Some(HoverTarget::Color(idx)) => {
                     if let Some(&hex) = self.preset_colors.get(idx) {
@@ -3477,8 +3854,9 @@ impl UiState {
         if !painter.draw_app_logo(logo_icon_rect) {
             painter.draw_text("G", logo_icon_rect, 13.0, true, TextAlign::Center, logo_fg);
         }
+        let l = self.lang;
         painter.draw_text(
-            "Inicio",
+            l.tr("Inicio", "Home"),
             Rect { x: logo.x + 32.0, y: logo.y, w: logo.w - 38.0, h: logo.h },
             12.5,
             true,
@@ -3486,9 +3864,27 @@ impl UiState {
             logo_fg,
         );
 
-        // 2. Pestañas de cuadernos abiertos (ancho dinámico + puntos suspensivos `…` si supera el tope)
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let r = self.tab_rect(i);
+        // 2. Pestañas de cuadernos abiertos (deslizantes con flechas ‹ › cuando superan el ancho)
+        let (overflows, slots, _) = self.visible_tab_slots();
+        if overflows {
+            let lr = self.tab_scroll_left_rect();
+            let can_left = self.tab_scroll_start > 0;
+            if can_left && self.hover == Some(HoverTarget::TabScrollLeft) {
+                painter.fill_rounded_rect(lr, 7.0, t.btn_hover);
+            }
+            painter.draw_text(
+                "‹",
+                lr,
+                16.0,
+                can_left,
+                TextAlign::Center,
+                if can_left { t.text_primary } else { t.separator },
+            );
+        }
+
+        let last_visible_idx = slots.last().map(|(i, _)| *i).unwrap_or(0);
+        for (i, r) in slots {
+            let tab = &self.tabs[i];
             let is_active = self.screen == Screen::Notebook(i);
             let is_hover = self.hover == Some(HoverTarget::Tab(i))
                 || self.hover == Some(HoverTarget::TabClose(i));
@@ -3503,7 +3899,7 @@ impl UiState {
             let title_rect = Rect {
                 x: r.x + 12.0,
                 y: r.y,
-                w: r.w - 38.0,
+                w: (r.w - 38.0).max(24.0),
                 h: r.h,
             };
             let fg = if is_active {
@@ -3516,16 +3912,31 @@ impl UiState {
             } else {
                 tab.title.clone()
             };
-            let max_chars = ((title_rect.w / 7.4).floor() as usize).max(8);
+            let max_chars = ((title_rect.w / 7.4).floor() as usize).max(6);
             let tab_label = truncate_ellipsis(&raw_label, max_chars);
             painter.draw_text(&tab_label, title_rect, 12.5, is_active, TextAlign::Left, fg);
 
-            // Botón cerrar "×" dentro de la pestaña
-            let cr = self.tab_close_rect(i);
+            let cr = Self::tab_close_rect_for(r);
             if self.hover == Some(HoverTarget::TabClose(i)) {
                 painter.fill_rounded_rect(cr, 5.0, t.btn_hover);
             }
             painter.draw_text("×", cr, 14.0, false, TextAlign::Center, t.text_muted);
+        }
+
+        if overflows {
+            let rr = self.tab_scroll_right_rect();
+            let can_right = last_visible_idx + 1 < self.tabs.len();
+            if can_right && self.hover == Some(HoverTarget::TabScrollRight) {
+                painter.fill_rounded_rect(rr, 7.0, t.btn_hover);
+            }
+            painter.draw_text(
+                "›",
+                rr,
+                16.0,
+                can_right,
+                TextAlign::Center,
+                if can_right { t.text_primary } else { t.separator },
+            );
         }
 
         // 3. Botón "+" para abrir una nueva pestaña
@@ -3534,6 +3945,26 @@ impl UiState {
             painter.fill_rounded_rect(nr, 7.0, t.btn_hover);
         }
         painter.draw_text("+", nr, 16.0, false, TextAlign::Center, t.text_muted);
+
+        // 3.3 Botón "Exportar PDF" únicamente en cuadernos propios (no cuando ya estamos viendo un PDF)
+        if self.show_export_pdf_btn() {
+            let er = self.export_pdf_btn_rect();
+            let er_bg = if self.hover == Some(HoverTarget::ExportPdfBtn) {
+                t.btn_hover
+            } else {
+                t.pill_bg
+            };
+            painter.fill_rounded_rect(er, 8.0, er_bg);
+            painter.stroke_rounded_rect(er, 8.0, t.border, 1.0);
+            painter.draw_text(
+                l.tr("Exportar PDF", "Export PDF"),
+                er,
+                11.5,
+                false,
+                TextAlign::Center,
+                t.text_primary,
+            );
+        }
 
         // 3.4 Botón "Guardar" / "Guardado" cuando estamos en un cuaderno o PDF
         if let Screen::Notebook(idx) = self.screen
@@ -3547,11 +3978,11 @@ impl UiState {
             };
             let sr_border = if tab.dirty { t.accent } else { t.border };
             let (sr_label, sr_fg) = if tab.dirty {
-                ("• Guardar", t.text_primary)
+                (l.tr("• Guardar", "• Save"), t.text_primary)
             } else if tab.file_path.is_some() {
-                ("Guardado", t.text_muted)
+                (l.tr("Guardado", "Saved"), t.text_muted)
             } else {
-                ("Guardar", t.text_primary)
+                (l.tr("Guardar", "Save"), t.text_primary)
             };
             painter.fill_rounded_rect(sr, 8.0, sr_bg);
             painter.stroke_rounded_rect(sr, 8.0, sr_border, 1.0);
@@ -3568,11 +3999,28 @@ impl UiState {
             };
             painter.fill_rounded_rect(pr, 8.0, pr_bg);
             painter.stroke_rounded_rect(pr, 8.0, t.border, 1.0);
-            painter.draw_text("▶ Presentar", pr, 11.5, false, TextAlign::Center, t.text_primary);
+            painter.draw_text(
+                l.tr("▶ Presentar", "▶ Present"),
+                pr,
+                11.5,
+                false,
+                TextAlign::Center,
+                t.text_primary,
+            );
         }
 
-        // 4. Botones Hoja predeterminada + Tema Claro / Oscuro ÚNICAMENTE en la pantalla de Inicio
+        // 4. Botones Idioma (ES/EN) + Editar diseño + Tema Claro/Oscuro ÚNICAMENTE en la pantalla de Inicio
         if self.screen == Screen::Home {
+            let lr = self.lang_rect();
+            let lr_bg = if self.hover == Some(HoverTarget::LangToggle) {
+                t.btn_hover
+            } else {
+                t.pill_bg
+            };
+            painter.fill_rounded_rect(lr, 8.0, lr_bg);
+            painter.stroke_rounded_rect(lr, 8.0, t.border, 1.0);
+            painter.draw_text(l.badge(), lr, 11.5, true, TextAlign::Center, t.text_primary);
+
             let dtr = self.default_template_rect();
             let dtr_bg = if self.hover == Some(HoverTarget::DefaultTemplateBtn) {
                 t.btn_hover
@@ -3589,7 +4037,7 @@ impl UiState {
                 self.default_paper == PagePaper::Light,
             );
             painter.draw_text(
-                "Editar diseño",
+                l.tr("Editar diseño", "Page design"),
                 Rect { x: dtr.x + 28.0, y: dtr.y, w: dtr.w - 34.0, h: dtr.h },
                 11.5,
                 false,
@@ -3611,7 +4059,11 @@ impl UiState {
                 Rect { x: tr.x + 5.0, y: tr.y + 4.0, w: 20.0, h: 20.0 },
                 t.text_primary,
             );
-            let theme_label = if t.is_dark { "Claro" } else { "Oscuro" };
+            let theme_label = if t.is_dark {
+                l.tr("Claro", "Light")
+            } else {
+                l.tr("Oscuro", "Dark")
+            };
             painter.draw_text(
                 theme_label,
                 Rect { x: tr.x + 26.0, y: tr.y, w: tr.w - 30.0, h: tr.h },
@@ -3730,6 +4182,35 @@ impl UiState {
                 fg,
             );
         }
+
+        // Separador + botones Deshacer y Rehacer dentro de la pill principal
+        painter.fill_rounded_rect(
+            Rect { x: pill.x + 579.0, y: pill.y + 12.0, w: 1.0, h: 26.0 },
+            0.0,
+            t.separator,
+        );
+        let can_undo = tab.is_some_and(|tb| tb.current_rev > 0);
+        let can_redo = tab.is_some_and(|tb| tb.current_rev < tb.max_rev);
+
+        let ur = self.undo_btn_rect();
+        if can_undo && self.hover == Some(HoverTarget::UndoBtn) {
+            painter.fill_rounded_rect(ur, 18.0, t.btn_hover);
+        }
+        draw_undo_icon(
+            painter,
+            ur,
+            if can_undo { t.text_primary } else { t.separator },
+        );
+
+        let rr = self.redo_btn_rect();
+        if can_redo && self.hover == Some(HoverTarget::RedoBtn) {
+            painter.fill_rounded_rect(rr, 18.0, t.btn_hover);
+        }
+        draw_redo_icon(
+            painter,
+            rr,
+            if can_redo { t.text_primary } else { t.separator },
+        );
 
         // 3. Panel lateral IZQUIERDO ultra-compacto solo íconos con animación simétrica de entrada y salida
         if self.show_left_panel() || self.left_anim > 0.01 {
@@ -4096,13 +4577,27 @@ impl UiState {
             if self.hover == Some(HoverTarget::FitWidth) {
                 painter.fill_rounded_rect(fw_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("Ancho", fw_r, 11.5, false, TextAlign::Center, t.text_primary);
+            painter.draw_text(
+                self.lang.tr("Ancho", "Width"),
+                fw_r,
+                11.5,
+                false,
+                TextAlign::Center,
+                t.text_primary,
+            );
 
             let fh_r = self.nav_fit_height_rect();
             if self.hover == Some(HoverTarget::FitHeight) {
                 painter.fill_rounded_rect(fh_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("Alto", fh_r, 11.5, false, TextAlign::Center, t.text_primary);
+            painter.draw_text(
+                self.lang.tr("Alto", "Height"),
+                fh_r,
+                11.5,
+                false,
+                TextAlign::Center,
+                t.text_primary,
+            );
         }
     }
 
@@ -4210,7 +4705,10 @@ impl UiState {
             t.text_primary,
         );
         painter.draw_text(
-            "Arrastrá cuadernos o carpetas para organizar · clic derecho para renombrar",
+            self.lang.tr(
+                "Arrastrá cuadernos o carpetas para organizar · clic derecho o ✎ para renombrar",
+                "Drag notebooks or folders to organize · right-click or ✎ to rename",
+            ),
             Rect { x: ox, y: 112.0, w: 700.0, h: 22.0 },
             13.0,
             false,
@@ -4234,8 +4732,9 @@ impl UiState {
             Rect { x: new_card.x + 14.0, y: new_card.y + 16.0, w: 22.0, h: 24.0 },
             t.accent,
         );
+        let l = self.lang;
         painter.draw_text(
-            "Nuevo cuaderno",
+            l.tr("Nuevo cuaderno", "New notebook"),
             Rect { x: new_card.x + 42.0, y: new_card.y + 16.0, w: new_card.w - 54.0, h: 24.0 },
             14.5,
             true,
@@ -4243,9 +4742,9 @@ impl UiState {
             t.text_primary,
         );
         let new_sub = if let Some(fname) = self.selected_folder_name() {
-            format!("En: {}", truncate_ellipsis(&fname, 20))
+            format!("{}: {}", l.tr("En", "In"), truncate_ellipsis(&fname, 20))
         } else {
-            "Hoja A4 en nueva pestaña".to_string()
+            l.tr("Hoja A4 en nueva pestaña", "A4 sheet in new tab").to_string()
         };
         painter.draw_text(
             &new_sub,
@@ -4273,7 +4772,7 @@ impl UiState {
             t.text_primary,
         );
         painter.draw_text(
-            "Abrir PDF",
+            l.tr("Abrir PDF", "Open PDF"),
             Rect { x: pdf_card.x + 42.0, y: pdf_card.y + 16.0, w: pdf_card.w - 54.0, h: 24.0 },
             14.5,
             true,
@@ -4281,7 +4780,7 @@ impl UiState {
             t.text_primary,
         );
         painter.draw_text(
-            "Vincular PDF para anotar",
+            l.tr("Vincular PDF para anotar", "Link PDF to annotate"),
             Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 48.0, w: pdf_card.w - 28.0, h: 22.0 },
             11.5,
             false,
@@ -4305,7 +4804,7 @@ impl UiState {
             t.text_primary,
         );
         painter.draw_text(
-            "Importar",
+            l.tr("Importar", "Import"),
             Rect { x: imp_card.x + 6.0, y: imp_card.y + 48.0, w: imp_card.w - 12.0, h: 24.0 },
             13.0,
             true,
@@ -4328,7 +4827,7 @@ impl UiState {
             t.text_primary,
         );
         painter.draw_text(
-            "Exportar",
+            l.tr("Exportar", "Export"),
             Rect { x: exp_card.x + 6.0, y: exp_card.y + 48.0, w: exp_card.w - 12.0, h: 24.0 },
             13.0,
             true,
@@ -4338,7 +4837,7 @@ impl UiState {
 
         // --- Columna izquierda: Árbol expandible de carpetas ---
         painter.draw_text(
-            "Carpetas",
+            l.tr("Carpetas", "Folders"),
             Rect { x: ox, y: 262.0, w: 184.0, h: 22.0 },
             13.0,
             true,
@@ -4359,7 +4858,7 @@ impl UiState {
             painter.stroke_rounded_rect(all_r, 8.0, t.accent, 2.0);
         }
         painter.draw_text(
-            "Todos los archivos",
+            l.tr("Todos los archivos", "All files"),
             Rect { x: all_r.x + 12.0, y: all_r.y, w: all_r.w - 20.0, h: all_r.h },
             12.5,
             in_root || all_drop,
@@ -4476,9 +4975,9 @@ impl UiState {
                 painter.stroke_rounded_rect(nf_r, 8.0, t.border, 1.0);
             }
             let new_f_label = if self.selected_folder.is_some() {
-                "+ Nueva subcarpeta"
+                l.tr("+ Nueva subcarpeta", "+ New subfolder")
             } else {
-                "+ Nueva carpeta"
+                l.tr("+ Nueva carpeta", "+ New folder")
             };
             painter.draw_text(
                 new_f_label,
@@ -4649,7 +5148,7 @@ impl UiState {
         } else {
             // Vista raíz ("Todos los archivos"): Abiertos ahora + Recientes
             painter.draw_text(
-                "Abiertos ahora",
+                l.tr("Abiertos ahora", "Open now"),
                 Rect { x: rx, y: 262.0, w: 492.0, h: 22.0 },
                 13.0,
                 true,
@@ -4702,7 +5201,7 @@ impl UiState {
             }
 
             painter.draw_text(
-                "Recientes",
+                l.tr("Recientes", "Recent"),
                 Rect { x: rx, y: rec_y - 28.0, w: 492.0, h: 22.0 },
                 13.0,
                 true,

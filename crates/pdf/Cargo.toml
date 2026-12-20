@@ -4,4 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+graphite_core = { path = "../graphite_core" }
+lopdf = "0.35"
 platform = { path = "../platform" }

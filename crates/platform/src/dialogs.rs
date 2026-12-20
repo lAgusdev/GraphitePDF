@@ -202,3 +202,37 @@ pub fn save_zip_file(default_name: &str) -> Option<PathBuf> {
         path_str.map(PathBuf::from)
     }
 }
+
+/// Abre el diálogo nativo Guardar como de Windows 11 para exportar a `.pdf`.
+pub fn save_pdf_file(default_name: &str) -> Option<PathBuf> {
+    let clean_name = default_name
+        .trim_end_matches(".pdf")
+        .trim_end_matches(".notebook");
+    let suggested: Vec<u16> = format!("{clean_name}.pdf")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+
+        let filters = [COMDLG_FILTERSPEC {
+            pszName: w!("PDF Document (*.pdf)"),
+            pszSpec: w!("*.pdf"),
+        }];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetDefaultExtension(w!("pdf"));
+        let _ = dialog.SetFileName(PCWSTR(suggested.as_ptr()));
+        let _ = dialog.SetTitle(w!("Exportar PDF"));
+
+        dialog.Show(None).ok()?;
+
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+
+        path_str.map(PathBuf::from)
+    }
+}

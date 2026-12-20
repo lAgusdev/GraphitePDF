@@ -27,6 +27,7 @@ pub enum PointerPhase {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PointerEvent {
+    pub pointer_id: u32,
     pub kind: PointerKind,
     pub phase: PointerPhase,
     /// Coordenadas en píxeles lógicos (DIPs) relativas al área cliente de la ventana.
@@ -105,6 +106,7 @@ pub(crate) fn read_pointer_event(
     }
 
     Some(PointerEvent {
+        pointer_id,
         kind,
         phase,
         x: client_pt.x as f32 / scale,
