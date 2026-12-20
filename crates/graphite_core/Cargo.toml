@@ -1,0 +1,11 @@
+[package]
+name = "graphite_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3 = "1.8"
+postcard = { version = "1", features = ["alloc"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

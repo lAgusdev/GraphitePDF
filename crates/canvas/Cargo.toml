@@ -1,0 +1,8 @@
+[package]
+name = "canvas"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pdf = { path = "../pdf" }
+platform = { path = "../platform" }

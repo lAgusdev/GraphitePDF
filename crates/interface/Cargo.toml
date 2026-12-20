@@ -1,0 +1,10 @@
+[package]
+name = "interface"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+canvas = { path = "../canvas" }
+graphite_core = { path = "../graphite_core" }
+pdf = { path = "../pdf" }
+platform = { path = "../platform" }

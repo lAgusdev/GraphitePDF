@@ -1,0 +1,11 @@
+[package]
+name = "GraphitePDF"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+platform = { path = "../crates/platform" }
+interface = { path = "../crates/interface" }
+
+[build-dependencies]
+winresource = "0.1"

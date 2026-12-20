@@ -1,0 +1,7 @@
+[package]
+name = "pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+platform = { path = "../platform" }
