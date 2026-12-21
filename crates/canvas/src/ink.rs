@@ -1,15 +1,16 @@
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use platform::{Color, Painter, Rect};
+use graphite_core::{PointData, StrokeData, variable_width_outline};
+use platform::{Color, Geometry, Painter, Rect, Transform2D};
+
+use crate::geometry::{Xform, dist_sq_point_to_segment, point_in_polygon};
 
 /// Un punto de tinta guardado en **coordenadas de página** (independiente del zoom/scroll).
-#[derive(Debug, Clone, Copy)]
-pub struct InkPoint {
-    pub x: f32,
-    pub y: f32,
-    /// Presión normalizada `0.0..=1.0`.
-    pub pressure: f32,
-}
+pub type InkPoint = PointData;
 
 /// Tipo de punta para la herramienta Lápiz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,20 +29,25 @@ impl PenStyle {
         }
     }
 
-    pub const fn alpha(self) -> f32 {
+    pub const fn label_en(self) -> &'static str {
         match self {
-            PenStyle::Pen => 1.0,
-            PenStyle::Brush => 0.92,
-            PenStyle::Highlighter => 0.35,
+            PenStyle::Pen => "Pen",
+            PenStyle::Brush => "Brush",
+            PenStyle::Highlighter => "Highlighter",
         }
     }
 
+    pub const fn alpha(self) -> f32 {
+        graphite_core::pen_alpha(self.to_u8())
+    }
+
     pub const fn width_multiplier(self) -> f32 {
-        match self {
-            PenStyle::Pen => 1.0,
-            PenStyle::Brush => 1.85,
-            PenStyle::Highlighter => 4.2,
-        }
+        graphite_core::pen_width_multiplier(self.to_u8())
+    }
+
+    /// Ancho relativo según la presión (el resaltador mantiene ancho parejo).
+    pub fn pressure_factor(self, p: f32) -> f32 {
+        graphite_core::pen_pressure_factor(self.to_u8(), p)
     }
 
     pub const fn to_u8(self) -> u8 {
@@ -61,36 +67,220 @@ impl PenStyle {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Geometría de un trazo terminado, construida una sola vez y reutilizada en cada cuadro.
+#[derive(Clone, Default)]
+struct StrokeRender {
+    /// `Some(fill)` = contorno de ancho variable (relleno). `None` + `path` = trazado de ancho fijo.
+    fill: Option<Geometry>,
+    path: Option<Geometry>,
+    /// Ancho fijo en unidades de página para `path`.
+    width: f32,
+    built: bool,
+}
+
+#[derive(Clone)]
 pub struct Stroke {
+    pub uid: u64,
+    /// Identificador estable de la página.
     pub page_index: u32,
     pub color_hex: u32,
     pub base_width: f32,
     pub style: PenStyle,
-    pub points: Vec<InkPoint>,
+    pub points: Arc<Vec<InkPoint>>,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
+    bounds: Rect,
+    render: RefCell<StrokeRender>,
 }
 
+impl std::fmt::Debug for Stroke {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stroke")
+            .field("uid", &self.uid)
+            .field("page", &self.page_index)
+            .field("points", &self.points.len())
+            .field("created_rev", &self.created_rev)
+            .field("deleted_rev", &self.deleted_rev)
+            .finish()
+    }
+}
+
+impl Stroke {
+    pub fn new(
+        uid: u64,
+        page_index: u32,
+        color_hex: u32,
+        base_width: f32,
+        style: PenStyle,
+        points: Vec<InkPoint>,
+        created_rev: u64,
+    ) -> Self {
+        let mut s = Self {
+            uid,
+            page_index,
+            color_hex,
+            base_width,
+            style,
+            points: Arc::new(points),
+            created_rev,
+            deleted_rev: None,
+            bounds: Rect::default(),
+            render: RefCell::new(StrokeRender::default()),
+        };
+        s.refresh_bounds();
+        s
+    }
+
+    pub fn from_data(d: StrokeData) -> Self {
+        let mut s = Self {
+            uid: d.uid,
+            page_index: d.page_index,
+            color_hex: d.color_hex,
+            base_width: d.base_width,
+            style: PenStyle::from_u8(d.style),
+            points: d.points,
+            created_rev: d.created_rev,
+            deleted_rev: d.deleted_rev,
+            bounds: Rect::default(),
+            render: RefCell::new(StrokeRender::default()),
+        };
+        s.refresh_bounds();
+        s
+    }
+
+    pub fn to_data(&self) -> StrokeData {
+        StrokeData {
+            uid: self.uid,
+            page_index: self.page_index,
+            color_hex: self.color_hex,
+            base_width: self.base_width,
+            style: self.style.to_u8(),
+            points: self.points.clone(),
+            created_rev: self.created_rev,
+            deleted_rev: self.deleted_rev,
+        }
+    }
+
+    pub fn is_visible(&self, rev: u64) -> bool {
+        self.created_rev <= rev && self.deleted_rev.is_none_or(|d| d > rev)
+    }
+
+    /// Medio ancho máximo del trazo en unidades de página.
+    pub fn half_width(&self) -> f32 {
+        self.base_width * self.style.width_multiplier() * self.style.pressure_factor(1.0) * 0.5
+    }
+
+    /// Caja contenedora en unidades de página (incluye el grosor).
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    fn refresh_bounds(&mut self) {
+        let hw = self.half_width();
+        self.bounds = Rect::from_points(self.points.iter().map(|p| (p.x, p.y)))
+            .unwrap_or_default()
+            .inflate(hw + 1.0);
+        *self.render.borrow_mut() = StrokeRender::default();
+    }
+
+    fn set_points(&mut self, points: Vec<InkPoint>) {
+        self.points = Arc::new(points);
+        self.refresh_bounds();
+    }
+
+    /// `true` si algún tramo pasa a menos de `radius` de `(x, y)`.
+    pub fn hit(&self, x: f32, y: f32, radius: f32) -> bool {
+        let hit_r = radius + self.base_width * self.style.width_multiplier() * 0.5;
+        if !self.bounds.inflate(radius).contains(x, y) {
+            return false;
+        }
+        let r2 = hit_r * hit_r;
+        if self.points.len() == 1 {
+            let p = self.points[0];
+            return (p.x - x).powi(2) + (p.y - y).powi(2) <= r2;
+        }
+        self.points
+            .windows(2)
+            .any(|w| dist_sq_point_to_segment(x, y, w[0].x, w[0].y, w[1].x, w[1].y) <= r2)
+    }
+
+    /// Construye (una vez) la geometría en coordenadas de página.
+    fn ensure_render(&self, painter: &Painter) {
+        if self.render.borrow().built {
+            return;
+        }
+        let mut r = StrokeRender {
+            built: true,
+            ..Default::default()
+        };
+        let pts = &self.points;
+        let mult = self.style.width_multiplier();
+        if pts.len() >= 2 {
+            let (min_p, max_p) = pts
+                .iter()
+                .fold((1.0_f32, 0.0_f32), |(lo, hi), p| (lo.min(p.pressure), hi.max(p.pressure)));
+            let uniform = self.style == PenStyle::Highlighter || (max_p - min_p) < 0.06;
+            if uniform {
+                let avg = (min_p + max_p) * 0.5;
+                r.width = (self.base_width * mult * self.style.pressure_factor(avg)).max(0.3);
+                let screen: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+                r.path = painter.build_stroke_path(&screen, true);
+            } else {
+                let outline = variable_width_outline(pts, |p| {
+                    (self.base_width * mult * self.style.pressure_factor(p) * 0.5).max(0.25)
+                });
+                r.fill = painter.build_fill_geometry(&[outline]);
+            }
+        }
+        *self.render.borrow_mut() = r;
+    }
+
+    fn draw(&self, painter: &Painter, xf: Transform2D, scale: f32) {
+        let color = Color::from_hex_alpha(self.color_hex, self.style.alpha());
+        if self.points.is_empty() {
+            return;
+        }
+        if self.points.len() == 1 {
+            let p = self.points[0];
+            let r = self.base_width * self.style.width_multiplier() * self.style.pressure_factor(p.pressure) * 0.5 * scale;
+            painter.fill_circle(xf.tx + p.x * xf.sx, xf.ty + p.y * xf.sy, r.max(0.8), color);
+            return;
+        }
+        self.ensure_render(painter);
+        let r = self.render.borrow();
+        if let Some(fill) = &r.fill {
+            painter.fill_geometry(fill, xf, color);
+        } else if let Some(path) = &r.path {
+            painter.stroke_geometry(path, xf, (r.width * scale).max(0.9), color);
+        }
+    }
+}
+
+/// Trazos para reconocimiento de escritura y su esquina superior izquierda.
+pub type HandwritingStrokes = (Vec<Vec<(f32, f32)>>, Option<(f32, f32)>);
+
 /// Filtro adaptativo *One Euro Filter* en 2D: elimina el micro-temblor al escribir lento
-/// y mantiene latencia cero al mover rápido (0 heap allocations).
+/// y mantiene latencia mínima al mover rápido. Usa la marca de tiempo real de cada evento.
 #[derive(Debug, Clone, Copy)]
 struct OneEuroFilter2D {
     x_prev: f32,
     y_prev: f32,
     dx_prev: f32,
     dy_prev: f32,
-    last_time: Instant,
+    last_ms: u32,
+    /// Píxeles de pantalla por unidad de página (los parámetros están pensados en píxeles).
+    scale: f32,
 }
 
 impl OneEuroFilter2D {
-    fn new(x: f32, y: f32) -> Self {
+    fn new(x: f32, y: f32, time_ms: u32, scale: f32) -> Self {
         Self {
             x_prev: x,
             y_prev: y,
             dx_prev: 0.0,
             dy_prev: 0.0,
-            last_time: Instant::now(),
+            last_ms: time_ms,
+            scale: scale.max(0.05),
         }
     }
 
@@ -99,10 +289,9 @@ impl OneEuroFilter2D {
         1.0 / (1.0 + tau / dt)
     }
 
-    fn filter(&mut self, x: f32, y: f32) -> (f32, f32) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_time).as_secs_f32().clamp(0.002, 0.1);
-        self.last_time = now;
+    fn filter(&mut self, x: f32, y: f32, time_ms: u32) -> (f32, f32) {
+        let dt = (time_ms.wrapping_sub(self.last_ms) as f32 / 1000.0).clamp(0.002, 0.1);
+        self.last_ms = time_ms;
 
         let a_d = Self::alpha(dt, 1.0);
         let dx = (x - self.x_prev) / dt;
@@ -112,7 +301,8 @@ impl OneEuroFilter2D {
         self.dx_prev = dx_hat;
         self.dy_prev = dy_hat;
 
-        let speed = dx_hat.hypot(dy_hat);
+        // Velocidad en píxeles de pantalla por segundo
+        let speed = dx_hat.hypot(dy_hat) * self.scale;
         let cutoff = 1.6 + 0.025 * speed;
         let a = Self::alpha(dt, cutoff);
         let x_hat = a * x + (1.0 - a) * self.x_prev;
@@ -123,28 +313,58 @@ impl OneEuroFilter2D {
     }
 }
 
+/// Trazo en curso (todavía no forma parte del historial).
+#[derive(Debug, Clone)]
+pub struct ActiveStroke {
+    pub page_index: u32,
+    pub color_hex: u32,
+    pub base_width: f32,
+    pub style: PenStyle,
+    pub points: Vec<InkPoint>,
+}
+
 /// Capa de tinta por cuaderno/PDF (100% Rust puro, sin `unsafe`).
 #[derive(Default)]
 pub struct InkLayer {
     pub strokes: Vec<Stroke>,
-    pub active_stroke: Option<Stroke>,
+    pub active_stroke: Option<ActiveStroke>,
     filter: Option<OneEuroFilter2D>,
+    /// Último punto crudo (sin filtrar): el trazo termina exactamente donde se levantó el lápiz.
+    raw_last: Option<InkPoint>,
+    /// Píxeles de pantalla por unidad de página al empezar el trazo (umbrales en pantalla).
+    screen_scale: f32,
     last_move_at: Option<Instant>,
     hold_anchor: Option<(f32, f32)>,
     snapped_straight: bool,
 }
 
 const HOLD_STRAIGHTEN_DELAY: Duration = Duration::from_millis(350);
+/// Distancia mínima entre puntos guardados, en píxeles de pantalla.
+const MIN_POINT_DIST_PX: f32 = 0.9;
+/// Movimiento que reinicia la espera de "mantener para enderezar", en píxeles de pantalla.
+const HOLD_MOVE_PX: f32 = 8.0;
 
 impl InkLayer {
     pub fn new() -> Self {
         Self::default()
     }
 
+    pub fn from_data(data: Vec<StrokeData>) -> Self {
+        Self {
+            strokes: data.into_iter().map(Stroke::from_data).collect(),
+            ..Default::default()
+        }
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.active_stroke.is_some()
     }
 
+    fn px(&self, screen_px: f32) -> f32 {
+        screen_px / self.screen_scale.max(0.05)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn begin_stroke(
         &mut self,
         page_index: u32,
@@ -154,17 +374,19 @@ impl InkLayer {
         color_hex: u32,
         base_width: f32,
         style: PenStyle,
+        time_ms: u32,
+        screen_scale: f32,
     ) {
-        self.active_stroke = Some(Stroke {
+        self.active_stroke = Some(ActiveStroke {
             page_index,
             color_hex,
             base_width,
             style,
             points: vec![InkPoint { x, y, pressure }],
-            created_rev: 0,
-            deleted_rev: None,
         });
-        self.filter = Some(OneEuroFilter2D::new(x, y));
+        self.screen_scale = screen_scale.max(0.05);
+        self.filter = Some(OneEuroFilter2D::new(x, y, time_ms, self.screen_scale));
+        self.raw_last = None;
         self.last_move_at = Some(Instant::now());
         self.hold_anchor = Some((x, y));
         self.snapped_straight = false;
@@ -177,39 +399,42 @@ impl InkLayer {
         y: f32,
         pressure: f32,
         stabilize: bool,
+        time_ms: u32,
     ) -> bool {
+        let min_dist = self.px(MIN_POINT_DIST_PX);
+        let hold_dist = self.px(HOLD_MOVE_PX);
         let Some(stroke) = &mut self.active_stroke else {
             return false;
         };
         if stroke.page_index != page_index {
             return false;
         }
+        self.raw_last = Some(InkPoint { x, y, pressure });
 
         // Si ya se enderezó al mantener quieto, arrastrar ajusta el extremo de la línea recta en vivo
-        if self.snapped_straight {
-            if let Some(first) = stroke.points.first().copied() {
-                let (nx, ny) = snap_nearly_axis_aligned(first.x, first.y, x, y);
-                let avg_p = stroke.points.last().map(|p| p.pressure).unwrap_or(pressure);
-                stroke.points.truncate(1);
-                stroke.points.push(InkPoint {
-                    x: nx,
-                    y: ny,
-                    pressure: avg_p,
-                });
-                return true;
-            }
+        if self.snapped_straight
+            && let Some(first) = stroke.points.first().copied()
+        {
+            let (nx, ny) = snap_nearly_axis_aligned(first.x, first.y, x, y);
+            let avg_p = stroke.points.last().map(|p| p.pressure).unwrap_or(pressure);
+            stroke.points.truncate(1);
+            stroke.points.push(InkPoint {
+                x: nx,
+                y: ny,
+                pressure: avg_p,
+            });
+            return true;
         }
 
-        let (fx, fy) = if stabilize && let Some(f) = &mut self.filter {
-            f.filter(x, y)
-        } else {
-            (x, y)
+        let (fx, fy) = match (&mut self.filter, stabilize) {
+            (Some(f), true) => f.filter(x, y, time_ms),
+            _ => (x, y),
         };
 
         if let Some((ax, ay)) = self.hold_anchor {
             let adx = fx - ax;
             let ady = fy - ay;
-            if adx * adx + ady * ady > 8.0 * 8.0 {
+            if adx * adx + ady * ady > hold_dist * hold_dist {
                 self.last_move_at = Some(Instant::now());
                 self.hold_anchor = Some((fx, fy));
             }
@@ -219,7 +444,7 @@ impl InkLayer {
             let dx = fx - last.x;
             let dy = fy - last.y;
             // Filtro mínimo para evitar duplicar puntos en el mismo lugar
-            if dx * dx + dy * dy < 1.2 * 1.2 {
+            if dx * dx + dy * dy < min_dist * min_dist {
                 return false;
             }
         }
@@ -227,55 +452,42 @@ impl InkLayer {
         true
     }
 
-    /// Extrae los trazos visibles de lápiz/pincel de una página junto con su bounding box `(min_x, min_y)`
+    /// Extrae los trazos visibles de lápiz/pincel de una página junto con su esquina superior izquierda
     /// para reconocimiento de escritura a mano (Ink-to-Text).
     pub fn handwriting_strokes_on_page(
         &self,
         page_index: u32,
         current_rev: u64,
-    ) -> (Vec<Vec<(f32, f32)>>, Option<(f32, f32)>) {
+    ) -> HandwritingStrokes {
         let mut out = Vec::new();
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         for s in &self.strokes {
-            if s.page_index != page_index
-                || s.style == PenStyle::Highlighter
-                || s.created_rev > current_rev
-                || s.deleted_rev.is_some_and(|d| d <= current_rev)
-            {
+            if s.page_index != page_index || s.style == PenStyle::Highlighter || !s.is_visible(current_rev) {
                 continue;
             }
-            let pts: Vec<(f32, f32)> = s.points.iter().map(|p| (p.x, p.y)).collect();
-            if pts.len() >= 2 {
-                for &(px, py) in &pts {
-                    min_x = min_x.min(px);
-                    min_y = min_y.min(py);
+            if s.points.len() >= 2 {
+                for p in s.points.iter() {
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
                 }
-                out.push(pts);
+                out.push(s.points.iter().map(|p| (p.x, p.y)).collect());
             }
         }
-        let anchor = if min_x.is_finite() && min_y.is_finite() {
-            Some((min_x, min_y))
-        } else {
-            None
-        };
+        let anchor = (min_x.is_finite() && min_y.is_finite()).then_some((min_x, min_y));
         (out, anchor)
     }
 
     /// Marca como borrados (reversibles con Ctrl+Z) los trazos de lápiz/pincel visibles de una página.
     pub fn soft_delete_handwriting_on_page(&mut self, page_index: u32, rev: u64) {
         for s in &mut self.strokes {
-            if s.page_index == page_index
-                && s.style != PenStyle::Highlighter
-                && s.created_rev < rev
-                && s.deleted_rev.is_none()
-            {
+            if s.page_index == page_index && s.style != PenStyle::Highlighter && s.is_visible(rev.saturating_sub(1)) && s.deleted_rev.is_none() {
                 s.deleted_rev = Some(rev);
             }
         }
     }
 
-    /// Si el usuario mantuvo la punta quieta ≥450 ms al final de un trazo, lo endereza a línea recta.
+    /// Si el usuario mantuvo la punta quieta ≥350 ms al final de un trazo, lo endereza a línea recta.
     pub fn check_hold_straighten(&mut self) -> bool {
         if self.snapped_straight {
             return false;
@@ -286,6 +498,7 @@ impl InkLayer {
         if since.elapsed() < HOLD_STRAIGHTEN_DELAY {
             return false;
         }
+        let min_len = self.px(18.0);
         let Some(stroke) = &mut self.active_stroke else {
             return false;
         };
@@ -295,29 +508,17 @@ impl InkLayer {
 
         let first = stroke.points[0];
         let last = *stroke.points.last().unwrap();
-        let dx = last.x - first.x;
-        let dy = last.y - first.y;
-        let len = (dx * dx + dy * dy).sqrt();
-        if len < 18.0 {
+        let len = ((last.x - first.x).powi(2) + (last.y - first.y).powi(2)).sqrt();
+        if len < min_len {
             return false;
         }
 
         // Promedio de presión para que la línea recta quede uniforme y prolija
-        let avg_p =
-            stroke.points.iter().map(|p| p.pressure).sum::<f32>() / stroke.points.len() as f32;
+        let avg_p = stroke.points.iter().map(|p| p.pressure).sum::<f32>() / stroke.points.len() as f32;
         let (nx, ny) = snap_nearly_axis_aligned(first.x, first.y, last.x, last.y);
-
         stroke.points = vec![
-            InkPoint {
-                x: first.x,
-                y: first.y,
-                pressure: avg_p,
-            },
-            InkPoint {
-                x: nx,
-                y: ny,
-                pressure: avg_p,
-            },
+            InkPoint { x: first.x, y: first.y, pressure: avg_p },
+            InkPoint { x: nx, y: ny, pressure: avg_p },
         ];
         self.snapped_straight = true;
         true
@@ -326,79 +527,63 @@ impl InkLayer {
     /// Detecta si el trazo en curso es un "tachón" (ida y vuelta rápido ≥4 cambios de dirección
     /// sobre una zona compacta) para activar el borrado por tachado (scribble-to-erase).
     pub fn take_if_scribble(&mut self) -> Option<(u32, Rect)> {
+        let step = self.px(6.0);
+        let min_total = self.px(130.0);
+        let margin = self.px(6.0);
         let stroke = self.active_stroke.as_ref()?;
-        if self.snapped_straight || stroke.style == PenStyle::Highlighter || stroke.points.len() < 12
-        {
+        if self.snapped_straight || stroke.style == PenStyle::Highlighter || stroke.points.len() < 12 {
             return None;
         }
 
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
+        let bounds = Rect::from_points(stroke.points.iter().map(|p| (p.x, p.y)))?;
         let mut total_len = 0.0_f32;
         let mut reversals = 0_u32;
         let mut prev_dir: Option<(f32, f32)> = None;
-
-        for p in &stroke.points {
-            min_x = min_x.min(p.x);
-            min_y = min_y.min(p.y);
-            max_x = max_x.max(p.x);
-            max_y = max_y.max(p.y);
-        }
-
         let mut anchor = stroke.points[0];
         for &p in &stroke.points[1..] {
             let dx = p.x - anchor.x;
             let dy = p.y - anchor.y;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist >= 6.0 {
+            if dist >= step {
                 total_len += dist;
                 let dir = (dx / dist, dy / dist);
-                if let Some((px, py)) = prev_dir {
-                    let dot = px * dir.0 + py * dir.1;
-                    if dot < -0.35 {
-                        reversals += 1;
-                    }
+                if let Some((px, py)) = prev_dir
+                    && px * dir.0 + py * dir.1 < -0.35
+                {
+                    reversals += 1;
                 }
                 prev_dir = Some(dir);
                 anchor = p;
             }
         }
 
-        let bw = (max_x - min_x).max(1.0);
-        let bh = (max_y - min_y).max(1.0);
+        let bw = bounds.w.max(1.0);
+        let bh = bounds.h.max(1.0);
         let diag = (bw * bw + bh * bh).sqrt();
 
         // Un tachón recorre >3.2 veces la diagonal de su caja y tiene ≥4 giros bruscos ida y vuelta
-        if reversals >= 4 && total_len >= 130.0 && (total_len / diag) >= 3.2 {
+        if reversals >= 4 && total_len >= min_total && (total_len / diag) >= 3.2 {
             let page_index = stroke.page_index;
-            self.active_stroke = None;
-            self.last_move_at = None;
-            self.hold_anchor = None;
-            self.snapped_straight = false;
-            return Some((
-                page_index,
-                Rect {
-                    x: min_x - 6.0,
-                    y: min_y - 6.0,
-                    w: bw + 12.0,
-                    h: bh + 12.0,
-                },
-            ));
+            self.cancel_stroke();
+            return Some((page_index, bounds.inflate(margin)));
         }
-
         None
+    }
+
+    /// Descarta el trazo en curso sin agregarlo al historial.
+    pub fn cancel_stroke(&mut self) {
+        self.active_stroke = None;
+        self.last_move_at = None;
+        self.hold_anchor = None;
+        self.snapped_straight = false;
+        self.raw_last = None;
     }
 
     /// Borra todos los trazos visibles en `rev` que pasen por dentro de `area` (para scribble-to-erase).
     pub fn erase_in_rect(&mut self, page_index: u32, area: Rect, rev: u64) -> bool {
         let mut erased = false;
         for s in &mut self.strokes {
-            if s.page_index != page_index {
-                continue;
-            }
-            if !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev)) {
+            if s.page_index != page_index || !s.is_visible(rev) || !s.bounds.intersects(&area) {
                 continue;
             }
             if s.points.iter().any(|p| area.contains(p.x, p.y)) {
@@ -409,19 +594,35 @@ impl InkLayer {
         erased
     }
 
-    pub fn end_stroke(&mut self, rev: u64) -> bool {
+    /// Termina el trazo en curso y lo agrega al historial con el `uid` dado.
+    pub fn end_stroke(&mut self, rev: u64, uid: u64) -> bool {
         self.last_move_at = None;
         self.hold_anchor = None;
-        self.snapped_straight = false;
-        if let Some(mut stroke) = self.active_stroke.take() {
-            if !stroke.points.is_empty() {
-                stroke.created_rev = rev;
-                stroke.deleted_rev = None;
-                self.strokes.push(stroke);
-                return true;
-            }
+        let snapped = std::mem::take(&mut self.snapped_straight);
+        let raw_last = self.raw_last.take();
+        let Some(mut active) = self.active_stroke.take() else {
+            return false;
+        };
+        if active.points.is_empty() {
+            return false;
         }
-        false
+        // El filtro deja el final un poco atrás: agregamos el punto real donde se levantó el lápiz
+        if !snapped
+            && let (Some(raw), Some(last)) = (raw_last, active.points.last().copied())
+            && ((raw.x - last.x).powi(2) + (raw.y - last.y).powi(2)) > 0.01
+        {
+            active.points.push(raw);
+        }
+        self.strokes.push(Stroke::new(
+            uid,
+            active.page_index,
+            active.color_hex,
+            active.base_width,
+            active.style,
+            active.points,
+            rev,
+        ));
+        true
     }
 
     /// Descarta historial futuro al hacer una acción nueva después de deshacer (`Ctrl+Z`).
@@ -434,37 +635,224 @@ impl InkLayer {
         }
     }
 
+    /// Elimina definitivamente lo borrado antes de `min_rev` (compactación del historial).
+    pub fn compact_before(&mut self, min_rev: u64) -> usize {
+        let before = self.strokes.len();
+        self.strokes.retain(|s| s.deleted_rev.is_none_or(|d| d > min_rev));
+        before - self.strokes.len()
+    }
+
     /// Borrador por trazo completo: marca `deleted_rev = Some(rev)` (reversible con `Ctrl+Z`).
     pub fn erase_at(&mut self, page_index: u32, x: f32, y: f32, radius: f32, rev: u64) -> bool {
         let mut erased = false;
-        for s in &mut self.strokes {
-            if s.page_index != page_index || s.points.is_empty() {
-                continue;
-            }
-            if !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev)) {
-                continue;
-            }
-            let hit_r = radius + s.base_width * s.style.width_multiplier() * 0.5;
-            let r2 = hit_r * hit_r;
-            let hit = if s.points.len() == 1 {
-                let p = s.points[0];
-                let dx = p.x - x;
-                let dy = p.y - y;
-                dx * dx + dy * dy <= r2
-            } else {
-                s.points.windows(2).any(|pair| {
-                    dist_sq_point_to_segment(x, y, pair[0].x, pair[0].y, pair[1].x, pair[1].y) <= r2
-                })
-            };
-            if hit {
-                s.deleted_rev = Some(rev);
+        let mut i = 0;
+        while i < self.strokes.len() {
+            let s = &mut self.strokes[i];
+            if s.page_index == page_index && s.is_visible(rev) && s.hit(x, y, radius) {
                 erased = true;
+                if s.created_rev == rev {
+                    // Creado en esta misma revisión: no hace falta conservarlo para deshacer
+                    self.strokes.remove(i);
+                    continue;
+                }
+                s.deleted_rev = Some(rev);
             }
+            i += 1;
         }
         erased
     }
 
-    /// Dibuja todos los trazos visibles en la revisión `rev` sobre `page_index`.
+    /// Borrador parcial: corta los trazos por donde pasa la goma y conserva los pedazos.
+    /// Los originales quedan borrados en `rev` y los pedazos nacen en `rev` (todo se deshace junto).
+    pub fn erase_partial_at(
+        &mut self,
+        page_index: u32,
+        x: f32,
+        y: f32,
+        radius: f32,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> bool {
+        let mut changed = false;
+        let mut new_strokes = Vec::new();
+        let mut i = 0;
+        while i < self.strokes.len() {
+            let s = &self.strokes[i];
+            if s.page_index != page_index || !s.is_visible(rev) || !s.hit(x, y, radius) {
+                i += 1;
+                continue;
+            }
+            let cut_r = radius + s.base_width * s.style.width_multiplier() * 0.35;
+            let pieces = split_outside_circle(&s.points, x, y, cut_r);
+            changed = true;
+            let template = s.clone();
+            if s.created_rev == rev {
+                self.strokes.remove(i);
+            } else {
+                self.strokes[i].deleted_rev = Some(rev);
+                i += 1;
+            }
+            for piece in pieces {
+                let uid = *next_uid;
+                *next_uid += 1;
+                new_strokes.push(Stroke::new(
+                    uid,
+                    template.page_index,
+                    template.color_hex,
+                    template.base_width,
+                    template.style,
+                    piece,
+                    rev,
+                ));
+            }
+        }
+        self.strokes.extend(new_strokes);
+        changed
+    }
+
+    /// Trazos visibles cuya mayoría de puntos cae dentro del lazo (`polygon` en unidades de página).
+    pub fn select_in_polygon(&self, page_index: u32, polygon: &[(f32, f32)], rev: u64) -> Vec<u64> {
+        let Some(pb) = Rect::from_points(polygon.iter().copied()) else {
+            return Vec::new();
+        };
+        self.strokes
+            .iter()
+            .filter(|s| s.page_index == page_index && s.is_visible(rev) && s.bounds.intersects(&pb))
+            .filter(|s| {
+                let inside = s.points.iter().filter(|p| point_in_polygon(p.x, p.y, polygon)).count();
+                inside * 10 >= s.points.len() * 6 && inside > 0
+            })
+            .map(|s| s.uid)
+            .collect()
+    }
+
+    pub fn get(&self, uid: u64) -> Option<&Stroke> {
+        self.strokes.iter().find(|s| s.uid == uid)
+    }
+
+    /// Copia-en-escritura: el trazo original queda borrado en `rev` y su reemplazo nace en `rev`.
+    /// Si ya era una copia creada en `rev`, se modifica en el lugar (arrastre continuo).
+    fn copy_on_write(&mut self, uid: u64, rev: u64, next_uid: &mut u64) -> Option<usize> {
+        let idx = self.strokes.iter().position(|s| s.uid == uid && s.is_visible(rev))?;
+        if self.strokes[idx].created_rev == rev {
+            return Some(idx);
+        }
+        self.strokes[idx].deleted_rev = Some(rev);
+        let mut copy = self.strokes[idx].clone();
+        copy.uid = *next_uid;
+        *next_uid += 1;
+        copy.created_rev = rev;
+        copy.deleted_rev = None;
+        self.strokes.push(copy);
+        Some(self.strokes.len() - 1)
+    }
+
+    /// Aplica una transformación (mover/escalar) a los trazos y devuelve sus nuevos uids.
+    pub fn transform(&mut self, uids: &[u64], xf: &Xform, rev: u64, next_uid: &mut u64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(uids.len());
+        for &uid in uids {
+            let Some(idx) = self.copy_on_write(uid, rev, next_uid) else { continue };
+            let s = &mut self.strokes[idx];
+            let pts: Vec<InkPoint> = s
+                .points
+                .iter()
+                .map(|p| {
+                    let (x, y) = xf.apply(p.x, p.y);
+                    InkPoint { x, y, pressure: p.pressure }
+                })
+                .collect();
+            s.base_width = (s.base_width * xf.width_scale()).clamp(0.3, 200.0);
+            s.set_points(pts);
+            out.push(s.uid);
+        }
+        out
+    }
+
+    pub fn recolor(&mut self, uids: &[u64], color_hex: u32, rev: u64, next_uid: &mut u64) -> Vec<u64> {
+        let mut out = Vec::with_capacity(uids.len());
+        for &uid in uids {
+            let Some(idx) = self.copy_on_write(uid, rev, next_uid) else { continue };
+            self.strokes[idx].color_hex = color_hex;
+            out.push(self.strokes[idx].uid);
+        }
+        out
+    }
+
+    /// Borra (reversible) los trazos indicados.
+    pub fn delete(&mut self, uids: &[u64], rev: u64) -> bool {
+        let mut any = false;
+        self.strokes.retain_mut(|s| {
+            if !uids.contains(&s.uid) || !s.is_visible(rev) {
+                return true;
+            }
+            any = true;
+            if s.created_rev == rev {
+                return false;
+            }
+            s.deleted_rev = Some(rev);
+            true
+        });
+        any
+    }
+
+    /// Inserta copias de trazos (pegar/duplicar) en otra página y posición. Devuelve los uids nuevos.
+    pub fn insert_copies(
+        &mut self,
+        sources: &[Stroke],
+        page_index: u32,
+        xf: &Xform,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::with_capacity(sources.len());
+        for src in sources {
+            let pts: Vec<InkPoint> = src
+                .points
+                .iter()
+                .map(|p| {
+                    let (x, y) = xf.apply(p.x, p.y);
+                    InkPoint { x, y, pressure: p.pressure }
+                })
+                .collect();
+            let uid = *next_uid;
+            *next_uid += 1;
+            self.strokes.push(Stroke::new(
+                uid,
+                page_index,
+                src.color_hex,
+                src.base_width * xf.width_scale(),
+                src.style,
+                pts,
+                rev,
+            ));
+            out.push(uid);
+        }
+        out
+    }
+
+    /// Copia todos los trazos visibles de una página a otra (duplicar página).
+    pub fn duplicate_page(&mut self, from_page: u32, to_page: u32, rev: u64, next_uid: &mut u64) {
+        let sources: Vec<Stroke> = self
+            .strokes
+            .iter()
+            .filter(|s| s.page_index == from_page && s.is_visible(rev))
+            .cloned()
+            .collect();
+        self.insert_copies(&sources, to_page, &Xform::identity(), rev, next_uid);
+    }
+
+    /// Caja contenedora (unidades de página) de los uids dados.
+    pub fn bounds_of(&self, uids: &[u64]) -> Option<Rect> {
+        self.strokes
+            .iter()
+            .filter(|s| uids.contains(&s.uid))
+            .map(|s| s.bounds)
+            .reduce(|a, b| a.union(&b))
+    }
+
+    /// Dibuja los trazos visibles en la revisión `rev` sobre la página `page_index`.
+    /// `visible` es el área de pantalla visible (para no procesar trazos fuera de vista).
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_page(
         &self,
         painter: &Painter,
@@ -473,121 +861,148 @@ impl InkLayer {
         src_w: f32,
         src_h: f32,
         rev: u64,
+        visible: Rect,
     ) {
         if src_w <= 0.0 || src_h <= 0.0 {
             return;
         }
-        let scale_x = page_rect.w / src_w;
-        let scale_y = page_rect.h / src_h;
-        let scale_w = (scale_x + scale_y) * 0.5;
-
-        let draw_one = |stroke: &Stroke| {
-            if stroke.page_index != page_index || stroke.points.is_empty() {
-                return;
-            }
-            let color = Color::from_hex_alpha(stroke.color_hex, stroke.style.alpha());
-            let mult = stroke.style.width_multiplier();
-            let pressure_factor = |p: f32| match stroke.style {
-                PenStyle::Pen => 0.4 + 1.15 * p,
-                PenStyle::Brush => 0.25 + 1.65 * p,
-                PenStyle::Highlighter => 1.0, // El resaltador mantiene ancho parejo
-            };
-
-            if stroke.points.len() == 1 {
-                let p = stroke.points[0];
-                let sx = page_rect.x + p.x * scale_x;
-                let sy = page_rect.y + p.y * scale_y;
-                let r = (stroke.base_width * mult * pressure_factor(p.pressure) * scale_w) * 0.5;
-                painter.fill_circle(sx, sy, r.max(0.8), color);
-                return;
-            }
-
-            // El resaltador y los trazos de presión uniforme (ej. mouse o línea recta)
-            // se dibujan en 1 sola pasada GPU como curva cuadrática de Bézier (sedosa y sin vértices).
-            let (min_p, max_p) = stroke
-                .points
-                .iter()
-                .fold((1.0_f32, 0.0_f32), |(lo, hi), p| (lo.min(p.pressure), hi.max(p.pressure)));
-            let uniform_pressure = (max_p - min_p) < 0.06;
-
-            if stroke.style == PenStyle::Highlighter || uniform_pressure {
-                let avg_p = (min_p + max_p) * 0.5;
-                let width = (stroke.base_width * mult * pressure_factor(avg_p) * scale_w).max(0.9);
-                let screen_pts: Vec<(f32, f32)> = stroke
-                    .points
-                    .iter()
-                    .map(|p| (page_rect.x + p.x * scale_x, page_rect.y + p.y * scale_y))
-                    .collect();
-                painter.draw_smooth_curve(&screen_pts, width, color);
-                return;
-            }
-
-            // Con presión variable real (Surface Pen), evaluamos curvas cuadráticas suaves
-            // por tramos de 3 sub-segmentos sin guardar puntos extra en RAM.
-            let n = stroke.points.len();
-            let to_screen = |p: InkPoint| (page_rect.x + p.x * scale_x, page_rect.y + p.y * scale_y);
-            let mut prev_pt = to_screen(stroke.points[0]);
-            let mut prev_p = stroke.points[0].pressure;
-
-            for i in 1..n {
-                let ctrl = to_screen(stroke.points[i]);
-                let ctrl_p = stroke.points[i].pressure;
-                let (end_pt, end_p) = if i + 1 < n {
-                    let next = to_screen(stroke.points[i + 1]);
-                    (
-                        ((ctrl.0 + next.0) * 0.5, (ctrl.1 + next.1) * 0.5),
-                        (ctrl_p + stroke.points[i + 1].pressure) * 0.5,
-                    )
-                } else {
-                    (ctrl, ctrl_p)
-                };
-
-                let mut seg_start = prev_pt;
-                let mut seg_p = prev_p;
-                for step in 1..=3 {
-                    let t = step as f32 / 3.0;
-                    let u = 1.0 - t;
-                    let x = u * u * prev_pt.0 + 2.0 * u * t * ctrl.0 + t * t * end_pt.0;
-                    let y = u * u * prev_pt.1 + 2.0 * u * t * ctrl.1 + t * t * end_pt.1;
-                    let cur_p = u * u * prev_p + 2.0 * u * t * ctrl_p + t * t * end_p;
-                    let w = (stroke.base_width * mult * pressure_factor((seg_p + cur_p) * 0.5) * scale_w)
-                        .max(0.9);
-                    painter.draw_line_round(seg_start.0, seg_start.1, x, y, w, color);
-                    seg_start = (x, y);
-                    seg_p = cur_p;
-                }
-                prev_pt = end_pt;
-                prev_p = end_p;
-            }
+        let xf = Transform2D {
+            sx: page_rect.w / src_w,
+            sy: page_rect.h / src_h,
+            tx: page_rect.x,
+            ty: page_rect.y,
+        };
+        let scale = (xf.sx + xf.sy) * 0.5;
+        // Área visible expresada en unidades de página
+        let view_page = Rect {
+            x: (visible.x - xf.tx) / xf.sx,
+            y: (visible.y - xf.ty) / xf.sy,
+            w: visible.w / xf.sx,
+            h: visible.h / xf.sy,
         };
 
         for stroke in &self.strokes {
-            if stroke.created_rev <= rev && stroke.deleted_rev.is_none_or(|d| d > rev) {
-                draw_one(stroke);
+            if stroke.page_index == page_index
+                && stroke.is_visible(rev)
+                && stroke.bounds.intersects(&view_page)
+            {
+                stroke.draw(painter, xf, scale);
             }
         }
-        if let Some(active) = &self.active_stroke {
-            draw_one(active);
+        if let Some(active) = &self.active_stroke
+            && active.page_index == page_index
+        {
+            draw_active(painter, active, xf, scale);
         }
     }
 }
 
-/// Distancia al cuadrado entre un punto `(px, py)` y el segmento `(ax, ay) -> (bx, by)`.
-pub(crate) fn dist_sq_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let abx = bx - ax;
-    let aby = by - ay;
-    let len_sq = abx * abx + aby * aby;
-    if len_sq <= 1e-6 {
-        let dx = px - ax;
-        let dy = py - ay;
-        return dx * dx + dy * dy;
+/// El trazo en curso cambia en cada evento: se dibuja directo (sin caché).
+fn draw_active(painter: &Painter, s: &ActiveStroke, xf: Transform2D, scale: f32) {
+    let color = Color::from_hex_alpha(s.color_hex, s.style.alpha());
+    let mult = s.style.width_multiplier();
+    let to_screen = |p: &InkPoint| (xf.tx + p.x * xf.sx, xf.ty + p.y * xf.sy);
+    if s.points.len() == 1 {
+        let (x, y) = to_screen(&s.points[0]);
+        let r = s.base_width * mult * s.style.pressure_factor(s.points[0].pressure) * 0.5 * scale;
+        painter.fill_circle(x, y, r.max(0.8), color);
+        return;
     }
-    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
-    let cx = ax + t * abx;
-    let cy = ay + t * aby;
-    let dx = px - cx;
-    let dy = py - cy;
-    dx * dx + dy * dy
+    let (min_p, max_p) = s
+        .points
+        .iter()
+        .fold((1.0_f32, 0.0_f32), |(lo, hi), p| (lo.min(p.pressure), hi.max(p.pressure)));
+    if s.style == PenStyle::Highlighter || (max_p - min_p) < 0.06 {
+        let w = (s.base_width * mult * s.style.pressure_factor((min_p + max_p) * 0.5) * scale).max(0.9);
+        let pts: Vec<(f32, f32)> = s.points.iter().map(to_screen).collect();
+        painter.draw_smooth_curve(&pts, w, color);
+        return;
+    }
+    // Contorno de ancho variable calculado directamente en pantalla
+    let screen_pts: Vec<InkPoint> = s
+        .points
+        .iter()
+        .map(|p| {
+            let (x, y) = to_screen(p);
+            InkPoint { x, y, pressure: p.pressure }
+        })
+        .collect();
+    let outline = variable_width_outline(&screen_pts, |p| {
+        (s.base_width * mult * s.style.pressure_factor(p) * 0.5 * scale).max(0.45)
+    });
+    painter.fill_polygon(&outline, color);
+}
+
+/// Parte una polilínea en los tramos que quedan fuera del círculo `(cx, cy, r)`,
+/// interpolando los puntos de corte en el borde.
+fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Vec<Vec<InkPoint>> {
+    let inside = |p: &InkPoint| (p.x - cx).powi(2) + (p.y - cy).powi(2) <= r * r;
+    let mut pieces: Vec<Vec<InkPoint>> = Vec::new();
+    let mut current: Vec<InkPoint> = Vec::new();
+    for (i, p) in points.iter().enumerate() {
+        let p_in = inside(p);
+        if i > 0 {
+            let prev = points[i - 1];
+            let prev_in = inside(&prev);
+            if prev_in != p_in {
+                // Punto de cruce con el borde del círculo
+                if let Some(t) = segment_circle_t(&prev, p, cx, cy, r, prev_in) {
+                    let cut = InkPoint {
+                        x: prev.x + (p.x - prev.x) * t,
+                        y: prev.y + (p.y - prev.y) * t,
+                        pressure: prev.pressure + (p.pressure - prev.pressure) * t,
+                    };
+                    if p_in {
+                        current.push(cut);
+                        pieces.push(std::mem::take(&mut current));
+                    } else {
+                        current.push(cut);
+                    }
+                }
+            } else if prev_in && p_in {
+                // Ambos dentro: nada
+            }
+        }
+        if !p_in {
+            current.push(*p);
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
+    }
+    // Pedacitos de un solo punto casi invisibles: fuera
+    pieces.retain(|p| {
+        p.len() >= 2 && {
+            let a = p[0];
+            let b = p[p.len() - 1];
+            p.len() > 2 || (a.x - b.x).abs() + (a.y - b.y).abs() > 0.5
+        }
+    });
+    pieces
+}
+
+/// Parámetro `t` (0..1) donde el segmento `a → b` cruza el círculo.
+fn segment_circle_t(a: &InkPoint, b: &InkPoint, cx: f32, cy: f32, r: f32, a_inside: bool) -> Option<f32> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let fx = a.x - cx;
+    let fy = a.y - cy;
+    let qa = dx * dx + dy * dy;
+    if qa < 1e-9 {
+        return None;
+    }
+    let qb = 2.0 * (fx * dx + fy * dy);
+    let qc = fx * fx + fy * fy - r * r;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let t1 = (-qb - sq) / (2.0 * qa);
+    let t2 = (-qb + sq) / (2.0 * qa);
+    // Saliendo del círculo usamos la raíz mayor; entrando, la menor
+    let t = if a_inside { t2 } else { t1 };
+    Some(t.clamp(0.0, 1.0))
 }
 
 /// Si la línea está a menos de ~6° de ser horizontal o vertical exacta, la imanta al eje.
@@ -604,3 +1019,69 @@ fn snap_nearly_axis_aligned(x1: f32, y1: f32, x2: f32, y2: f32) -> (f32, f32) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(n: usize) -> Vec<InkPoint> {
+        (0..n)
+            .map(|i| InkPoint { x: i as f32 * 10.0, y: 0.0, pressure: 0.5 })
+            .collect()
+    }
+
+    fn layer_with_line() -> InkLayer {
+        let mut l = InkLayer::new();
+        l.strokes.push(Stroke::new(1, 0, 0, 2.0, PenStyle::Pen, line(11), 1));
+        l
+    }
+
+    #[test]
+    fn partial_erase_splits_and_undo_restores() {
+        let mut l = layer_with_line();
+        let mut next = 10;
+        assert!(l.erase_partial_at(0, 50.0, 0.0, 6.0, 2, &mut next));
+        let visible: Vec<_> = l.strokes.iter().filter(|s| s.is_visible(2)).collect();
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|s| s.points.iter().all(|p| (p.x - 50.0).abs() >= 5.0)));
+        // Deshacer: en la revisión 1 se ve el original entero
+        let at1: Vec<_> = l.strokes.iter().filter(|s| s.is_visible(1)).collect();
+        assert_eq!(at1.len(), 1);
+        assert_eq!(at1[0].points.len(), 11);
+        // Nueva acción tras deshacer descarta los pedazos y restaura el original
+        l.truncate_after(1);
+        assert_eq!(l.strokes.len(), 1);
+        assert!(l.strokes[0].deleted_rev.is_none());
+    }
+
+    #[test]
+    fn transform_is_copy_on_write() {
+        let mut l = layer_with_line();
+        let mut next = 10;
+        let moved = l.transform(&[1], &Xform::translate(5.0, 5.0), 2, &mut next);
+        assert_eq!(moved, vec![10]);
+        // Segundo movimiento en la misma revisión modifica la copia, no crea otra
+        let moved2 = l.transform(&moved, &Xform::translate(5.0, 0.0), 2, &mut next);
+        assert_eq!(moved2, vec![10]);
+        assert_eq!(l.strokes.len(), 2);
+        assert_eq!(l.get(10).unwrap().points[0].x, 10.0);
+        assert!(l.get(1).unwrap().is_visible(1));
+        assert!(!l.get(1).unwrap().is_visible(2));
+    }
+
+    #[test]
+    fn lasso_selects_contained_strokes() {
+        let l = layer_with_line();
+        let poly = [(-5.0, -5.0), (200.0, -5.0), (200.0, 5.0), (-5.0, 5.0)];
+        assert_eq!(l.select_in_polygon(0, &poly, 1), vec![1]);
+        let small = [(-5.0, -5.0), (20.0, -5.0), (20.0, 5.0), (-5.0, 5.0)];
+        assert!(l.select_in_polygon(0, &small, 1).is_empty());
+    }
+
+    #[test]
+    fn erase_in_same_rev_removes_physically() {
+        let mut l = InkLayer::new();
+        l.strokes.push(Stroke::new(1, 0, 0, 2.0, PenStyle::Pen, line(3), 5));
+        assert!(l.erase_at(0, 10.0, 0.0, 3.0, 5));
+        assert!(l.strokes.is_empty());
+    }
+}

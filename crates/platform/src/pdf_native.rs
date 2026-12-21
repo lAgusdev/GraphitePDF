@@ -15,6 +15,8 @@ static NEXT_PDF_ID: AtomicU64 = AtomicU64::new(1);
 pub struct NativePdf {
     id: u64,
     doc: PdfDocument,
+    /// Tamaño de cada página en DIPs, leído una sola vez al abrir (evita llamadas WinRT por cuadro).
+    sizes: Vec<(f32, f32)>,
 }
 
 impl NativePdf {
@@ -37,9 +39,22 @@ impl NativePdf {
             .join()
             .map_err(|e| format!("PDF inválido o protegido con contraseña: {e}"))?;
 
+        let count = doc.PageCount().unwrap_or(0);
+        let mut sizes = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let size = doc
+                .GetPage(i)
+                .ok()
+                .and_then(|p| p.Size().ok())
+                .map(|s| (s.Width, s.Height))
+                .unwrap_or((816.0, 1056.0));
+            sizes.push(size);
+        }
+
         Ok(Self {
             id: NEXT_PDF_ID.fetch_add(1, Ordering::Relaxed),
             doc,
+            sizes,
         })
     }
 
@@ -48,14 +63,12 @@ impl NativePdf {
     }
 
     pub fn page_count(&self) -> u32 {
-        self.doc.PageCount().unwrap_or(0)
+        self.sizes.len() as u32
     }
 
-    /// Devuelve `(ancho, alto)` de la página en DIPs.
+    /// Devuelve `(ancho, alto)` de la página en DIPs (1 DIP = 1/96 de pulgada; ya considera CropBox y rotación).
     pub fn page_size(&self, index: u32) -> Option<(f32, f32)> {
-        let page = self.doc.GetPage(index).ok()?;
-        let size = page.Size().ok()?;
-        Some((size.Width, size.Height))
+        self.sizes.get(index as usize).copied()
     }
 
     pub(crate) fn raw_page(&self, index: u32) -> Option<PdfPage> {

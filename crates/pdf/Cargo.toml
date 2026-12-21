@@ -7,3 +7,4 @@ edition.workspace = true
 graphite_core = { path = "../graphite_core" }
 lopdf = "0.35"
 platform = { path = "../platform" }
+ttf-parser = "0.25"

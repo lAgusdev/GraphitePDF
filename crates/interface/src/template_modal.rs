@@ -3,10 +3,11 @@ use platform::{Color, Painter, Rect, TextAlign};
 
 use crate::{icons::draw_soft_shadow, theme::Theme};
 
-const ALL_TEMPLATES: [PageTemplate; 3] = [
+const ALL_TEMPLATES: [PageTemplate; 4] = [
     PageTemplate::Blank,
     PageTemplate::Ruled,
     PageTemplate::Grid,
+    PageTemplate::Dotted,
 ];
 
 pub enum TemplateModalAction {
@@ -52,7 +53,8 @@ impl TemplateModal {
 
     fn card_rect(&self, m: Rect, idx: usize) -> Rect {
         let gap = 14.0;
-        let card_w = (m.w - 40.0 - gap * 2.0) / 3.0;
+        let n = ALL_TEMPLATES.len() as f32;
+        let card_w = (m.w - 40.0 - gap * (n - 1.0)) / n;
         Rect {
             x: m.x + 20.0 + (idx as f32) * (card_w + gap),
             y: m.y + 74.0,
@@ -230,6 +232,18 @@ impl TemplateModal {
                             1.0,
                             line_col,
                         );
+                        y += step;
+                    }
+                }
+                PageTemplate::Dotted => {
+                    let step = 12.0;
+                    let mut y = sheet.y + step;
+                    while y <= sheet.y + sheet.h - 6.0 {
+                        let mut x = sheet.x + step;
+                        while x <= sheet.x + sheet.w - 6.0 {
+                            painter.fill_circle(x, y, 1.1, line_col);
+                            x += step;
+                        }
                         y += step;
                     }
                 }

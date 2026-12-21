@@ -14,8 +14,8 @@ struct ModalNotebook {
 
 #[derive(Debug, Clone)]
 struct ModalFolderGroup {
-    /// `None` representa cuadernos sin carpeta asignada.
-    folder_name: Option<String>,
+    /// Ruta completa de carpetas (vacía = cuadernos sin carpeta asignada).
+    folder_path: Vec<String>,
     display_name: String,
     expanded: bool,
     notebooks: Vec<ModalNotebook>,
@@ -54,6 +54,24 @@ impl ExportModal {
         self.groups.clear();
         self.scroll_offset = 0;
 
+        // Ruta completa de cada carpeta para recrear la jerarquía al importar
+        let path_of = |id: i64| {
+            let mut segs = Vec::new();
+            let mut cur = Some(id);
+            let mut guard = 0;
+            while let Some(fid) = cur {
+                guard += 1;
+                let Some(f) = folders.iter().find(|f| f.id == fid) else { break };
+                segs.push(f.name.clone());
+                cur = f.parent_id;
+                if guard > 32 {
+                    break;
+                }
+            }
+            segs.reverse();
+            segs
+        };
+
         for folder in folders {
             let items: Vec<ModalNotebook> = notebooks
                 .iter()
@@ -65,9 +83,10 @@ impl ExportModal {
                 })
                 .collect();
             if !items.is_empty() {
+                let folder_path = path_of(folder.id);
                 self.groups.push(ModalFolderGroup {
-                    folder_name: Some(folder.name.clone()),
-                    display_name: folder.name.clone(),
+                    display_name: folder_path.join(" / "),
+                    folder_path,
                     expanded: false,
                     notebooks: items,
                 });
@@ -85,7 +104,7 @@ impl ExportModal {
             .collect();
         if !unfiled.is_empty() {
             self.groups.push(ModalFolderGroup {
-                folder_name: None,
+                folder_path: Vec::new(),
                 display_name: "Sin carpeta".to_string(),
                 expanded: true,
                 notebooks: unfiled,
@@ -168,7 +187,7 @@ impl ExportModal {
             for nb in &group.notebooks {
                 if nb.selected {
                     out.push(ExportItem {
-                        folder_name: group.folder_name.clone(),
+                        folder_path: group.folder_path.clone(),
                         path: nb.path.clone(),
                         title: nb.title.clone(),
                     });

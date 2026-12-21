@@ -6,6 +6,7 @@ version = 4
 name = "GraphitePDF"
 version = "0.1.0"
 dependencies = [
+ "graphite_core",
  "interface",
  "platform",
  "winresource",
@@ -126,6 +127,7 @@ checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 name = "canvas"
 version = "0.1.0"
 dependencies = [
+ "graphite_core",
  "pdf",
  "platform",
 ]
@@ -669,6 +671,7 @@ dependencies = [
  "graphite_core",
  "lopdf",
  "platform",
+ "ttf-parser",
 ]
 
 [[package]]
@@ -1007,6 +1010,12 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "typenum"

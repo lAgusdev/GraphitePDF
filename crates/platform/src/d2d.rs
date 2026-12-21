@@ -1,22 +1,26 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use windows::{
     Foundation::Numerics::{Matrix3x2, Vector2},
     Win32::{
+        Foundation::D2DERR_RECREATE_TARGET,
         Graphics::{
             Direct2D::{
                 Common::{
                     D2D_COLOR_F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+                    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
+                    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING,
                     D2D1_PIXEL_FORMAT,
                 },
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-                D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND,
+                D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
+                D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
                 D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
                 D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-                ID2D1SolidColorBrush, ID2D1StrokeStyle,
+                ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
             },
             DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             Dxgi::{
@@ -37,13 +41,19 @@ use windows::{
 
 use crate::{
     pdf_native::NativePdf,
-    text::{TextAlign, TextEngine},
+    text::{TextAlign, with_engine},
 };
 
-/// Tope fijo de páginas PDF en caché de GPU (actual + anterior + siguiente: control estricto de RAM/VRAM).
-const MAX_CACHED_PAGES: usize = 3;
-/// Tope máximo de lado en píxeles por página cacheada para evitar explosión de memoria en zoom 300% + HiDPI.
-const MAX_PAGE_DIM: f32 = 1800.0;
+/// Presupuesto de VRAM para páginas PDF rasterizadas (se expulsan por LRU al superarlo).
+const PAGE_CACHE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
+/// Presupuesto de VRAM para miniaturas.
+const THUMB_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Tope de lado en píxeles por página cacheada (evita bitmaps gigantes al 300 % en HiDPI).
+const MAX_PAGE_DIM: f32 = 2800.0;
+/// Máximo de rasterizaciones nuevas por cuadro cuando hay una versión vieja para mostrar mientras tanto.
+const MAX_REFINES_PER_FRAME: u32 = 1;
+/// Máximo de miniaturas nuevas por cuadro.
+const MAX_THUMBS_PER_FRAME: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PageCacheKey {
@@ -56,10 +66,12 @@ struct PageCacheKey {
 struct CachedPage {
     key: PageCacheKey,
     bitmap: ID2D1Bitmap1,
+    bytes: usize,
+    last_frame: u64,
 }
 
 /// Color RGBA en rango 0.0..=1.0 (tipo seguro para el front).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
     pub r: f32,
     pub g: f32,
@@ -81,6 +93,10 @@ impl Color {
         }
     }
 
+    pub const fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
     fn to_d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F {
             r: self.r,
@@ -92,7 +108,7 @@ impl Color {
 }
 
 /// Rectángulo en píxeles lógicos (DIPs): independiente de la escala DPI del monitor.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Rect {
     pub x: f32,
     pub y: f32,
@@ -105,6 +121,51 @@ impl Rect {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
 
+    pub fn intersects(&self, o: &Rect) -> bool {
+        self.x <= o.x + o.w && o.x <= self.x + self.w && self.y <= o.y + o.h && o.y <= self.y + self.h
+    }
+
+    pub fn inflate(&self, d: f32) -> Rect {
+        Rect {
+            x: self.x - d,
+            y: self.y - d,
+            w: self.w + 2.0 * d,
+            h: self.h + 2.0 * d,
+        }
+    }
+
+    pub fn union(&self, o: &Rect) -> Rect {
+        let x0 = self.x.min(o.x);
+        let y0 = self.y.min(o.y);
+        let x1 = (self.x + self.w).max(o.x + o.w);
+        let y1 = (self.y + self.h).max(o.y + o.h);
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
+    }
+
+    /// Caja contenedora de un conjunto de puntos.
+    pub fn from_points(points: impl IntoIterator<Item = (f32, f32)>) -> Option<Rect> {
+        let mut it = points.into_iter();
+        let (fx, fy) = it.next()?;
+        let (mut x0, mut y0, mut x1, mut y1) = (fx, fy, fx, fy);
+        for (x, y) in it {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        Some(Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+    }
+
     fn to_d2d(self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.x,
@@ -115,17 +176,43 @@ impl Rect {
     }
 }
 
+/// Transformación de coordenadas de página a pantalla: `pantalla = página * escala + desplazamiento`.
+#[derive(Debug, Clone, Copy)]
+pub struct Transform2D {
+    pub sx: f32,
+    pub sy: f32,
+    pub tx: f32,
+    pub ty: f32,
+}
+
+impl Transform2D {
+    fn to_matrix(self) -> Matrix3x2 {
+        Matrix3x2 {
+            m11: self.sx,
+            m12: 0.0,
+            m21: 0.0,
+            m22: self.sy,
+            m31: self.tx,
+            m32: self.ty,
+        }
+    }
+}
+
+/// Geometría vectorial de Direct2D lista para reutilizar entre cuadros (independiente del dispositivo GPU).
+#[derive(Clone)]
+pub struct Geometry {
+    geom: ID2D1PathGeometry,
+}
+
+impl std::fmt::Debug for Geometry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Geometry")
+    }
+}
+
 /// "Mesa de dibujo" segura que recibe `on_paint`.
 pub struct Painter<'a> {
-    factory: &'a ID2D1Factory1,
-    context: &'a ID2D1DeviceContext,
-    pdf_context: &'a ID2D1DeviceContext,
-    brush: &'a ID2D1SolidColorBrush,
-    round_stroke: &'a ID2D1StrokeStyle,
-    app_logo: Option<&'a ID2D1Bitmap1>,
-    text: &'a TextEngine,
-    pdf_renderer: &'a IPdfRendererNative,
-    page_cache: &'a RefCell<Vec<CachedPage>>,
+    renderer: &'a D2dRenderer,
     dpi: f32,
     width: f32,
     height: f32,
@@ -137,120 +224,173 @@ impl<'a> Painter<'a> {
         (self.width, self.height)
     }
 
+    fn ctx(&self) -> &ID2D1DeviceContext {
+        &self.renderer.context
+    }
+
+    fn brush(&self, color: Color) -> &ID2D1SolidColorBrush {
+        let c = color.to_d2d();
+        unsafe {
+            self.renderer.brush.SetColor(&c);
+        }
+        &self.renderer.brush
+    }
+
     pub fn clear(&self, color: Color) {
         let c = color.to_d2d();
         unsafe {
-            self.context.Clear(Some(&c));
+            self.ctx().Clear(Some(&c));
         }
     }
 
     /// Dibuja el logo incrustado de la app (`icon.ico`) acelerado por GPU.
     pub fn draw_app_logo(&self, dest: Rect) -> bool {
-        let Some(bmp) = self.app_logo else {
+        let Some(bmp) = &self.renderer.app_logo else {
             return false;
         };
         let d = dest.to_d2d();
         unsafe {
-            self.context.DrawBitmap(
-                bmp,
-                Some(&d),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                None,
-                None,
-            );
+            self.ctx()
+                .DrawBitmap(bmp, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
         }
         true
     }
 
     pub fn fill_rect(&self, rect: Rect, color: Color) {
-        let c = color.to_d2d();
         let r = rect.to_d2d();
         unsafe {
-            self.brush.SetColor(&c);
-            self.context.FillRectangle(&r, self.brush);
+            self.ctx().FillRectangle(&r, self.brush(color));
         }
     }
 
     pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: Color) {
-        let c = color.to_d2d();
         let rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
             radiusX: radius,
             radiusY: radius,
         };
         unsafe {
-            self.brush.SetColor(&c);
-            self.context.FillRoundedRectangle(&rr, self.brush);
+            self.ctx().FillRoundedRectangle(&rr, self.brush(color));
         }
     }
 
     pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, color: Color, stroke_width: f32) {
-        let c = color.to_d2d();
         let rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
             radiusX: radius,
             radiusY: radius,
         };
         unsafe {
-            self.brush.SetColor(&c);
-            self.context
-                .DrawRoundedRectangle(&rr, self.brush, stroke_width, None);
+            self.ctx()
+                .DrawRoundedRectangle(&rr, self.brush(color), stroke_width, None);
+        }
+    }
+
+    /// Contorno rectangular punteado o continuo (marco de selección, formas).
+    pub fn stroke_rect_styled(&self, rect: Rect, color: Color, stroke_width: f32, dashed: bool) {
+        let r = rect.to_d2d();
+        let style = if dashed {
+            Some(&self.renderer.dash_stroke)
+        } else {
+            Some(&self.renderer.round_stroke)
+        };
+        unsafe {
+            self.ctx().DrawRectangle(&r, self.brush(color), stroke_width, style);
         }
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, color: Color) {
-        let rect = Rect {
-            x: cx - radius,
-            y: cy - radius,
-            w: radius * 2.0,
-            h: radius * 2.0,
+        let e = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
         };
-        self.fill_rounded_rect(rect, radius, color);
+        unsafe {
+            self.ctx().FillEllipse(&e, self.brush(color));
+        }
     }
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, color: Color, stroke_width: f32) {
-        let rect = Rect {
-            x: cx - radius,
-            y: cy - radius,
-            w: radius * 2.0,
-            h: radius * 2.0,
+        let e = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
         };
-        self.stroke_rounded_rect(rect, radius, color, stroke_width);
+        unsafe {
+            self.ctx().DrawEllipse(&e, self.brush(color), stroke_width, None);
+        }
     }
 
     /// Dibuja el contorno de un círculo/elipse inscrito en `rect`.
     pub fn stroke_ellipse(&self, rect: Rect, color: Color, stroke_width: f32) {
-        let c = color.to_d2d();
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect.to_d2d(),
+        self.stroke_ellipse_styled(rect, color, stroke_width, false);
+    }
+
+    pub fn stroke_ellipse_styled(&self, rect: Rect, color: Color, stroke_width: f32, dashed: bool) {
+        let e = D2D1_ELLIPSE {
+            point: Vector2 {
+                x: rect.x + rect.w * 0.5,
+                y: rect.y + rect.h * 0.5,
+            },
+            radiusX: rect.w * 0.5,
+            radiusY: rect.h * 0.5,
+        };
+        let style = if dashed {
+            &self.renderer.dash_stroke
+        } else {
+            &self.renderer.round_stroke
+        };
+        unsafe {
+            self.ctx().DrawEllipse(&e, self.brush(color), stroke_width, style);
+        }
+    }
+
+    pub fn fill_ellipse(&self, rect: Rect, color: Color) {
+        let e = D2D1_ELLIPSE {
+            point: Vector2 {
+                x: rect.x + rect.w * 0.5,
+                y: rect.y + rect.h * 0.5,
+            },
             radiusX: rect.w * 0.5,
             radiusY: rect.h * 0.5,
         };
         unsafe {
-            self.brush.SetColor(&c);
-            self.context
-                .DrawRoundedRectangle(&rr, self.brush, stroke_width, None);
+            self.ctx().FillEllipse(&e, self.brush(color));
         }
     }
 
-    /// Dibuja un segmento de tinta con extremos redondeados (acelerado por GPU).
+    /// Dibuja un segmento con extremos redondeados (acelerado por GPU).
     pub fn draw_line_round(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: Color) {
-        let c = color.to_d2d();
+        self.draw_line_styled(x1, y1, x2, y2, width, color, false);
+    }
+
+    pub fn draw_line_styled(
+        &self,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        color: Color,
+        dashed: bool,
+    ) {
+        let style = if dashed {
+            &self.renderer.dash_stroke
+        } else {
+            &self.renderer.round_stroke
+        };
         unsafe {
-            self.brush.SetColor(&c);
-            self.context.DrawLine(
+            self.ctx().DrawLine(
                 Vector2 { x: x1, y: y1 },
                 Vector2 { x: x2, y: y2 },
-                self.brush,
+                self.brush(color),
                 width,
-                self.round_stroke,
+                style,
             );
         }
     }
 
     /// Dibuja una curva suave con interpolación cuadrática de Bézier (puntos medios) en 1 sola pasada GPU.
-    /// Elimina los vértices poligonales sin guardar puntos extra en RAM y sin superponer transparencias.
     pub fn draw_smooth_curve(&self, points: &[(f32, f32)], width: f32, color: Color) {
         if points.len() < 2 {
             return;
@@ -259,20 +399,109 @@ impl<'a> Painter<'a> {
             self.draw_line_round(points[0].0, points[0].1, points[1].0, points[1].1, width, color);
             return;
         }
+        if let Some(g) = self.build_stroke_path(points, true) {
+            unsafe {
+                self.ctx()
+                    .DrawGeometry(&g.geom, self.brush(color), width, &self.renderer.round_stroke);
+            }
+        }
+    }
 
-        let Ok(path) = (unsafe { self.factory.CreatePathGeometry() }) else {
+    /// Dibuja una polilínea (abierta o cerrada, continua o punteada) en una sola pasada de Direct2D.
+    pub fn stroke_polyline(
+        &self,
+        points: &[(f32, f32)],
+        width: f32,
+        color: Color,
+        closed: bool,
+        dashed: bool,
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        let Some(g) = self.build_path(&[points.to_vec()], false, closed) else {
             return;
         };
-        let Ok(sink) = (unsafe { path.Open() }) else {
-            return;
-        };
-
-        let start = Vector2 {
-            x: points[0].0,
-            y: points[0].1,
+        let style = if dashed {
+            &self.renderer.dash_stroke
+        } else {
+            &self.renderer.round_stroke
         };
         unsafe {
-            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+            self.ctx().DrawGeometry(&g.geom, self.brush(color), width, style);
+        }
+    }
+
+    pub fn draw_polyline_round(&self, points: &[(f32, f32)], width: f32, color: Color) {
+        self.stroke_polyline(points, width, color, false, false);
+    }
+
+    /// Rellena un polígono cerrado.
+    pub fn fill_polygon(&self, points: &[(f32, f32)], color: Color) {
+        if points.len() < 3 {
+            return;
+        }
+        if let Some(g) = self.build_path(&[points.to_vec()], true, true) {
+            unsafe {
+                self.ctx().FillGeometry(&g.geom, self.brush(color), None);
+            }
+        }
+    }
+
+    fn build_path(&self, contours: &[Vec<(f32, f32)>], filled: bool, closed: bool) -> Option<Geometry> {
+        let geom = unsafe { self.renderer.factory.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        unsafe {
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for c in contours {
+                if c.len() < 2 {
+                    continue;
+                }
+                sink.BeginFigure(
+                    Vector2 { x: c[0].0, y: c[0].1 },
+                    if filled {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                let rest: Vec<Vector2> = c[1..].iter().map(|&(x, y)| Vector2 { x, y }).collect();
+                sink.AddLines(&rest);
+                sink.EndFigure(if closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+            }
+            sink.Close().ok()?;
+        }
+        Some(Geometry { geom: geom.into() })
+    }
+
+    /// Construye una geometría rellenable (modo *winding*) a partir de contornos cerrados.
+    /// Se guarda en caché por trazo y se reutiliza en cada cuadro con [`Painter::fill_geometry`].
+    pub fn build_fill_geometry(&self, contours: &[Vec<(f32, f32)>]) -> Option<Geometry> {
+        self.build_path(contours, true, true)
+    }
+
+    /// Construye un trazado abierto (opcionalmente suavizado con Bézier cuadráticas por puntos medios).
+    pub fn build_stroke_path(&self, points: &[(f32, f32)], smooth: bool) -> Option<Geometry> {
+        if points.len() < 2 {
+            return None;
+        }
+        if !smooth || points.len() < 3 {
+            return self.build_path(&[points.to_vec()], false, false);
+        }
+        let geom = unsafe { self.renderer.factory.CreatePathGeometry() }.ok()?;
+        let sink = unsafe { geom.Open() }.ok()?;
+        unsafe {
+            sink.BeginFigure(
+                Vector2 {
+                    x: points[0].0,
+                    y: points[0].1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
             for i in 1..(points.len() - 1) {
                 let ctrl = Vector2 {
                     x: points[i].0,
@@ -288,56 +517,45 @@ impl<'a> Painter<'a> {
                 });
             }
             let last = points[points.len() - 1];
-            let prev = points[points.len() - 2];
-            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: Vector2 { x: prev.0, y: prev.1 },
-                point2: Vector2 { x: last.0, y: last.1 },
+            sink.AddLine(Vector2 {
+                x: last.0,
+                y: last.1,
             });
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            let _ = sink.Close();
-
-            let c = color.to_d2d();
-            self.brush.SetColor(&c);
-            self.context
-                .DrawGeometry(&path, self.brush, width, self.round_stroke);
+            sink.Close().ok()?;
         }
+        Some(Geometry { geom: geom.into() })
     }
 
-    /// Dibuja una polilínea completa en una sola pasada de Direct2D (`ID2D1PathGeometry`),
-    /// evitando que trazos semitransparentes (como el resaltador) se superpongan en los vértices.
-    pub fn draw_polyline_round(&self, points: &[(f32, f32)], width: f32, color: Color) {
-        if points.len() < 2 {
-            return;
-        }
-        let Ok(path) = (unsafe { self.factory.CreatePathGeometry() }) else {
-            return;
-        };
-        let Ok(sink) = (unsafe { path.Open() }) else {
-            return;
-        };
-
-        let start = Vector2 {
-            x: points[0].0,
-            y: points[0].1,
-        };
-        let rest: Vec<Vector2> = points[1..]
-            .iter()
-            .map(|&(x, y)| Vector2 { x, y })
-            .collect();
-
+    /// Rellena una geometría cacheada aplicando la transformación página → pantalla.
+    pub fn fill_geometry(&self, geometry: &Geometry, xf: Transform2D, color: Color) {
+        let m = xf.to_matrix();
+        let identity = Matrix3x2::identity();
         unsafe {
-            sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddLines(&rest);
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            let _ = sink.Close();
-
-            let c = color.to_d2d();
-            self.brush.SetColor(&c);
-            self.context
-                .DrawGeometry(&path, self.brush, width, self.round_stroke);
+            self.ctx().SetTransform(&m);
+            self.ctx().FillGeometry(&geometry.geom, self.brush(color), None);
+            self.ctx().SetTransform(&identity);
         }
     }
 
+    /// Traza una geometría cacheada; `screen_width` es el grosor final en pantalla (DIPs).
+    pub fn stroke_geometry(&self, geometry: &Geometry, xf: Transform2D, screen_width: f32, color: Color) {
+        let avg = ((xf.sx.abs() + xf.sy.abs()) * 0.5).max(1e-4);
+        let m = xf.to_matrix();
+        let identity = Matrix3x2::identity();
+        unsafe {
+            self.ctx().SetTransform(&m);
+            self.ctx().DrawGeometry(
+                &geometry.geom,
+                self.brush(color),
+                screen_width / avg,
+                &self.renderer.round_stroke,
+            );
+            self.ctx().SetTransform(&identity);
+        }
+    }
+
+    /// Texto de una línea centrado verticalmente en `rect` (recortado al rectángulo).
     pub fn draw_text(
         &self,
         text: &str,
@@ -347,34 +565,78 @@ impl<'a> Painter<'a> {
         align: TextAlign,
         color: Color,
     ) {
-        let Ok(format) = self.text.create_format(size, bold, align) else {
+        let Some(format) = with_engine(|e| e.format(size, bold, align, false)).flatten() else {
             return;
         };
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let d2d_rect = rect.to_d2d();
-        let c = color.to_d2d();
-
         unsafe {
-            self.brush.SetColor(&c);
-            self.context.DrawText(
+            self.ctx().DrawText(
                 &utf16,
                 &format,
                 &d2d_rect,
-                self.brush,
+                self.brush(color),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }
 
+    /// Texto multilínea con salto de línea automático (`max_width > 0`) desde el origen `(x, y)`.
+    pub fn draw_text_block(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(layout) = with_engine(|e| e.layout(text, size, bold, max_width)).flatten() else {
+            return;
+        };
+        unsafe {
+            self.ctx().DrawTextLayout(
+                Vector2 { x, y },
+                &layout,
+                self.brush(color),
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+
+    /// Recorta todo el dibujo posterior al rectángulo dado hasta llamar a [`Painter::pop_clip`].
+    pub fn push_clip(&self, rect: Rect) {
+        let r = rect.to_d2d();
+        unsafe {
+            self.ctx().PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.ctx().PopAxisAlignedClip();
+        }
+    }
+
     /// Libera la caché de páginas PDF en GPU (útil al volver a Inicio o cambiar a cuadernos sin PDF).
     pub fn clear_pdf_cache(&self) {
-        self.page_cache.borrow_mut().clear();
+        self.renderer.page_cache.borrow_mut().clear();
+    }
+
+    /// Mientras el usuario hace zoom o desplaza rápido, evita rasterizar páginas nuevas en este cuadro
+    /// si existe una versión anterior para estirar (se refinan después, sin trabar la interacción).
+    pub fn set_defer_pdf_renders(&self, defer: bool) {
+        self.renderer.defer.set(defer);
     }
 
     /// Renderiza una página PDF usando la caché LRU en GPU (`ID2D1Bitmap1`).
-    /// Si ya está cacheada a esta resolución, copia el bitmap en <0.1ms sin llamar a `Windows.Data.Pdf`.
     pub fn draw_pdf_page(&self, pdf: &NativePdf, page_index: u32, dest: Rect) {
+        let r = self.renderer;
         let scale = self.dpi / 96.0;
         let raw_w = (dest.w * scale).max(1.0);
         let raw_h = (dest.h * scale).max(1.0);
@@ -387,44 +649,61 @@ impl<'a> Painter<'a> {
             width_px,
             height_px,
         };
+        let frame = r.frame.get();
 
-        // 1. Buscar en la caché LRU en GPU
-        let cached_bitmap = {
-            let mut cache = self.page_cache.borrow_mut();
-            if let Some(pos) = cache.iter().position(|e| e.key == key) {
-                let entry = cache.remove(pos);
-                let bmp = entry.bitmap.clone();
-                cache.insert(0, entry);
-                Some(bmp)
-            } else {
-                None
-            }
+        let exact = {
+            let mut cache = r.page_cache.borrow_mut();
+            cache.iter_mut().find(|e| e.key == key).map(|e| {
+                e.last_frame = frame;
+                e.bitmap.clone()
+            })
         };
 
-        let bitmap = if let Some(bmp) = cached_bitmap {
-            bmp
+        let bitmap = if let Some(b) = exact {
+            b
         } else {
-            // 2. Cache MISS: renderizamos una sola vez a un ID2D1Bitmap1 offscreen en GPU
-            let Some(bmp) = self.rasterize_pdf_page(pdf, page_index, width_px, height_px) else {
-                return;
+            // Versión vieja (otra resolución) para estirar mientras tanto
+            let stale = {
+                let mut cache = r.page_cache.borrow_mut();
+                cache
+                    .iter_mut()
+                    .filter(|e| e.key.doc_id == key.doc_id && e.key.page_index == page_index)
+                    .max_by_key(|e| e.key.width_px)
+                    .map(|e| {
+                        e.last_frame = frame;
+                        e.bitmap.clone()
+                    })
             };
-            let mut cache = self.page_cache.borrow_mut();
-            if cache.len() >= MAX_CACHED_PAGES {
-                cache.pop(); // Expulsa la página menos usada recientemente
+            let budget_left = r.renders_this_frame.get() < MAX_REFINES_PER_FRAME;
+            match stale {
+                Some(old) if r.defer.get() || !budget_left => {
+                    r.pending.set(true);
+                    old
+                }
+                _ => {
+                    let Some(bmp) = r.rasterize_pdf_page(pdf, page_index, width_px, height_px) else {
+                        return;
+                    };
+                    r.renders_this_frame.set(r.renders_this_frame.get() + 1);
+                    let bytes = (width_px as usize) * (height_px as usize) * 4;
+                    let mut cache = r.page_cache.borrow_mut();
+                    // Al llegar la versión nítida, descartamos las otras resoluciones de esta página
+                    cache.retain(|e| !(e.key.doc_id == key.doc_id && e.key.page_index == page_index));
+                    cache.push(CachedPage {
+                        key,
+                        bitmap: bmp.clone(),
+                        bytes,
+                        last_frame: frame,
+                    });
+                    evict_to_budget(&mut cache, PAGE_CACHE_BUDGET_BYTES, frame);
+                    bmp
+                }
             }
-            cache.insert(
-                0,
-                CachedPage {
-                    key,
-                    bitmap: bmp.clone(),
-                },
-            );
-            bmp
         };
 
         let dest_rect = dest.to_d2d();
         unsafe {
-            self.context.DrawBitmap(
+            self.ctx().DrawBitmap(
                 &bitmap,
                 Some(&dest_rect),
                 1.0,
@@ -432,6 +711,252 @@ impl<'a> Painter<'a> {
                 None,
                 None,
             );
+        }
+    }
+
+    /// Dibuja una miniatura de página (caché separada para no expulsar las páginas grandes).
+    /// Devuelve `false` si todavía no está lista (se pinta un marcador y se reintenta luego).
+    pub fn draw_pdf_thumbnail(&self, pdf: &NativePdf, page_index: u32, dest: Rect) -> bool {
+        let r = self.renderer;
+        let scale = self.dpi / 96.0;
+        let width_px = (dest.w * scale).round().max(1.0) as u32;
+        let height_px = (dest.h * scale).round().max(1.0) as u32;
+        let key = PageCacheKey {
+            doc_id: pdf.id(),
+            page_index,
+            width_px,
+            height_px,
+        };
+        let frame = r.frame.get();
+        let cached = {
+            let mut cache = r.thumb_cache.borrow_mut();
+            cache.iter_mut().find(|e| e.key == key).map(|e| {
+                e.last_frame = frame;
+                e.bitmap.clone()
+            })
+        };
+        let bitmap = match cached {
+            Some(b) => b,
+            None => {
+                if r.thumbs_this_frame.get() >= MAX_THUMBS_PER_FRAME {
+                    r.pending.set(true);
+                    return false;
+                }
+                let Some(bmp) = r.rasterize_pdf_page(pdf, page_index, width_px, height_px) else {
+                    return false;
+                };
+                r.thumbs_this_frame.set(r.thumbs_this_frame.get() + 1);
+                let mut cache = r.thumb_cache.borrow_mut();
+                cache.push(CachedPage {
+                    key,
+                    bitmap: bmp.clone(),
+                    bytes: (width_px as usize) * (height_px as usize) * 4,
+                    last_frame: frame,
+                });
+                evict_to_budget(&mut cache, THUMB_CACHE_BUDGET_BYTES, frame);
+                bmp
+            }
+        };
+        let d = dest.to_d2d();
+        unsafe {
+            self.ctx()
+                .DrawBitmap(&bitmap, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+        true
+    }
+}
+
+/// Expulsa entradas LRU hasta quedar dentro del presupuesto, sin tocar las usadas en el cuadro actual.
+fn evict_to_budget(cache: &mut Vec<CachedPage>, budget: usize, frame: u64) {
+    let mut total: usize = cache.iter().map(|e| e.bytes).sum();
+    while total > budget {
+        let Some((idx, _)) = cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.last_frame != frame)
+            .min_by_key(|(_, e)| e.last_frame)
+        else {
+            break;
+        };
+        total -= cache[idx].bytes;
+        cache.swap_remove(idx);
+    }
+}
+
+/// Resultado de dibujar un cuadro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenderOutcome {
+    Ok,
+    /// El dispositivo GPU se perdió (driver reiniciado, GPU cambiada): hay que recrear todo.
+    DeviceLost,
+}
+
+pub(crate) struct D2dRenderer {
+    factory: ID2D1Factory1,
+    _device: ID2D1Device,
+    context: ID2D1DeviceContext,
+    pdf_context: ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    round_stroke: ID2D1StrokeStyle,
+    dash_stroke: ID2D1StrokeStyle,
+    app_logo: Option<ID2D1Bitmap1>,
+    pdf_renderer: IPdfRendererNative,
+    page_cache: RefCell<Vec<CachedPage>>,
+    thumb_cache: RefCell<Vec<CachedPage>>,
+    frame: Cell<u64>,
+    renders_this_frame: Cell<u32>,
+    thumbs_this_frame: Cell<u32>,
+    pending: Cell<bool>,
+    defer: Cell<bool>,
+}
+
+/// Crea la fábrica de Direct2D (se conserva aunque se pierda el dispositivo: las geometrías cacheadas siguen valiendo).
+pub(crate) fn create_factory() -> Result<ID2D1Factory1, String> {
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+        .map_err(|e| format!("D2D1CreateFactory falló: {e}"))
+}
+
+impl D2dRenderer {
+    pub fn new(
+        factory: &ID2D1Factory1,
+        dxgi_device: &IDXGIDevice,
+        swap_chain: &IDXGISwapChain1,
+        dpi: f32,
+        icon: HICON,
+    ) -> Result<Self, String> {
+        let device = unsafe { factory.CreateDevice(dxgi_device) }
+            .map_err(|e| format!("CreateDevice D2D falló: {e}"))?;
+
+        let context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            .map_err(|e| format!("CreateDeviceContext falló: {e}"))?;
+
+        let pdf_context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
+            .map_err(|e| format!("CreateDeviceContext (PDF) falló: {e}"))?;
+
+        let initial_color = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let brush = unsafe { context.CreateSolidColorBrush(&initial_color, None) }
+            .map_err(|e| format!("CreateSolidColorBrush falló: {e}"))?;
+
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let round_stroke: ID2D1StrokeStyle =
+            unsafe { factory.CreateStrokeStyle(&stroke_props, None) }
+                .map_err(|e| format!("CreateStrokeStyle falló: {e}"))?
+                .into();
+
+        let dash_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+            startCap: D2D1_CAP_STYLE_FLAT,
+            endCap: D2D1_CAP_STYLE_FLAT,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            dashStyle: D2D1_DASH_STYLE_DASH,
+            ..Default::default()
+        };
+        let dash_stroke: ID2D1StrokeStyle = unsafe { factory.CreateStrokeStyle(&dash_props, None) }
+            .map_err(|e| format!("CreateStrokeStyle (dash) falló: {e}"))?
+            .into();
+
+        let pdf_renderer = unsafe { PdfCreateRenderer(dxgi_device) }
+            .map_err(|e| format!("PdfCreateRenderer falló: {e}"))?;
+        let app_logo = load_logo_bitmap(&context, icon);
+
+        let renderer = Self {
+            factory: factory.clone(),
+            _device: device,
+            context,
+            pdf_context,
+            brush,
+            round_stroke,
+            dash_stroke,
+            app_logo,
+            pdf_renderer,
+            page_cache: RefCell::new(Vec::new()),
+            thumb_cache: RefCell::new(Vec::new()),
+            frame: Cell::new(0),
+            renders_this_frame: Cell::new(0),
+            thumbs_this_frame: Cell::new(0),
+            pending: Cell::new(false),
+            defer: Cell::new(false),
+        };
+        renderer.attach_swap_chain(swap_chain, dpi)?;
+        Ok(renderer)
+    }
+
+    pub fn detach_target(&self) {
+        unsafe {
+            self.context.SetTarget(None);
+        }
+    }
+
+    pub fn clear_cache(&self) {
+        self.page_cache.borrow_mut().clear();
+        self.thumb_cache.borrow_mut().clear();
+    }
+
+    /// `true` si en el último cuadro quedaron páginas o miniaturas por refinar.
+    pub fn take_pending(&self) -> bool {
+        self.pending.replace(false)
+    }
+
+    pub fn attach_swap_chain(&self, swap_chain: &IDXGISwapChain1, dpi: f32) -> Result<(), String> {
+        let surface: IDXGISurface =
+            unsafe { swap_chain.GetBuffer(0) }.map_err(|e| e.to_string())?;
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+
+        let bitmap = unsafe { self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
+            .map_err(|e| format!("CreateBitmapFromDxgiSurface falló: {e}"))?;
+
+        unsafe {
+            self.context.SetTarget(&bitmap);
+            self.context.SetDpi(dpi, dpi);
+        }
+        Ok(())
+    }
+
+    pub fn render(
+        &self,
+        dpi: f32,
+        logical_w: f32,
+        logical_h: f32,
+        draw: impl FnOnce(&mut Painter),
+    ) -> RenderOutcome {
+        self.frame.set(self.frame.get() + 1);
+        self.renders_this_frame.set(0);
+        self.thumbs_this_frame.set(0);
+        self.defer.set(false);
+        unsafe {
+            self.context.BeginDraw();
+        }
+        let mut painter = Painter {
+            renderer: self,
+            dpi,
+            width: logical_w,
+            height: logical_h,
+        };
+        draw(&mut painter);
+        let res = unsafe { self.context.EndDraw(None, None) };
+        match res {
+            Err(e) if e.code() == D2DERR_RECREATE_TARGET => RenderOutcome::DeviceLost,
+            _ => RenderOutcome::Ok,
         }
     }
 
@@ -500,149 +1025,14 @@ impl<'a> Painter<'a> {
             self.pdf_context.SetTransform(&identity);
             self.pdf_context.BeginDraw();
             self.pdf_context.Clear(Some(&white));
-            let _ = self.pdf_renderer.RenderPageToDeviceContext(
-                &page,
-                self.pdf_context,
-                Some(&params),
-            );
+            let _ = self
+                .pdf_renderer
+                .RenderPageToDeviceContext(&page, &self.pdf_context, Some(&params));
             let _ = self.pdf_context.EndDraw(None, None);
             self.pdf_context.SetTarget(None);
         }
 
         Some(bitmap)
-    }
-}
-
-pub(crate) struct D2dRenderer {
-    _factory: ID2D1Factory1,
-    _device: ID2D1Device,
-    context: ID2D1DeviceContext,
-    pdf_context: ID2D1DeviceContext,
-    brush: ID2D1SolidColorBrush,
-    round_stroke: ID2D1StrokeStyle,
-    app_logo: Option<ID2D1Bitmap1>,
-    text: TextEngine,
-    pdf_renderer: IPdfRendererNative,
-    page_cache: RefCell<Vec<CachedPage>>,
-}
-
-impl D2dRenderer {
-    pub fn new(
-        dxgi_device: &IDXGIDevice,
-        swap_chain: &IDXGISwapChain1,
-        dpi: f32,
-        icon: HICON,
-    ) -> Result<Self, String> {
-        let factory: ID2D1Factory1 =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|e| format!("D2D1CreateFactory falló: {e}"))?;
-
-        let device = unsafe { factory.CreateDevice(dxgi_device) }
-            .map_err(|e| format!("CreateDevice D2D falló: {e}"))?;
-
-        let context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
-            .map_err(|e| format!("CreateDeviceContext falló: {e}"))?;
-
-        let pdf_context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
-            .map_err(|e| format!("CreateDeviceContext (PDF) falló: {e}"))?;
-
-        let initial_color = D2D1_COLOR_F {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 1.0,
-        };
-        let brush = unsafe { context.CreateSolidColorBrush(&initial_color, None) }
-            .map_err(|e| format!("CreateSolidColorBrush falló: {e}"))?;
-
-        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES1 {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            ..Default::default()
-        };
-        let round_stroke: ID2D1StrokeStyle = unsafe { factory.CreateStrokeStyle(&stroke_props, None) }
-            .map_err(|e| format!("CreateStrokeStyle falló: {e}"))?
-            .into();
-
-        let text = TextEngine::new()?;
-        let pdf_renderer = unsafe { PdfCreateRenderer(dxgi_device) }
-            .map_err(|e| format!("PdfCreateRenderer falló: {e}"))?;
-        let app_logo = load_logo_bitmap(&context, icon);
-
-        let renderer = Self {
-            _factory: factory,
-            _device: device,
-            context,
-            pdf_context,
-            brush,
-            round_stroke,
-            app_logo,
-            text,
-            pdf_renderer,
-            page_cache: RefCell::new(Vec::with_capacity(MAX_CACHED_PAGES)),
-        };
-        renderer.attach_swap_chain(swap_chain, dpi)?;
-        Ok(renderer)
-    }
-
-    pub fn detach_target(&self) {
-        unsafe {
-            self.context.SetTarget(None);
-        }
-    }
-
-    pub fn clear_cache(&self) {
-        self.page_cache.borrow_mut().clear();
-    }
-
-    pub fn attach_swap_chain(&self, swap_chain: &IDXGISwapChain1, dpi: f32) -> Result<(), String> {
-        let surface: IDXGISurface =
-            unsafe { swap_chain.GetBuffer(0) }.map_err(|e| e.to_string())?;
-
-        let props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            ..Default::default()
-        };
-
-        let bitmap = unsafe { self.context.CreateBitmapFromDxgiSurface(&surface, Some(&props)) }
-            .map_err(|e| format!("CreateBitmapFromDxgiSurface falló: {e}"))?;
-
-        unsafe {
-            self.context.SetTarget(&bitmap);
-            self.context.SetDpi(dpi, dpi);
-        }
-        Ok(())
-    }
-
-    pub fn render(&self, dpi: f32, logical_w: f32, logical_h: f32, draw: impl FnOnce(&mut Painter)) {
-        unsafe {
-            self.context.BeginDraw();
-        }
-        let mut painter = Painter {
-            factory: &self._factory,
-            context: &self.context,
-            pdf_context: &self.pdf_context,
-            brush: &self.brush,
-            round_stroke: &self.round_stroke,
-            app_logo: self.app_logo.as_ref(),
-            text: &self.text,
-            pdf_renderer: &self.pdf_renderer,
-            page_cache: &self.page_cache,
-            dpi,
-            width: logical_w,
-            height: logical_h,
-        };
-        draw(&mut painter);
-        unsafe {
-            let _ = self.context.EndDraw(None, None);
-        }
     }
 }
 
@@ -669,4 +1059,3 @@ fn load_logo_bitmap(context: &ID2D1DeviceContext, icon: HICON) -> Option<ID2D1Bi
         context.CreateBitmapFromWicBitmap(&converter, None).ok()
     }
 }
-

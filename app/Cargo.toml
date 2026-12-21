@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 platform = { path = "../crates/platform" }
 interface = { path = "../crates/interface" }
+graphite_core = { path = "../crates/graphite_core" }
 
 [build-dependencies]
 winresource = "0.1"

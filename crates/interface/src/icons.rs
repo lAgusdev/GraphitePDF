@@ -83,6 +83,17 @@ pub fn draw_shape_icon(painter: &Painter, kind: ShapeKind, rect: Rect, color: Co
         ShapeKind::Circle => {
             painter.stroke_circle(cx, cy, 6.5, color, 1.8);
         }
+        ShapeKind::DoubleArrow => {
+            painter.draw_line_round(cx - 6.0, cy + 5.5, cx + 6.0, cy - 5.5, 1.9, color);
+            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 1.0, cy - 5.5, 1.9, color);
+            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 6.0, cy - 0.5, 1.9, color);
+            painter.draw_line_round(cx - 6.0, cy + 5.5, cx - 1.0, cy + 5.5, 1.9, color);
+            painter.draw_line_round(cx - 6.0, cy + 5.5, cx - 6.0, cy + 0.5, 1.9, color);
+        }
+        ShapeKind::Triangle => {
+            let pts = [(cx, cy - 6.5), (cx + 7.0, cy + 6.0), (cx - 7.0, cy + 6.0)];
+            painter.stroke_polyline(&pts, 1.8, color, true, false);
+        }
     }
 }
 

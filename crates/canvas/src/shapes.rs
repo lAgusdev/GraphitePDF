@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
+use graphite_core::ShapeData;
 use platform::{Color, Painter, Rect};
 
-use crate::ink::dist_sq_point_to_segment;
+use crate::geometry::{Xform, dist_point_to_ellipse, dist_point_to_polyline, point_in_polygon};
 
 const SHAPE_HOLD_DELAY: Duration = Duration::from_millis(350);
+/// Opacidad del relleno de figuras cerradas (igual en pantalla y en el PDF exportado).
+pub const SHAPE_FILL_ALPHA: f32 = 0.3;
 
 /// Tipos de formas geométricas disponibles en el popover de Formas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,16 +16,44 @@ pub enum ShapeKind {
     Arrow,
     Rect,
     Circle,
+    Triangle,
+    DoubleArrow,
 }
 
 impl ShapeKind {
+    pub const ALL: [ShapeKind; 6] = [
+        ShapeKind::Line,
+        ShapeKind::Arrow,
+        ShapeKind::DoubleArrow,
+        ShapeKind::Rect,
+        ShapeKind::Circle,
+        ShapeKind::Triangle,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             ShapeKind::Line => "Línea",
             ShapeKind::Arrow => "Flecha",
-            ShapeKind::Rect => "Cuadrado",
-            ShapeKind::Circle => "Círculo",
+            ShapeKind::Rect => "Rectángulo",
+            ShapeKind::Circle => "Elipse",
+            ShapeKind::Triangle => "Triángulo",
+            ShapeKind::DoubleArrow => "Doble flecha",
         }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            ShapeKind::Line => "Line",
+            ShapeKind::Arrow => "Arrow",
+            ShapeKind::Rect => "Rectangle",
+            ShapeKind::Circle => "Ellipse",
+            ShapeKind::Triangle => "Triangle",
+            ShapeKind::DoubleArrow => "Double arrow",
+        }
+    }
+
+    pub const fn is_closed(self) -> bool {
+        matches!(self, ShapeKind::Rect | ShapeKind::Circle | ShapeKind::Triangle)
     }
 
     pub const fn to_u8(self) -> u8 {
@@ -31,6 +62,8 @@ impl ShapeKind {
             ShapeKind::Arrow => 1,
             ShapeKind::Rect => 2,
             ShapeKind::Circle => 3,
+            ShapeKind::Triangle => 4,
+            ShapeKind::DoubleArrow => 5,
         }
     }
 
@@ -39,14 +72,17 @@ impl ShapeKind {
             1 => ShapeKind::Arrow,
             2 => ShapeKind::Rect,
             3 => ShapeKind::Circle,
+            4 => ShapeKind::Triangle,
+            5 => ShapeKind::DoubleArrow,
             _ => ShapeKind::Line,
         }
     }
 }
 
 /// Forma geométrica guardada en **coordenadas de página** (escala con el zoom y scroll).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shape {
+    pub uid: u64,
     pub page_index: u32,
     pub kind: ShapeKind,
     pub x1: f32,
@@ -55,8 +91,135 @@ pub struct Shape {
     pub y2: f32,
     pub color_hex: u32,
     pub stroke_width: f32,
+    pub fill_hex: Option<u32>,
+    pub dashed: bool,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
+}
+
+impl Shape {
+    pub fn from_data(d: ShapeData) -> Self {
+        Self {
+            uid: d.uid,
+            page_index: d.page_index,
+            kind: ShapeKind::from_u8(d.kind),
+            x1: d.x1,
+            y1: d.y1,
+            x2: d.x2,
+            y2: d.y2,
+            color_hex: d.color_hex,
+            stroke_width: d.stroke_width,
+            fill_hex: d.fill_hex,
+            dashed: d.dashed,
+            created_rev: d.created_rev,
+            deleted_rev: d.deleted_rev,
+        }
+    }
+
+    pub fn to_data(&self) -> ShapeData {
+        ShapeData {
+            uid: self.uid,
+            page_index: self.page_index,
+            kind: self.kind.to_u8(),
+            x1: self.x1,
+            y1: self.y1,
+            x2: self.x2,
+            y2: self.y2,
+            color_hex: self.color_hex,
+            stroke_width: self.stroke_width,
+            fill_hex: self.fill_hex,
+            dashed: self.dashed,
+            created_rev: self.created_rev,
+            deleted_rev: self.deleted_rev,
+        }
+    }
+
+    pub fn is_visible(&self, rev: u64) -> bool {
+        self.created_rev <= rev && self.deleted_rev.is_none_or(|d| d > rev)
+    }
+
+    fn norm_rect(&self) -> Rect {
+        Rect {
+            x: self.x1.min(self.x2),
+            y: self.y1.min(self.y2),
+            w: (self.x2 - self.x1).abs(),
+            h: (self.y2 - self.y1).abs(),
+        }
+    }
+
+    /// Caja contenedora en unidades de página (incluye grosor y puntas de flecha).
+    pub fn bounds(&self) -> Rect {
+        let extra = self.stroke_width * 0.5
+            + if matches!(self.kind, ShapeKind::Arrow | ShapeKind::DoubleArrow) {
+                10.0 + self.stroke_width * 2.2
+            } else {
+                0.0
+            };
+        self.norm_rect().inflate(extra + 1.0)
+    }
+
+    /// Vértices del triángulo (isósceles inscrito en la caja).
+    pub fn triangle_points(&self) -> [(f32, f32); 3] {
+        let r = self.norm_rect();
+        // Si se dibujó de abajo hacia arriba, el vértice queda abajo
+        if self.y2 < self.y1 {
+            [(r.x + r.w * 0.5, r.y + r.h), (r.x + r.w, r.y), (r.x, r.y)]
+        } else {
+            [(r.x + r.w * 0.5, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)]
+        }
+    }
+
+    /// Distancia de `(x, y)` al trazo de la forma (0 si cae dentro de una figura rellena).
+    pub fn distance_to(&self, x: f32, y: f32) -> f32 {
+        let r = self.norm_rect();
+        match self.kind {
+            ShapeKind::Line | ShapeKind::Arrow | ShapeKind::DoubleArrow => {
+                dist_point_to_polyline(x, y, &[(self.x1, self.y1), (self.x2, self.y2)], false)
+            }
+            ShapeKind::Rect => {
+                let poly = [(r.x, r.y), (r.x + r.w, r.y), (r.x + r.w, r.y + r.h), (r.x, r.y + r.h)];
+                if self.fill_hex.is_some() && point_in_polygon(x, y, &poly) {
+                    0.0
+                } else {
+                    dist_point_to_polyline(x, y, &poly, true)
+                }
+            }
+            ShapeKind::Triangle => {
+                let poly = self.triangle_points();
+                if self.fill_hex.is_some() && point_in_polygon(x, y, &poly) {
+                    0.0
+                } else {
+                    dist_point_to_polyline(x, y, &poly, true)
+                }
+            }
+            ShapeKind::Circle => {
+                let (cx, cy, rx, ry) = (r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * 0.5, r.h * 0.5);
+                let inside = rx > 0.0
+                    && ry > 0.0
+                    && ((x - cx) / rx).powi(2) + ((y - cy) / ry).powi(2) <= 1.0;
+                if self.fill_hex.is_some() && inside {
+                    0.0
+                } else {
+                    dist_point_to_ellipse(x, y, cx, cy, rx, ry)
+                }
+            }
+        }
+    }
+
+    pub fn hit(&self, x: f32, y: f32, tolerance: f32) -> bool {
+        self.bounds().inflate(tolerance).contains(x, y)
+            && self.distance_to(x, y) <= tolerance + self.stroke_width * 0.5
+    }
+
+    fn apply_xform(&mut self, xf: &Xform) {
+        let (x1, y1) = xf.apply(self.x1, self.y1);
+        let (x2, y2) = xf.apply(self.x2, self.y2);
+        self.x1 = x1;
+        self.y1 = y1;
+        self.x2 = x2;
+        self.y2 = y2;
+        self.stroke_width = (self.stroke_width * xf.width_scale()).clamp(0.3, 120.0);
+    }
 }
 
 #[derive(Default)]
@@ -66,6 +229,7 @@ pub struct ShapeLayer {
     last_move_at: Option<Instant>,
     hold_anchor: Option<(f32, f32)>,
     snapped: bool,
+    screen_scale: f32,
 }
 
 impl ShapeLayer {
@@ -73,10 +237,22 @@ impl ShapeLayer {
         Self::default()
     }
 
+    pub fn from_data(data: Vec<ShapeData>) -> Self {
+        Self {
+            shapes: data.into_iter().map(Shape::from_data).collect(),
+            ..Default::default()
+        }
+    }
+
     pub fn is_drawing(&self) -> bool {
         self.active_shape.is_some()
     }
 
+    fn px(&self, screen_px: f32) -> f32 {
+        screen_px / self.screen_scale.max(0.05)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
         page_index: u32,
@@ -85,8 +261,12 @@ impl ShapeLayer {
         y: f32,
         color_hex: u32,
         stroke_width: f32,
+        fill_hex: Option<u32>,
+        dashed: bool,
+        screen_scale: f32,
     ) {
         self.active_shape = Some(Shape {
+            uid: 0,
             page_index,
             kind,
             x1: x,
@@ -95,15 +275,19 @@ impl ShapeLayer {
             y2: y,
             color_hex,
             stroke_width,
+            fill_hex: if kind.is_closed() { fill_hex } else { None },
+            dashed,
             created_rev: 0,
             deleted_rev: None,
         });
+        self.screen_scale = screen_scale.max(0.05);
         self.last_move_at = Some(Instant::now());
         self.hold_anchor = Some((x, y));
         self.snapped = false;
     }
 
     pub fn update(&mut self, page_index: u32, x: f32, y: f32, constrain: bool) -> bool {
+        let hold = self.px(8.0);
         let Some(shape) = &mut self.active_shape else {
             return false;
         };
@@ -114,7 +298,7 @@ impl ShapeLayer {
         if let Some((ax, ay)) = self.hold_anchor {
             let adx = x - ax;
             let ady = y - ay;
-            if adx * adx + ady * ady > 8.0 * 8.0 {
+            if adx * adx + ady * ady > hold * hold {
                 self.last_move_at = Some(Instant::now());
                 self.hold_anchor = Some((x, y));
                 self.snapped = false;
@@ -130,7 +314,7 @@ impl ShapeLayer {
         true
     }
 
-    /// Si se mantiene quieto ≥350 ms al dibujar una forma, la ajusta a 45° o proporción 1:1 (cuadrado/círculo perfecto).
+    /// Si se mantiene quieto ≥350 ms al dibujar una forma, la ajusta a 45° o proporción 1:1.
     pub fn check_hold_snap(&mut self) -> bool {
         if self.snapped {
             return false;
@@ -141,12 +325,13 @@ impl ShapeLayer {
         if since.elapsed() < SHAPE_HOLD_DELAY {
             return false;
         }
+        let min = self.px(16.0);
         let Some(shape) = &mut self.active_shape else {
             return false;
         };
         let dx = shape.x2 - shape.x1;
         let dy = shape.y2 - shape.y1;
-        if dx * dx + dy * dy < 16.0 * 16.0 {
+        if dx * dx + dy * dy < min * min {
             return false;
         }
         let (x2, y2) = (shape.x2, shape.y2);
@@ -155,7 +340,15 @@ impl ShapeLayer {
         true
     }
 
-    pub fn end(&mut self, rev: u64) -> bool {
+    pub fn cancel(&mut self) {
+        self.active_shape = None;
+        self.last_move_at = None;
+        self.hold_anchor = None;
+        self.snapped = false;
+    }
+
+    pub fn end(&mut self, rev: u64, uid: u64) -> bool {
+        let min = self.px(3.0);
         self.last_move_at = None;
         self.hold_anchor = None;
         self.snapped = false;
@@ -163,7 +356,8 @@ impl ShapeLayer {
             let dx = shape.x2 - shape.x1;
             let dy = shape.y2 - shape.y1;
             // Evitar guardar formas diminutas por un clic accidental
-            if dx * dx + dy * dy >= 9.0 {
+            if dx * dx + dy * dy >= min * min {
+                shape.uid = uid;
                 shape.created_rev = rev;
                 shape.deleted_rev = None;
                 self.shapes.push(shape);
@@ -182,102 +376,43 @@ impl ShapeLayer {
         }
     }
 
-    /// Busca la forma visible más reciente en `(x, y)` (para la herramienta `Selector`).
-    pub fn hit_test(&self, page_index: u32, x: f32, y: f32, rev: u64) -> Option<usize> {
-        let r_sq = 12.0 * 12.0;
-        for (i, s) in self.shapes.iter().enumerate().rev() {
-            if s.page_index != page_index
-                || !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev))
-            {
-                continue;
-            }
-            let hit = match s.kind {
-                ShapeKind::Line | ShapeKind::Arrow => {
-                    dist_sq_point_to_segment(x, y, s.x1, s.y1, s.x2, s.y2) <= r_sq
-                }
-                ShapeKind::Rect | ShapeKind::Circle => {
-                    let min_x = s.x1.min(s.x2) - 8.0;
-                    let max_x = s.x1.max(s.x2) + 8.0;
-                    let min_y = s.y1.min(s.y2) - 8.0;
-                    let max_y = s.y1.max(s.y2) + 8.0;
-                    x >= min_x && x <= max_x && y >= min_y && y <= max_y
-                }
-            };
-            if hit {
-                return Some(i);
-            }
-        }
-        None
+    pub fn compact_before(&mut self, min_rev: u64) -> usize {
+        let before = self.shapes.len();
+        self.shapes.retain(|s| s.deleted_rev.is_none_or(|d| d > min_rev));
+        before - self.shapes.len()
     }
 
-    pub fn move_by(&mut self, idx: usize, dx: f32, dy: f32) {
-        if let Some(s) = self.shapes.get_mut(idx) {
-            s.x1 += dx;
-            s.y1 += dy;
-            s.x2 += dx;
-            s.y2 += dy;
-        }
+    /// Forma visible más reciente bajo `(x, y)` (para el selector). `tolerance` en unidades de página.
+    pub fn hit_test(&self, page_index: u32, x: f32, y: f32, rev: u64, tolerance: f32) -> Option<u64> {
+        self.shapes
+            .iter()
+            .rev()
+            .find(|s| s.page_index == page_index && s.is_visible(rev) && s.hit(x, y, tolerance))
+            .map(|s| s.uid)
     }
 
-    /// Redimensiona la forma arrastrando el tirador inferior derecho (o extremo final en líneas/flechas).
-    pub fn resize_to(&mut self, idx: usize, px: f32, py: f32, constrain: bool) {
-        let Some(s) = self.shapes.get_mut(idx) else {
-            return;
-        };
-        match s.kind {
-            ShapeKind::Line | ShapeKind::Arrow => {
-                if constrain {
-                    constrain_shape(s, px, py);
-                } else {
-                    s.x2 = px;
-                    s.y2 = py;
-                }
-            }
-            ShapeKind::Rect | ShapeKind::Circle => {
-                let min_x = s.x1.min(s.x2);
-                let min_y = s.y1.min(s.y2);
-                s.x1 = min_x;
-                s.y1 = min_y;
-                let nx = px.max(min_x + 12.0);
-                let ny = py.max(min_y + 12.0);
-                if constrain {
-                    constrain_shape(s, nx, ny);
-                } else {
-                    s.x2 = nx;
-                    s.y2 = ny;
-                }
-            }
-        }
+    pub fn get(&self, uid: u64) -> Option<&Shape> {
+        self.shapes.iter().find(|s| s.uid == uid)
     }
 
-    pub fn bounds_of(&self, idx: usize) -> Option<Rect> {
-        let s = self.shapes.get(idx)?;
-        let min_x = s.x1.min(s.x2) - 6.0;
-        let min_y = s.y1.min(s.y2) - 6.0;
-        let w = (s.x2 - s.x1).abs() + 12.0;
-        let h = (s.y2 - s.y1).abs() + 12.0;
-        Some(Rect { x: min_x, y: min_y, w, h })
+    pub fn bounds_of(&self, uids: &[u64]) -> Option<Rect> {
+        self.shapes
+            .iter()
+            .filter(|s| uids.contains(&s.uid))
+            .map(|s| s.bounds())
+            .reduce(|a, b| a.union(&b))
     }
 
-    /// Borra cualquier forma visible en `rev` que intersecte `area` (para scribble-to-erase).
+    /// Borra cualquier forma visible cuyo trazo pase por `area` (para scribble-to-erase).
     pub fn erase_in_rect(&mut self, page_index: u32, area: Rect, rev: u64) -> bool {
         let mut erased = false;
+        let (cx, cy) = (area.x + area.w * 0.5, area.y + area.h * 0.5);
+        let reach = (area.w.max(area.h)) * 0.5;
         for s in &mut self.shapes {
-            if s.page_index != page_index {
+            if s.page_index != page_index || !s.is_visible(rev) || !s.bounds().intersects(&area) {
                 continue;
             }
-            if !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev)) {
-                continue;
-            }
-            let min_x = s.x1.min(s.x2);
-            let max_x = s.x1.max(s.x2);
-            let min_y = s.y1.min(s.y2);
-            let max_y = s.y1.max(s.y2);
-            let intersects = max_x >= area.x
-                && min_x <= area.x + area.w
-                && max_y >= area.y
-                && min_y <= area.y + area.h;
-            if intersects {
+            if s.distance_to(cx, cy) <= reach {
                 s.deleted_rev = Some(rev);
                 erased = true;
             }
@@ -285,26 +420,141 @@ impl ShapeLayer {
         erased
     }
 
-    /// Borra cualquier forma visible en `rev` (marcando `deleted_rev`, reversible con `Ctrl+Z`).
+    /// Borra la forma cuyo contorno toca la goma (reversible con `Ctrl+Z`).
     pub fn erase_at(&mut self, page_index: u32, x: f32, y: f32, radius: f32, rev: u64) -> bool {
         let mut erased = false;
-        for s in &mut self.shapes {
-            if s.page_index != page_index {
-                continue;
+        self.shapes.retain_mut(|s| {
+            if s.page_index != page_index || !s.is_visible(rev) || !s.hit(x, y, radius) {
+                return true;
             }
-            if !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev)) {
-                continue;
+            erased = true;
+            if s.created_rev == rev {
+                return false;
             }
-            let min_x = s.x1.min(s.x2) - radius;
-            let max_x = s.x1.max(s.x2) + radius;
-            let min_y = s.y1.min(s.y2) - radius;
-            let max_y = s.y1.max(s.y2) + radius;
-            if x >= min_x && x <= max_x && y >= min_y && y <= max_y {
-                s.deleted_rev = Some(rev);
-                erased = true;
+            s.deleted_rev = Some(rev);
+            true
+        });
+        erased
+    }
+
+    pub fn select_in_polygon(&self, page_index: u32, polygon: &[(f32, f32)], rev: u64) -> Vec<u64> {
+        self.shapes
+            .iter()
+            .filter(|s| s.page_index == page_index && s.is_visible(rev))
+            .filter(|s| {
+                let r = s.norm_rect();
+                let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+                point_in_polygon(s.x1, s.y1, polygon) && point_in_polygon(s.x2, s.y2, polygon)
+                    || point_in_polygon(cx, cy, polygon) && s.kind.is_closed()
+            })
+            .map(|s| s.uid)
+            .collect()
+    }
+
+    fn copy_on_write(&mut self, uid: u64, rev: u64, next_uid: &mut u64) -> Option<usize> {
+        let idx = self.shapes.iter().position(|s| s.uid == uid && s.is_visible(rev))?;
+        if self.shapes[idx].created_rev == rev {
+            return Some(idx);
+        }
+        self.shapes[idx].deleted_rev = Some(rev);
+        let mut copy = self.shapes[idx];
+        copy.uid = *next_uid;
+        *next_uid += 1;
+        copy.created_rev = rev;
+        copy.deleted_rev = None;
+        self.shapes.push(copy);
+        Some(self.shapes.len() - 1)
+    }
+
+    pub fn transform(&mut self, uids: &[u64], xf: &Xform, rev: u64, next_uid: &mut u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &uid in uids {
+            if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
+                self.shapes[i].apply_xform(xf);
+                out.push(self.shapes[i].uid);
             }
         }
-        erased
+        out
+    }
+
+    /// Cambia color, relleno y/o estilo de línea (copia-en-escritura, se puede deshacer).
+    pub fn restyle(
+        &mut self,
+        uids: &[u64],
+        color_hex: Option<u32>,
+        fill: Option<Option<u32>>,
+        dashed: Option<bool>,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &uid in uids {
+            if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
+                let s = &mut self.shapes[i];
+                if let Some(c) = color_hex {
+                    s.color_hex = c;
+                }
+                if let Some(f) = fill
+                    && s.kind.is_closed()
+                {
+                    s.fill_hex = f;
+                }
+                if let Some(d) = dashed {
+                    s.dashed = d;
+                }
+                out.push(s.uid);
+            }
+        }
+        out
+    }
+
+    pub fn delete(&mut self, uids: &[u64], rev: u64) -> bool {
+        let mut any = false;
+        self.shapes.retain_mut(|s| {
+            if !uids.contains(&s.uid) || !s.is_visible(rev) {
+                return true;
+            }
+            any = true;
+            if s.created_rev == rev {
+                return false;
+            }
+            s.deleted_rev = Some(rev);
+            true
+        });
+        any
+    }
+
+    pub fn insert_copies(
+        &mut self,
+        sources: &[Shape],
+        page_index: u32,
+        xf: &Xform,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for src in sources {
+            let mut s = *src;
+            s.apply_xform(xf);
+            s.uid = *next_uid;
+            *next_uid += 1;
+            s.page_index = page_index;
+            s.created_rev = rev;
+            s.deleted_rev = None;
+            out.push(s.uid);
+            self.shapes.push(s);
+        }
+        out
+    }
+
+    pub fn duplicate_page(&mut self, from_page: u32, to_page: u32, rev: u64, next_uid: &mut u64) {
+        let sources: Vec<Shape> = self
+            .shapes
+            .iter()
+            .filter(|s| s.page_index == from_page && s.is_visible(rev))
+            .copied()
+            .collect();
+        self.insert_copies(&sources, to_page, &Xform::identity(), rev, next_uid);
     }
 
     pub fn draw_page(
@@ -322,62 +572,72 @@ impl ShapeLayer {
         let scale_x = page_rect.w / src_w;
         let scale_y = page_rect.h / src_h;
         let scale_w = (scale_x + scale_y) * 0.5;
+        let to_screen = |x: f32, y: f32| (page_rect.x + x * scale_x, page_rect.y + y * scale_y);
 
         let draw_one = |s: &Shape| {
             if s.page_index != page_index {
                 return;
             }
-            let sx1 = page_rect.x + s.x1 * scale_x;
-            let sy1 = page_rect.y + s.y1 * scale_y;
-            let sx2 = page_rect.x + s.x2 * scale_x;
-            let sy2 = page_rect.y + s.y2 * scale_y;
+            let (sx1, sy1) = to_screen(s.x1, s.y1);
+            let (sx2, sy2) = to_screen(s.x2, s.y2);
             let color = Color::from_hex(s.color_hex);
             let width = (s.stroke_width * scale_w).max(1.0);
+            let fill = s.fill_hex.map(|f| Color::from_hex_alpha(f, SHAPE_FILL_ALPHA));
+            let rect = Rect {
+                x: sx1.min(sx2),
+                y: sy1.min(sy2),
+                w: (sx2 - sx1).abs(),
+                h: (sy2 - sy1).abs(),
+            };
 
             match s.kind {
                 ShapeKind::Line => {
-                    painter.draw_line_round(sx1, sy1, sx2, sy2, width, color);
+                    painter.draw_line_styled(sx1, sy1, sx2, sy2, width, color, s.dashed);
                 }
-                ShapeKind::Arrow => {
-                    painter.draw_line_round(sx1, sy1, sx2, sy2, width, color);
-                    let dx = sx2 - sx1;
-                    let dy = sy2 - sy1;
-                    let len = (dx * dx + dy * dy).sqrt();
-                    if len > 4.0 {
-                        let angle = dy.atan2(dx);
-                        let head_len = (10.0 + width * 2.2).min(len * 0.45);
-                        let spread = 0.48_f32; // ~27.5 grados
-                        let hx1 = sx2 - head_len * (angle - spread).cos();
-                        let hy1 = sy2 - head_len * (angle - spread).sin();
-                        let hx2 = sx2 - head_len * (angle + spread).cos();
-                        let hy2 = sy2 - head_len * (angle + spread).sin();
-                        painter.draw_line_round(sx2, sy2, hx1, hy1, width, color);
-                        painter.draw_line_round(sx2, sy2, hx2, hy2, width, color);
+                ShapeKind::Arrow | ShapeKind::DoubleArrow => {
+                    let head = arrow_head_len(width, ((sx2 - sx1).powi(2) + (sy2 - sy1).powi(2)).sqrt());
+                    // La línea se acorta para que la punta quede nítida
+                    let (lx1, ly1) = if s.kind == ShapeKind::DoubleArrow {
+                        shorten(sx2, sy2, sx1, sy1, head * 0.7)
+                    } else {
+                        (sx1, sy1)
+                    };
+                    let (lx2, ly2) = shorten(sx1, sy1, sx2, sy2, head * 0.7);
+                    painter.draw_line_styled(lx1, ly1, lx2, ly2, width, color, s.dashed);
+                    if let Some(tri) = arrow_head(sx1, sy1, sx2, sy2, head) {
+                        painter.fill_polygon(&tri, color);
+                    }
+                    if s.kind == ShapeKind::DoubleArrow
+                        && let Some(tri) = arrow_head(sx2, sy2, sx1, sy1, head)
+                    {
+                        painter.fill_polygon(&tri, color);
                     }
                 }
                 ShapeKind::Rect => {
-                    let rect = Rect {
-                        x: sx1.min(sx2),
-                        y: sy1.min(sy2),
-                        w: (sx2 - sx1).abs(),
-                        h: (sy2 - sy1).abs(),
-                    };
-                    painter.stroke_rounded_rect(rect, 2.0, color, width);
+                    if let Some(f) = fill {
+                        painter.fill_rect(rect, f);
+                    }
+                    painter.stroke_rect_styled(rect, color, width, s.dashed);
                 }
                 ShapeKind::Circle => {
-                    let rect = Rect {
-                        x: sx1.min(sx2),
-                        y: sy1.min(sy2),
-                        w: (sx2 - sx1).abs(),
-                        h: (sy2 - sy1).abs(),
-                    };
-                    painter.stroke_ellipse(rect, color, width);
+                    if let Some(f) = fill {
+                        painter.fill_ellipse(rect, f);
+                    }
+                    painter.stroke_ellipse_styled(rect, color, width, s.dashed);
+                }
+                ShapeKind::Triangle => {
+                    let pts: Vec<(f32, f32)> =
+                        s.triangle_points().iter().map(|&(x, y)| to_screen(x, y)).collect();
+                    if let Some(f) = fill {
+                        painter.fill_polygon(&pts, f);
+                    }
+                    painter.stroke_polyline(&pts, width, color, true, s.dashed);
                 }
             }
         };
 
         for shape in &self.shapes {
-            if shape.created_rev <= rev && shape.deleted_rev.is_none_or(|d| d > rev) {
+            if shape.is_visible(rev) {
                 draw_one(shape);
             }
         }
@@ -387,27 +647,107 @@ impl ShapeLayer {
     }
 }
 
+/// Largo de la punta de flecha (proporcional al grosor, sin superar la mitad de la línea).
+pub fn arrow_head_len(width: f32, line_len: f32) -> f32 {
+    (10.0 + width * 2.6).min(line_len * 0.45)
+}
+
+fn shorten(x1: f32, y1: f32, x2: f32, y2: f32, by: f32) -> (f32, f32) {
+    let len = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+    if len <= by + 0.01 {
+        return (x2, y2);
+    }
+    let t = (len - by) / len;
+    (x1 + (x2 - x1) * t, y1 + (y2 - y1) * t)
+}
+
+/// Triángulo de la punta en `(x2, y2)` apuntando desde `(x1, y1)`.
+pub fn arrow_head(x1: f32, y1: f32, x2: f32, y2: f32, head_len: f32) -> Option<Vec<(f32, f32)>> {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    if dx * dx + dy * dy < 16.0 {
+        return None;
+    }
+    let angle = dy.atan2(dx);
+    let spread = 0.46_f32;
+    Some(vec![
+        (x2, y2),
+        (x2 - head_len * (angle - spread).cos(), y2 - head_len * (angle - spread).sin()),
+        (x2 - head_len * (angle + spread).cos(), y2 - head_len * (angle + spread).sin()),
+    ])
+}
+
 fn constrain_shape(shape: &mut Shape, x: f32, y: f32) {
     let dx = x - shape.x1;
     let dy = y - shape.y1;
-    match shape.kind {
-        ShapeKind::Line | ShapeKind::Arrow => {
-            // Ajusta exactamente al múltiplo de 45° más cercano (0°, 45°, 90°, 135°, ...)
-            let len = (dx * dx + dy * dy).sqrt();
-            let angle = dy.atan2(dx);
-            let step = std::f32::consts::FRAC_PI_4;
-            let snapped = (angle / step).round() * step;
-            shape.x2 = shape.x1 + len * snapped.cos();
-            shape.y2 = shape.y1 + len * snapped.sin();
-        }
-        ShapeKind::Rect | ShapeKind::Circle => {
-            // Cuadrado o circunferencia perfecta (proporción 1:1)
-            let side = dx.abs().max(dy.abs());
-            let sx = if dx < 0.0 { -1.0 } else { 1.0 };
-            let sy = if dy < 0.0 { -1.0 } else { 1.0 };
-            shape.x2 = shape.x1 + side * sx;
-            shape.y2 = shape.y1 + side * sy;
-        }
+    if shape.kind.is_closed() {
+        // Cuadrado, círculo o triángulo con proporción 1:1
+        let side = dx.abs().max(dy.abs());
+        let sx = if dx < 0.0 { -1.0 } else { 1.0 };
+        let sy = if dy < 0.0 { -1.0 } else { 1.0 };
+        shape.x2 = shape.x1 + side * sx;
+        shape.y2 = shape.y1 + side * sy;
+    } else {
+        // Ajusta exactamente al múltiplo de 45° más cercano (0°, 45°, 90°, 135°, ...)
+        let len = (dx * dx + dy * dy).sqrt();
+        let angle = dy.atan2(dx);
+        let step = std::f32::consts::FRAC_PI_4;
+        let snapped = (angle / step).round() * step;
+        shape.x2 = shape.x1 + len * snapped.cos();
+        shape.y2 = shape.y1 + len * snapped.sin();
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn circle(fill: Option<u32>) -> Shape {
+        Shape {
+            uid: 1,
+            page_index: 0,
+            kind: ShapeKind::Circle,
+            x1: 0.0,
+            y1: 0.0,
+            x2: 200.0,
+            y2: 200.0,
+            color_hex: 0,
+            stroke_width: 2.0,
+            fill_hex: fill,
+            dashed: false,
+            created_rev: 1,
+            deleted_rev: None,
+        }
+    }
+
+    #[test]
+    fn erase_hits_outline_not_bounding_box() {
+        let mut l = ShapeLayer::new();
+        l.shapes.push(circle(None));
+        // La esquina de la caja está lejos del contorno del círculo: no debe borrar
+        assert!(!l.erase_at(0, 5.0, 5.0, 4.0, 2));
+        // El centro tampoco (sin relleno)
+        assert!(!l.erase_at(0, 100.0, 100.0, 4.0, 2));
+        // Sobre el contorno sí
+        assert!(l.erase_at(0, 200.0, 100.0, 4.0, 2));
+    }
+
+    #[test]
+    fn filled_shapes_hit_inside() {
+        let s = circle(Some(0xFF0000));
+        assert!(s.hit(100.0, 100.0, 2.0));
+    }
+
+    #[test]
+    fn restyle_and_undo() {
+        let mut l = ShapeLayer::new();
+        l.shapes.push(circle(None));
+        let mut next = 5;
+        let new = l.restyle(&[1], Some(0x00FF00), Some(Some(0x0000FF)), Some(true), 2, &mut next);
+        assert_eq!(new, vec![5]);
+        assert!(l.get(1).unwrap().is_visible(1));
+        assert!(!l.get(1).unwrap().is_visible(2));
+        assert_eq!(l.get(5).unwrap().fill_hex, Some(0x0000FF));
+        assert!(l.get(5).unwrap().dashed);
+    }
+}
