@@ -157,6 +157,13 @@ impl PagePaper {
             PagePaper::Light => "Blanca",
         }
     }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            PagePaper::Dark => "Dark",
+            PagePaper::Light => "White",
+        }
+    }
 }
 
 /// Una página del documento con identidad estable (las anotaciones la referencian por `id`,

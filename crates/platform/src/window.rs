@@ -511,6 +511,16 @@ impl WindowState {
         let (x, y) = self.logical_from_lparam(lparam);
         self.last_mouse = (x, y);
 
+        // Doble clic: la interfaz decide si lo usa (p. ej. seleccionar una palabra);
+        // si no, se trata como un clic normal (así también se puede dibujar o tocar botones)
+        if msg == WM_LBUTTONDBLCLK {
+            if self.handler.on_mouse(MouseEvent::DoubleClick { x, y }) {
+                self.after_event(hwnd, true);
+                return;
+            }
+            return self.handle_mouse(hwnd, WM_LBUTTONDOWN, lparam);
+        }
+
         // Permitir dibujar también con mouse si no estamos sobre la UI
         match msg {
             WM_LBUTTONDOWN => {
@@ -544,10 +554,6 @@ impl WindowState {
             WM_LBUTTONDOWN => {
                 self.capture(hwnd);
                 MouseEvent::Down { x, y }
-            }
-            WM_LBUTTONDBLCLK => {
-                self.capture(hwnd);
-                MouseEvent::DoubleClick { x, y }
             }
             WM_LBUTTONUP => {
                 self.release_capture();

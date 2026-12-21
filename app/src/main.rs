@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use interface::UiState;
-use platform::{Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerResult, WindowHandler};
+use platform::{
+    CursorKind, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerResult, WindowHandler,
+};
 
 struct GraphiteApp {
     ui: UiState,
@@ -42,6 +44,26 @@ impl WindowHandler for GraphiteApp {
         self.ui.has_active_animation()
     }
 
+    fn next_timer_ms(&self) -> Option<u32> {
+        self.ui.next_timer_ms()
+    }
+
+    fn on_timer(&mut self) -> bool {
+        self.ui.on_timer()
+    }
+
+    fn on_wake(&mut self) -> bool {
+        self.ui.on_wake()
+    }
+
+    fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> bool {
+        self.ui.on_files_dropped(paths)
+    }
+
+    fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        self.ui.cursor_at(x, y)
+    }
+
     fn wants_fullscreen(&self) -> bool {
         self.ui.presentation_mode
     }
@@ -55,9 +77,35 @@ impl WindowHandler for GraphiteApp {
     }
 }
 
+/// Guarda los cierres inesperados en la carpeta de registros para poder diagnosticarlos.
+fn install_panic_log() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = graphite_core::logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let text = format!(
+            "GraphitePDF {}\n{info}\n\n{backtrace}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = std::fs::write(dir.join(format!("crash-{stamp}.txt")), text);
+        default_hook(info);
+    }));
+}
+
 fn main() {
-    let mut ui = UiState::new();
+    install_panic_log();
     let startup_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // Una sola instancia: si ya hay una abierta, le pasamos los archivos y salimos
+    if platform::forward_to_running_instance(&startup_paths) {
+        return;
+    }
+
+    let mut ui = UiState::new();
     if !startup_paths.is_empty() {
         ui.queue_open_paths(startup_paths);
     }

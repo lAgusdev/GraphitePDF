@@ -1,21 +1,19 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Instant,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
 
-use canvas::{
-    ContinuousLayout, InkLayer, InkPoint, PenStyle, Shape, ShapeKind, ShapeLayer, Stroke, TextBox,
-    TextBoxLayer,
-};
+use canvas::{PenStyle, ShapeKind, Xform};
 use graphite_core::{
-    FolderEntry, LibraryStore, NotebookSnapshot, PagePaper, PageTemplate, PointData, RecentEntry,
-    ShapeData, StrokeData, TextBoxData,
+    DocViewState, ExportItem, FolderEntry, LibraryStore, PagePaper, PageTemplate, RecentEntry,
+    SaveJob, SaveWorker,
 };
-use pdf::Document as PdfDocument;
+use pdf::{Document as PdfDocument, PdfInfo, SearchHit};
 use platform::{
-    Color, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerKind, PointerPhase,
-    PointerResult, Rect, SpellError, TextAlign,
+    Color, CursorKind, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerKind,
+    PointerPhase, PointerResult, Rect, SpellError, TextAlign,
 };
 
 use crate::{
@@ -28,6 +26,7 @@ use crate::{
         draw_snap_shape_icon, draw_soft_shadow, draw_straighten_icon, draw_theme_icon,
         draw_tool_icon, draw_undo_icon,
     },
+    notebook::{ClipboardContent, NotebookTab, Selection},
     template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_line_color},
     theme::Theme,
 };
@@ -67,180 +66,6 @@ const ALL_TOOLS: [Tool; 5] = [
 pub enum Screen {
     Home,
     Notebook(usize),
-}
-
-pub struct NotebookTab {
-    pub title: String,
-    pub file_path: Option<PathBuf>,
-    pub folder_id: Option<i64>,
-    pub page_template: PageTemplate,
-    pub page_paper: PagePaper,
-    pub pdf: Option<PdfDocument>,
-    pub layout: ContinuousLayout,
-    pub ink: InkLayer,
-    pub shapes: ShapeLayer,
-    pub text_boxes: TextBoxLayer,
-    pub current_rev: u64,
-    pub max_rev: u64,
-    pub dirty: bool,
-    eraser_rev: Option<u64>,
-    needs_fit_width: bool,
-    pub current_page: u32,
-    pub zoom: f32,
-    pub scroll_x: f32,
-    pub scroll_y: f32,
-}
-
-impl NotebookTab {
-    fn blank(title: String, pages: u32, template: PageTemplate, paper: PagePaper) -> Self {
-        Self {
-            title,
-            file_path: None,
-            folder_id: None,
-            page_template: template,
-            page_paper: paper,
-            pdf: None,
-            layout: ContinuousLayout::blank_notebook(pages),
-            ink: InkLayer::new(),
-            shapes: ShapeLayer::new(),
-            text_boxes: TextBoxLayer::new(),
-            current_rev: 0,
-            max_rev: 0,
-            dirty: false,
-            eraser_rev: None,
-            needs_fit_width: true,
-            current_page: 0,
-            zoom: 1.0,
-            scroll_x: 0.0,
-            scroll_y: 0.0,
-        }
-    }
-
-    fn begin_new_revision(&mut self) -> u64 {
-        self.ink.truncate_after(self.current_rev);
-        self.shapes.truncate_after(self.current_rev);
-        self.text_boxes.truncate_after(self.current_rev);
-        self.current_rev += 1;
-        self.max_rev = self.current_rev;
-        self.dirty = true;
-        self.current_rev
-    }
-
-    fn undo(&mut self) -> bool {
-        self.text_boxes.finish_editing();
-        if self.current_rev > 0 {
-            self.current_rev -= 1;
-            self.dirty = true;
-            return true;
-        }
-        false
-    }
-
-    fn redo(&mut self) -> bool {
-        self.text_boxes.finish_editing();
-        if self.current_rev < self.max_rev {
-            self.current_rev += 1;
-            self.dirty = true;
-            return true;
-        }
-        false
-    }
-
-    /// Si el cuaderno ya está guardado en un archivo `.cuaderno`, guarda automáticamente en disco.
-    fn autosave_if_linked(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        let Some(path) = self.file_path.clone() else {
-            return;
-        };
-        let snap = self.to_snapshot();
-        if graphite_core::save_notebook(&path, &snap).is_ok() {
-            self.dirty = false;
-        }
-    }
-
-    fn to_snapshot(&self) -> NotebookSnapshot {
-        let pdf_path = self
-            .pdf
-            .as_ref()
-            .map(|d| d.path().to_string_lossy().to_string());
-        let pdf_blake3 = self
-            .pdf
-            .as_ref()
-            .and_then(|d| graphite_core::hash_file_blake3(d.path()).ok());
-
-        let strokes = self
-            .ink
-            .strokes
-            .iter()
-            .map(|s| StrokeData {
-                page_index: s.page_index,
-                color_hex: s.color_hex,
-                base_width: s.base_width,
-                style: s.style.to_u8(),
-                points: s
-                    .points
-                    .iter()
-                    .map(|p| PointData {
-                        x: p.x,
-                        y: p.y,
-                        pressure: p.pressure,
-                    })
-                    .collect(),
-                created_rev: s.created_rev,
-                deleted_rev: s.deleted_rev,
-            })
-            .collect();
-
-        let shapes = self
-            .shapes
-            .shapes
-            .iter()
-            .map(|sh| ShapeData {
-                page_index: sh.page_index,
-                kind: sh.kind.to_u8(),
-                x1: sh.x1,
-                y1: sh.y1,
-                x2: sh.x2,
-                y2: sh.y2,
-                color_hex: sh.color_hex,
-                stroke_width: sh.stroke_width,
-                created_rev: sh.created_rev,
-                deleted_rev: sh.deleted_rev,
-            })
-            .collect();
-
-        let text_boxes = self
-            .text_boxes
-            .boxes
-            .iter()
-            .map(|tb| TextBoxData {
-                page_index: tb.page_index,
-                x: tb.x,
-                y: tb.y,
-                text: tb.text.clone(),
-                color_hex: tb.color_hex,
-                font_size: tb.font_size,
-                created_rev: tb.created_rev,
-                deleted_rev: tb.deleted_rev,
-            })
-            .collect();
-
-        NotebookSnapshot {
-            title: self.title.clone(),
-            pdf_path,
-            pdf_blake3,
-            page_count: self.layout.page_count(),
-            page_template: self.page_template,
-            page_paper: self.page_paper,
-            current_rev: self.current_rev,
-            max_rev: self.max_rev,
-            strokes,
-            shapes,
-            text_boxes,
-        }
-    }
 }
 
 /// Qué elemento está bajo el cursor (solo repintamos si cambia).
@@ -302,6 +127,21 @@ enum HoverTarget {
     HomeTabRename(usize),
     HomeRecentCard(usize),
     HomeRecentRename(usize),
+    SidebarToggle,
+    SidebarTab(SideTab),
+    SidebarThumb(u32),
+    SidebarOutline(usize),
+    SidebarSearchBox,
+    SidebarSearchHit(usize),
+    PageAct(PageAction),
+    PageLabel,
+    TextBold,
+    TextSizeUp,
+    TextSizeDown,
+    EraserMode(bool),
+    ShapeFillToggle,
+    ShapeDashToggle,
+    Sel(SelAction),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,39 +181,89 @@ struct RenameDialog {
     text: String,
 }
 
+/// Gesto en curso con la herramienta de selección (lazo).
+#[derive(Debug, Clone)]
+enum SelectGesture {
+    /// Dibujando el lazo (puntos en unidades de página).
+    Lasso { page_id: u32, points: Vec<(f32, f32)> },
+    /// Moviendo la selección; la revisión se crea con el primer movimiento real.
+    Move { last: (f32, f32), rev: Option<u64> },
+    /// Escalando desde el tirador (ancla = esquina opuesta).
+    Scale { anchor: (f32, f32), start_diag: f32, last_scale: f32, rev: Option<u64> },
+}
+
+/// Pestaña del panel lateral de páginas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectedItem {
-    TextBox(usize),
-    Shape(usize),
+enum SideTab {
+    Pages,
+    Outline,
+    Search,
+}
+
+/// Acciones sobre la página actual (panel de páginas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageAction {
+    Insert,
+    Duplicate,
+    Delete,
+    MoveUp,
+    MoveDown,
+    Template,
+}
+
+/// Acciones rápidas sobre la selección.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelAction {
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Delete,
+}
+
+/// Campo de texto de la interfaz que recibe el teclado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextFocus {
+    Search,
+    GoToPage,
+    ExportRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectDragMode {
-    Move,
-    Resize,
+enum ExportRange {
+    All,
+    Current,
+    Custom,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SelectDrag {
-    page_index: u32,
-    item: SelectedItem,
-    mode: SelectDragMode,
-    was_already_selected: bool,
-    last_px: f32,
-    last_py: f32,
-    moved: bool,
+/// Diálogo de exportación a PDF (rango de páginas y modo impresión).
+#[derive(Debug, Clone)]
+struct PdfExportDialog {
+    range: ExportRange,
+    custom: String,
+    print_friendly: bool,
+}
+
+/// Resultados de tareas en segundo plano.
+enum BgResult {
+    PdfHash { tab_key: u64, hash: Option<String> },
+    PdfInfo { tab_key: u64, info: Result<PdfInfo, String> },
+    Exported(Result<PathBuf, String>),
 }
 
 const STRIP_H: f32 = 40.0;
 
 const ALL_PEN_STYLES: [PenStyle; 3] = [PenStyle::Pen, PenStyle::Brush, PenStyle::Highlighter];
 
-const ALL_SHAPES: [ShapeKind; 4] = [
-    ShapeKind::Line,
-    ShapeKind::Arrow,
-    ShapeKind::Rect,
-    ShapeKind::Circle,
-];
+const ALL_SHAPES: [ShapeKind; 6] = ShapeKind::ALL;
+
+const SIDEBAR_W: f32 = 236.0;
+/// Demora del guardado automático después del último cambio.
+const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
+const CARET_BLINK_MS: u64 = 530;
+const TOAST_DURATION: Duration = Duration::from_millis(4200);
+/// Cantidad de recientes en la vista raíz del Inicio.
+const HOME_RECENTS_ROOT: usize = 6;
 
 pub struct UiState {
     pub theme: Theme,
@@ -410,8 +300,35 @@ pub struct UiState {
     creating_folder: bool,
     new_folder_name: String,
     home_drag: Option<HomeDrag>,
-    selected_item: Option<(u32, SelectedItem)>,
-    select_drag: Option<SelectDrag>,
+    /// Selección de la herramienta Selector (pestaña activa).
+    selection: Option<Selection>,
+    select_gesture: Option<SelectGesture>,
+    /// Portapapeles interno de anotaciones (se comparte entre pestañas).
+    clipboard: ClipboardContent,
+    /// Página (id) en la que se está seleccionando texto arrastrando.
+    text_drag_page: Option<u32>,
+    /// Borrador parcial (corta trazos) en vez de borrar trazos completos.
+    partial_eraser: bool,
+    shape_fill: bool,
+    shape_dashed: bool,
+    text_bold: bool,
+    text_size: f32,
+    sidebar_open: bool,
+    side_tab: SideTab,
+    sidebar_scroll: f32,
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    search_index: usize,
+    goto_text: String,
+    text_focus: Option<TextFocus>,
+    export_dialog: Option<PdfExportDialog>,
+    exporting: bool,
+    home_scroll: f32,
+    caret_epoch: Instant,
+    status_until: Option<Instant>,
+    saver: SaveWorker,
+    bg_tx: mpsc::Sender<BgResult>,
+    bg_rx: mpsc::Receiver<BgResult>,
     touch_points: Vec<(u32, f32, f32)>,
     touch_tap_start: Option<Instant>,
     touch_max_fingers: usize,
@@ -429,19 +346,17 @@ pub struct UiState {
     last_height: f32,
 }
 
+impl Default for UiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl UiState {
     pub fn new() -> Self {
-        let initial_presets = vec![
-            0xF4F4F5, // Blanco/Grafito
-            0x3B82F6, // Azul
-            0xEF4444, // Rojo
-            0x22C55E, // Verde
-            0xF59E0B, // Ámbar
-        ];
         let library = LibraryStore::open_default();
-        let lang = library
-            .as_ref()
-            .and_then(|l| l.get_pref("ui_lang"))
+        let pref = |key: &str| library.as_ref().and_then(|l| l.get_pref(key));
+        let lang = pref("ui_lang")
             .and_then(|c| Lang::from_code(&c))
             .unwrap_or_else(|| {
                 if platform::system_prefers_spanish() {
@@ -450,65 +365,111 @@ impl UiState {
                     Lang::En
                 }
             });
-        let prefer_dark = library
-            .as_ref()
-            .and_then(|l| l.get_pref("ui_theme"))
+        platform::set_dialog_language_spanish(lang == Lang::Es);
+        let prefer_dark = pref("ui_theme")
             .map(|v| v != "light")
             .unwrap_or_else(platform::system_prefers_dark_theme);
-        let theme = if prefer_dark {
-            Theme::dark()
-        } else {
-            Theme::light()
-        };
-        let mut initial_presets = initial_presets;
+        let theme = if prefer_dark { Theme::dark() } else { Theme::light() };
         let base_ink = if prefer_dark { 0xF4F4F5 } else { 0x18181B };
-        initial_presets[0] = base_ink;
 
-        let default_template = library
-            .as_ref()
-            .and_then(|l| l.get_pref("default_page_template"))
+        // Preferencias de herramientas guardadas
+        let preset_colors = pref("tool_colors")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|c| u32::from_str_radix(c.trim(), 16).ok())
+                    .filter(|c| *c <= 0xFFFFFF)
+                    .collect::<Vec<u32>>()
+            })
+            .filter(|v| !v.is_empty())
+            .map(|mut v| {
+                v[0] = base_ink;
+                v.truncate(12);
+                v
+            })
+            .unwrap_or_else(|| vec![base_ink, 0x3B82F6, 0xEF4444, 0x22C55E, 0xF59E0B]);
+        let stroke_widths = pref("tool_widths")
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|w| w.trim().parse::<f32>().ok())
+                    .filter(|w| (0.5..=16.0).contains(w))
+                    .collect::<Vec<f32>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![1.5, 2.8, 4.8, 7.5]);
+        let active_stroke_width = pref("tool_width")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|w| (0.5..=16.0).contains(w))
+            .unwrap_or(2.8);
+        let active_color_hex = pref("tool_color")
+            .and_then(|v| u32::from_str_radix(&v, 16).ok())
+            .filter(|c| preset_colors.contains(c))
+            .unwrap_or(base_ink);
+        let active_pen_style = pref("tool_pen_style")
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(PenStyle::from_u8)
+            .unwrap_or(PenStyle::Pen);
+        let active_shape = pref("tool_shape")
+            .and_then(|v| v.parse::<u8>().ok())
+            .map(ShapeKind::from_u8)
+            .unwrap_or(ShapeKind::Arrow);
+        let flag = |key: &str, default: bool| pref(key).map(|v| v == "1").unwrap_or(default);
+
+        let default_template = pref("default_page_template")
             .and_then(|v| v.parse::<u8>().ok())
             .map(PageTemplate::from_u8)
             .unwrap_or_default();
-        let default_paper = library
-            .as_ref()
-            .and_then(|l| l.get_pref("default_page_paper"))
+        let default_paper = pref("default_page_paper")
             .and_then(|v| v.parse::<u8>().ok())
             .map(PagePaper::from_u8)
             .unwrap_or_default();
+        if let Some(lib) = &library {
+            // Quita de recientes los archivos que ya no existen
+            lib.remove_missing_recents();
+        }
         let folders = library.as_ref().map(|l| l.list_folders()).unwrap_or_default();
         let recents = library
             .as_ref()
-            .map(|l| l.list_recents(None))
+            .map(|l| l.list_recents(None, Some(HOME_RECENTS_ROOT)))
             .unwrap_or_default();
 
+        let partial_eraser = flag("tool_partial_eraser", false);
+        let shape_fill = flag("tool_shape_fill", false);
+        let shape_dashed = flag("tool_shape_dashed", false);
+        let text_bold = flag("tool_text_bold", false);
+        let sidebar_open = flag("ui_sidebar", false);
+        let auto_straighten_enabled = flag("tool_auto_straighten", true);
+        let scribble_erase_enabled = flag("tool_scribble_erase", true);
+        let stabilizer_enabled = flag("tool_stabilizer", true);
+        let auto_shape_snap_enabled = flag("tool_shape_snap", true);
+        let text_size = pref("tool_text_size")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| (8.0..=96.0).contains(v))
+            .unwrap_or(16.0);
+
+        let (bg_tx, bg_rx) = mpsc::channel();
         let first_title = lang.tr("Cuaderno 1", "Notebook 1").to_string();
-        Self {
+        let library_missing = library.is_none();
+        let mut ui = Self {
             theme,
             lang,
             screen: Screen::Notebook(0),
             presentation_mode: false,
-            tabs: vec![NotebookTab::blank(
-                first_title,
-                1,
-                default_template,
-                default_paper,
-            )],
+            tabs: vec![NotebookTab::blank(first_title, default_template, default_paper)],
             default_template,
             default_paper,
             active_tool: Tool::Pen,
             last_left_tool: Tool::Pen,
-            active_pen_style: PenStyle::Pen,
-            active_shape: ShapeKind::Arrow,
-            stroke_widths: vec![1.5, 2.8, 4.8, 7.5],
-            active_stroke_width: 2.8,
-            auto_straighten_enabled: true,
-            scribble_erase_enabled: true,
-            stabilizer_enabled: true,
-            auto_shape_snap_enabled: true,
+            active_pen_style,
+            active_shape,
+            stroke_widths,
+            active_stroke_width,
+            auto_straighten_enabled,
+            scribble_erase_enabled,
+            stabilizer_enabled,
+            auto_shape_snap_enabled,
             spell_errors: Vec::new(),
-            preset_colors: initial_presets,
-            active_color_hex: base_ink,
+            preset_colors,
+            active_color_hex,
             color_picker: ColorPickerModal::new(0xA855F7),
             export_modal: ExportModal::new(),
             template_modal: TemplateModal::new(default_template, default_paper),
@@ -523,8 +484,31 @@ impl UiState {
             creating_folder: false,
             new_folder_name: String::new(),
             home_drag: None,
-            selected_item: None,
-            select_drag: None,
+            selection: None,
+            select_gesture: None,
+            clipboard: ClipboardContent::default(),
+            text_drag_page: None,
+            partial_eraser,
+            shape_fill,
+            shape_dashed,
+            text_bold,
+            text_size,
+            sidebar_open,
+            side_tab: SideTab::Pages,
+            sidebar_scroll: 0.0,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_index: 0,
+            goto_text: String::new(),
+            text_focus: None,
+            export_dialog: None,
+            exporting: false,
+            home_scroll: 0.0,
+            caret_epoch: Instant::now(),
+            status_until: None,
+            saver: SaveWorker::new(platform::wake_ui),
+            bg_tx,
+            bg_rx,
             touch_points: Vec::new(),
             touch_tap_start: None,
             touch_max_fingers: 0,
@@ -540,7 +524,44 @@ impl UiState {
             hover: None,
             last_width: 1280.0,
             last_height: 800.0,
+        };
+        if library_missing {
+            ui.toast(ui.lang.tr(
+                "No se pudo abrir la biblioteca: recientes y carpetas no se guardarán",
+                "Could not open the library: recents and folders won't be saved",
+            ));
         }
+        ui
+    }
+
+    /// Muestra un aviso temporal en la parte inferior de la ventana.
+    fn toast(&mut self, text: impl Into<String>) {
+        self.status_hint = Some(text.into());
+        self.status_until = Some(Instant::now() + TOAST_DURATION);
+    }
+
+    /// Guarda las preferencias de herramientas (se llama al cambiarlas).
+    fn save_tool_prefs(&self) {
+        let Some(lib) = &self.library else { return };
+        let colors: Vec<String> = self.preset_colors.iter().map(|c| format!("{c:06X}")).collect();
+        lib.set_pref("tool_colors", &colors.join(","));
+        let widths: Vec<String> = self.stroke_widths.iter().map(|w| format!("{w:.1}")).collect();
+        lib.set_pref("tool_widths", &widths.join(","));
+        lib.set_pref("tool_width", &format!("{:.1}", self.active_stroke_width));
+        lib.set_pref("tool_color", &format!("{:06X}", self.active_color_hex));
+        lib.set_pref("tool_pen_style", &self.active_pen_style.to_u8().to_string());
+        lib.set_pref("tool_shape", &self.active_shape.to_u8().to_string());
+        let b = |v: bool| if v { "1" } else { "0" };
+        lib.set_pref("tool_auto_straighten", b(self.auto_straighten_enabled));
+        lib.set_pref("tool_scribble_erase", b(self.scribble_erase_enabled));
+        lib.set_pref("tool_stabilizer", b(self.stabilizer_enabled));
+        lib.set_pref("tool_shape_snap", b(self.auto_shape_snap_enabled));
+        lib.set_pref("tool_partial_eraser", b(self.partial_eraser));
+        lib.set_pref("tool_shape_fill", b(self.shape_fill));
+        lib.set_pref("tool_shape_dashed", b(self.shape_dashed));
+        lib.set_pref("tool_text_bold", b(self.text_bold));
+        lib.set_pref("tool_text_size", &format!("{:.0}", self.text_size));
+        lib.set_pref("ui_sidebar", b(self.sidebar_open));
     }
 
     pub fn has_active_animation(&self) -> bool {
@@ -608,6 +629,8 @@ impl UiState {
                 ShapeKind::Arrow => l.tr("Flecha", "Arrow"),
                 ShapeKind::Rect => l.tr("Cuadro", "Rect"),
                 ShapeKind::Circle => l.tr("Círculo", "Circle"),
+                ShapeKind::Triangle => l.tr("Triángulo", "Triangle"),
+                ShapeKind::DoubleArrow => l.tr("Doble flecha", "Double arrow"),
             },
         }
     }
@@ -636,9 +659,63 @@ impl UiState {
         }
     }
 
+    /// Panel auxiliar para Texto (negrita/tamaño), Borrador (modo) y Selector (acciones).
+    fn show_aux_panel(&self) -> bool {
+        !self.presentation_mode
+            && matches!(self.screen, Screen::Notebook(_))
+            && match self.active_tool {
+                Tool::Text | Tool::Eraser => true,
+                Tool::Select => self.selection.is_some() || !self.clipboard.is_empty(),
+                _ => false,
+            }
+    }
+
+    fn aux_items(&self) -> Vec<HoverTarget> {
+        match self.active_tool {
+            Tool::Text => vec![HoverTarget::TextBold, HoverTarget::TextSizeUp, HoverTarget::TextSizeDown],
+            Tool::Eraser => vec![HoverTarget::EraserMode(false), HoverTarget::EraserMode(true)],
+            Tool::Select => {
+                let mut v = Vec::new();
+                if self.selection.is_some() {
+                    v.extend([
+                        HoverTarget::Sel(SelAction::Copy),
+                        HoverTarget::Sel(SelAction::Cut),
+                        HoverTarget::Sel(SelAction::Duplicate),
+                        HoverTarget::Sel(SelAction::Delete),
+                    ]);
+                }
+                if !self.clipboard.is_empty() {
+                    v.push(HoverTarget::Sel(SelAction::Paste));
+                }
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn aux_panel_rect(&self) -> Rect {
+        let n = self.aux_items().len().max(1);
+        let extra = if self.active_tool == Tool::Text { 22.0 } else { 0.0 };
+        let h = 14.0 + n as f32 * 36.0 + extra;
+        Rect {
+            x: 16.0 + self.doc_x(),
+            y: ((self.last_height - h) * 0.5).max(108.0),
+            w: 48.0,
+            h,
+        }
+    }
+
+    fn aux_item_rect(&self, i: usize) -> Rect {
+        let p = self.aux_panel_rect();
+        // En Texto, el tamaño se muestra entre A+ y A−
+        let extra = if self.active_tool == Tool::Text && i >= 2 { 22.0 } else { 0.0 };
+        Rect { x: p.x + 7.0, y: p.y + 8.0 + i as f32 * 36.0 + extra, w: 34.0, h: 32.0 }
+    }
+
     fn show_right_colors(&self) -> bool {
         !self.presentation_mode
-            && matches!(self.active_tool, Tool::Pen | Tool::Shapes | Tool::Text)
+            && (matches!(self.active_tool, Tool::Pen | Tool::Shapes | Tool::Text)
+                || (self.active_tool == Tool::Select && self.selection.is_some()))
     }
 
     fn active_tab_is_pdf(&self) -> bool {
@@ -702,28 +779,94 @@ impl UiState {
         }
     }
 
+    // ───────────── documento activo y área de páginas ─────────────
+
+    fn active_idx(&self) -> Option<usize> {
+        match self.screen {
+            Screen::Notebook(i) if i < self.tabs.len() => Some(i),
+            _ => None,
+        }
+    }
+
+    fn sidebar_visible(&self) -> bool {
+        self.sidebar_open && !self.presentation_mode && matches!(self.screen, Screen::Notebook(_))
+    }
+
+    /// Borde izquierdo del área de páginas (a la derecha del panel lateral si está abierto).
+    fn doc_x(&self) -> f32 {
+        if self.sidebar_visible() { SIDEBAR_W } else { 0.0 }
+    }
+
+    fn doc_w(&self) -> f32 {
+        (self.last_width - self.doc_x()).max(200.0)
+    }
+
+    /// Páginas visibles con sus rectángulos ya en coordenadas de ventana.
+    fn visible_pages(&self, tab: &NotebookTab) -> Vec<canvas::VisiblePage> {
+        let (w, h) = (self.doc_w(), self.last_height);
+        let (max_x, max_y) = tab.layout.max_scroll(w, h, tab.zoom);
+        let sx = tab.scroll_x.clamp(-max_x, max_x);
+        let sy = tab.scroll_y.clamp(0.0, max_y);
+        let dx = self.doc_x();
+        tab.layout
+            .visible_pages(w, h, tab.zoom, sx, sy)
+            .into_iter()
+            .map(|mut v| {
+                v.rect.x += dx;
+                v
+            })
+            .collect()
+    }
+
+    /// Píxeles de pantalla por unidad de página (para umbrales del lápiz en píxeles).
+    fn screen_scale(&self, tab: &NotebookTab) -> f32 {
+        if self.presentation_mode {
+            let (rect, src_w, _) = self.presentation_page_rect(tab);
+            return rect.w / src_w.max(1.0);
+        }
+        tab.layout.scale(self.doc_w(), self.last_height, tab.zoom)
+    }
+
     fn create_notebook(&mut self) {
         let num = self.next_notebook_num;
         self.next_notebook_num += 1;
-        let mut tab = NotebookTab::blank(
-            format!("Cuaderno {num}"),
-            1,
-            self.default_template,
-            self.default_paper,
-        );
+        let title = format!("{} {num}", self.lang.tr("Cuaderno", "Notebook"));
+        let mut tab = NotebookTab::blank(title, self.default_template, self.default_paper);
         tab.folder_id = self.selected_folder;
+        self.push_tab(tab);
+    }
+
+    fn push_tab(&mut self, tab: NotebookTab) {
         self.tabs.push(tab);
         let new_idx = self.tabs.len() - 1;
-        self.screen = Screen::Notebook(new_idx);
+        self.switch_to_tab(new_idx);
         self.ensure_tab_visible(new_idx);
-        self.status_hint = None;
+    }
+
+    /// Cambia de pestaña cerrando lo que quedaba a medio hacer en la anterior.
+    fn switch_to_tab(&mut self, idx: usize) {
+        if let Some(prev) = self.active_idx()
+            && prev != idx
+        {
+            self.finish_active_text();
+            self.remember_view_state(prev);
+        }
+        self.selection = None;
+        self.select_gesture = None;
+        self.search_hits.clear();
+        self.screen = Screen::Notebook(idx);
+        self.color_picker.open = false;
+        self.hover = None;
     }
 
     fn refresh_library(&mut self) {
         if let Some(lib) = &self.library {
             self.folders = lib.list_folders();
-            self.recents = lib.list_recents(self.selected_folder);
+            // En la raíz se muestran los últimos; dentro de una carpeta, todos (con scroll)
+            let limit = if self.selected_folder.is_some() { None } else { Some(HOME_RECENTS_ROOT) };
+            self.recents = lib.list_recents(self.selected_folder, limit);
         }
+        self.home_scroll = self.home_scroll.min(self.home_max_scroll());
     }
 
     /// Construye la lista plana del árbol expandible de carpetas: `(carpeta, nivel, tiene_hijos)`.
@@ -762,7 +905,34 @@ impl UiState {
             .collect()
     }
 
+    /// Pestaña que ya tiene abierto ese archivo (cuaderno o PDF).
+    fn find_open_tab(&self, path: &Path) -> Option<usize> {
+        self.tabs.iter().position(|t| {
+            t.file_path.as_deref().is_some_and(|p| graphite_core::same_path(p, path))
+                || t.pdf.as_ref().is_some_and(|d| graphite_core::same_path(d.path(), path))
+        })
+    }
+
+    /// Calcula en segundo plano el hash del PDF y su índice/texto (no bloquea la interfaz).
+    fn spawn_pdf_jobs(&self, tab_key: u64, path: PathBuf, want_hash: bool) {
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            if want_hash {
+                let hash = graphite_core::hash_file_blake3(&path).ok();
+                let _ = tx.send(BgResult::PdfHash { tab_key, hash });
+                platform::wake_ui();
+            }
+            let info = pdf::read_pdf_info(&path);
+            let _ = tx.send(BgResult::PdfInfo { tab_key, info });
+            platform::wake_ui();
+        });
+    }
+
     fn open_pdf_path(&mut self, path: &Path) {
+        if let Some(idx) = self.find_open_tab(path) {
+            self.switch_to_tab(idx);
+            return;
+        }
         match PdfDocument::open(path) {
             Ok(doc) => {
                 let title = doc.file_name();
@@ -771,220 +941,382 @@ impl UiState {
                 if let Some(lib) = &self.library {
                     lib.record_recent(path, &title, "pdf", target_folder);
                 }
-                let layout = ContinuousLayout::from_source(&doc);
-                let mut tab = NotebookTab::blank(
-                    title,
-                    layout.page_count(),
-                    PageTemplate::Blank,
-                    PagePaper::Light,
-                );
+                let mut tab = NotebookTab::from_pdf(title, doc);
                 tab.folder_id = target_folder;
-                tab.pdf = Some(doc);
-                tab.layout = layout;
-                self.tabs.push(tab);
-                self.screen = Screen::Notebook(self.tabs.len() - 1);
-                self.status_hint = None;
+                self.restore_view_state(&mut tab, path);
+                let key = tab.key;
+                self.push_tab(tab);
+                self.spawn_pdf_jobs(key, path.to_path_buf(), true);
                 self.refresh_library();
             }
             Err(err) => {
-                self.status_hint = Some(format!("No se pudo abrir el PDF: {err}"));
+                self.toast(format!("{}: {err}", self.lang.tr("No se pudo abrir el PDF", "Could not open the PDF")));
             }
         }
     }
 
-    fn open_pdf_dialog(&mut self) {
-        let Some(path) = platform::pick_pdf_file() else {
-            return;
-        };
-        self.open_pdf_path(&path);
-    }
-
-    fn export_current_pdf(&mut self) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
-            return false;
-        };
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
-        tab.text_boxes.finish_editing();
-        let title = tab.title.clone();
-        let Some(out_path) = platform::save_pdf_file(&title) else {
-            return false;
-        };
-        let snap = tab.to_snapshot();
-        match pdf::export_notebook_to_pdf(&out_path, &snap) {
-            Ok(()) => {
-                self.status_hint = Some(
-                    self.lang
-                        .tr("PDF exportado correctamente", "PDF exported successfully")
-                        .to_string(),
-                );
-            }
-            Err(err) => {
-                self.status_hint = Some(format!(
-                    "{}: {err}",
-                    self.lang.tr("Error al exportar PDF", "PDF export error")
-                ));
-            }
-        }
-        true
-    }
-
-    fn save_current_notebook(&mut self) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
-            return false;
-        };
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
-        tab.text_boxes.finish_editing();
-
-        let target_path = if let Some(p) = &tab.file_path {
-            p.clone()
-        } else if tab.pdf.is_some() {
-            // Para PDFs (mientras no esté la exportación), sigue abriendo el diálogo para guardar el .notebook
-            let Some(chosen) = platform::save_notebook_file(&tab.title) else {
-                return false;
-            };
-            chosen
-        } else {
-            // Para cuadernos propios, se guarda en la carpeta interna oculta al Acceso rápido (%APPDATA%\GraphitePDF\notebooks)
-            graphite_core::allocate_internal_notebook_path(&tab.title)
-        };
-
-        let snap = tab.to_snapshot();
-        match graphite_core::save_notebook(&target_path, &snap) {
-            Ok(()) => {
-                let title = target_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Notebook")
-                    .to_string();
-                tab.title = title.clone();
-                tab.file_path = Some(target_path.clone());
-                tab.dirty = false;
-                let target_folder = tab.folder_id.or(self.selected_folder);
-                tab.folder_id = target_folder;
-                if let Some(lib) = &self.library {
-                    lib.record_recent(&target_path, &title, "notebook", target_folder);
-                }
-                self.status_hint = Some("Notebook guardado".to_string());
-                self.refresh_library();
-                true
-            }
-            Err(err) => {
-                self.status_hint = Some(format!("Error al guardar: {err}"));
-                true
-            }
-        }
+    fn open_documents_dialog(&mut self) {
+        let paths = platform::pick_document_files();
+        self.queue_open_paths(paths);
+        self.process_pending_opens();
     }
 
     fn open_notebook_path(&mut self, path: &Path) {
-        match graphite_core::load_notebook(path) {
-            Ok(snap) => {
-                let existing_folder = self.library.as_ref().and_then(|l| l.folder_of_path(path));
-                let target_folder = existing_folder.or(self.selected_folder);
-                if let Some(lib) = &self.library {
-                    lib.record_recent(path, &snap.title, "notebook", target_folder);
-                }
-                let mut tab = NotebookTab::blank(
-                    snap.title.clone(),
-                    snap.page_count,
-                    snap.page_template,
-                    snap.page_paper,
-                );
-                tab.file_path = Some(path.to_path_buf());
-                tab.folder_id = target_folder;
-                tab.current_rev = snap.current_rev;
-                tab.max_rev = snap.max_rev;
-
-                // Si el cuaderno tenía un PDF vinculado, lo reabrimos sin modificarlo
-                if let Some(pdf_path_str) = &snap.pdf_path {
-                    let pdf_path = Path::new(pdf_path_str);
-                    match PdfDocument::open(pdf_path) {
-                        Ok(doc) => {
-                            let layout = ContinuousLayout::from_source(&doc);
-                            tab.pdf = Some(doc);
-                            tab.layout = layout;
-                            if let Some(expected_hash) = &snap.pdf_blake3
-                                && let Ok(actual_hash) = graphite_core::hash_file_blake3(pdf_path)
-                                && actual_hash != *expected_hash
-                            {
-                                self.status_hint = Some(
-                                    "Aviso: el PDF original cambió desde la última vez".to_string(),
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            self.status_hint = Some(format!(
-                                "No se encontró el PDF vinculado: {pdf_path_str}"
-                            ));
-                        }
-                    }
-                }
-
-                tab.ink.strokes = snap
-                    .strokes
-                    .into_iter()
-                    .map(|s| Stroke {
-                        page_index: s.page_index,
-                        color_hex: s.color_hex,
-                        base_width: s.base_width,
-                        style: PenStyle::from_u8(s.style),
-                        points: s
-                            .points
-                            .into_iter()
-                            .map(|p| InkPoint {
-                                x: p.x,
-                                y: p.y,
-                                pressure: p.pressure,
-                            })
-                            .collect(),
-                        created_rev: s.created_rev,
-                        deleted_rev: s.deleted_rev,
-                    })
-                    .collect();
-
-                tab.shapes.shapes = snap
-                    .shapes
-                    .into_iter()
-                    .map(|sh| Shape {
-                        page_index: sh.page_index,
-                        kind: ShapeKind::from_u8(sh.kind),
-                        x1: sh.x1,
-                        y1: sh.y1,
-                        x2: sh.x2,
-                        y2: sh.y2,
-                        color_hex: sh.color_hex,
-                        stroke_width: sh.stroke_width,
-                        created_rev: sh.created_rev,
-                        deleted_rev: sh.deleted_rev,
-                    })
-                    .collect();
-
-                tab.text_boxes.boxes = snap
-                    .text_boxes
-                    .into_iter()
-                    .map(|tb| TextBox {
-                        page_index: tb.page_index,
-                        x: tb.x,
-                        y: tb.y,
-                        text: tb.text,
-                        color_hex: tb.color_hex,
-                        font_size: tb.font_size,
-                        created_rev: tb.created_rev,
-                        deleted_rev: tb.deleted_rev,
-                    })
-                    .collect();
-
-                self.tabs.push(tab);
-                self.screen = Screen::Notebook(self.tabs.len() - 1);
-                self.refresh_library();
-            }
+        if let Some(idx) = self.find_open_tab(path) {
+            self.switch_to_tab(idx);
+            return;
+        }
+        let (snap, state) = match graphite_core::load_notebook_with_state(path) {
+            Ok(v) => v,
             Err(err) => {
-                self.status_hint = Some(format!("No se pudo abrir .notebook: {err}"));
+                self.toast(format!("{}: {err}", self.lang.tr("No se pudo abrir el cuaderno", "Could not open the notebook")));
+                return;
+            }
+        };
+        let existing_folder = self.library.as_ref().and_then(|l| l.folder_of_path(path));
+        let target_folder = existing_folder.or(self.selected_folder);
+        if let Some(lib) = &self.library {
+            lib.record_recent(path, &snap.title, "notebook", target_folder);
+        }
+        let mut warnings = snap.load_warnings.clone();
+
+        // Si el cuaderno tenía un PDF vinculado, lo reabrimos sin modificarlo
+        let mut pdf_doc = None;
+        if let Some(pdf_path_str) = &snap.pdf_path {
+            match PdfDocument::open(Path::new(pdf_path_str)) {
+                Ok(doc) => pdf_doc = Some(doc),
+                Err(_) => warnings.push(format!(
+                    "{}: {pdf_path_str}",
+                    self.lang.tr("No se encontró el PDF vinculado", "Linked PDF not found")
+                )),
             }
         }
+        let pdf_path = pdf_doc.as_ref().map(|d| d.path().to_path_buf());
+        let mut tab = NotebookTab::from_snapshot(snap, path.to_path_buf(), pdf_doc);
+        tab.folder_id = target_folder;
+        self.saver.seed_state(path, state);
+        self.restore_view_state(&mut tab, path);
+        let key = tab.key;
+        self.push_tab(tab);
+        if let Some(p) = pdf_path {
+            // Se recalcula el hash para avisar si el PDF original cambió
+            self.spawn_pdf_jobs(key, p, true);
+        }
+        if !warnings.is_empty() {
+            self.toast(warnings.join(" · "));
+        }
+        self.refresh_library();
+    }
+
+    /// Vuelve a la página y zoom que tenía el documento la última vez.
+    fn restore_view_state(&self, tab: &mut NotebookTab, path: &Path) {
+        if let Some(st) = self.library.as_ref().and_then(|l| l.doc_state(path)) {
+            tab.current_page = st.page.min(tab.page_count().saturating_sub(1));
+            tab.zoom = st.zoom.clamp(0.3, 4.0);
+            tab.scroll_y = st.scroll_y.max(0.0);
+            tab.needs_fit_width = false;
+        }
+    }
+
+    fn remember_view_state(&self, idx: usize) {
+        let (Some(lib), Some(tab)) = (&self.library, self.tabs.get(idx)) else { return };
+        let path = tab
+            .file_path
+            .clone()
+            .or_else(|| tab.pdf.as_ref().map(|d| d.path().to_path_buf()));
+        if let Some(p) = path {
+            lib.set_doc_state(
+                &p,
+                DocViewState { page: tab.current_page, zoom: tab.zoom, scroll_y: tab.scroll_y },
+            );
+        }
+    }
+
+    // ───────────── exportación a PDF ─────────────
+
+    fn export_current_pdf(&mut self) -> bool {
+        if self.active_idx().is_none() {
+            return false;
+        }
+        if self.exporting {
+            self.toast(self.lang.tr("Ya hay una exportación en curso", "An export is already running"));
+            return true;
+        }
+        self.finish_active_text();
+        self.export_dialog = Some(PdfExportDialog {
+            range: ExportRange::All,
+            custom: String::new(),
+            print_friendly: false,
+        });
+        self.text_focus = None;
+        self.hover = None;
+        true
+    }
+
+    /// Interpreta rangos como `1-3, 5, 8-` (1-based) y devuelve índices 0-based en orden.
+    fn parse_page_range(text: &str, count: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for part in text.split([',', ';']) {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (a, b) = match part.split_once('-') {
+                Some((a, b)) => {
+                    let a = a.trim().parse::<u32>().unwrap_or(1);
+                    let b = if b.trim().is_empty() { count } else { b.trim().parse::<u32>().unwrap_or(0) };
+                    (a, b)
+                }
+                None => match part.parse::<u32>() {
+                    Ok(n) => (n, n),
+                    Err(_) => continue,
+                },
+            };
+            let (a, b) = (a.max(1), b.min(count));
+            for p in a..=b {
+                if !out.contains(&(p - 1)) {
+                    out.push(p - 1);
+                }
+            }
+        }
+        out
+    }
+
+    fn run_pdf_export(&mut self) {
+        let Some(dlg) = self.export_dialog.take() else { return };
+        let Some(idx) = self.active_idx() else { return };
+        let tab = &self.tabs[idx];
+        let all = tab.pages().to_vec();
+        let indices: Vec<u32> = match dlg.range {
+            ExportRange::All => (0..all.len() as u32).collect(),
+            ExportRange::Current => vec![tab.current_page.min((all.len() as u32).saturating_sub(1))],
+            ExportRange::Custom => Self::parse_page_range(&dlg.custom, all.len() as u32),
+        };
+        if indices.is_empty() {
+            self.export_dialog = Some(dlg);
+            self.toast(self.lang.tr("El rango de páginas no es válido", "Invalid page range"));
+            return;
+        }
+        let title = tab.title.clone();
+        let Some(out_path) = platform::save_pdf_file(&title) else {
+            return;
+        };
+        let snap = tab.to_snapshot();
+        let options = pdf::ExportOptions {
+            pages: indices.iter().filter_map(|&i| all.get(i as usize).copied()).collect(),
+            print_friendly: dlg.print_friendly,
+        };
+        let tx = self.bg_tx.clone();
+        self.exporting = true;
+        self.toast(self.lang.tr("Exportando PDF…", "Exporting PDF…"));
+        std::thread::spawn(move || {
+            let result = pdf::export_notebook_to_pdf(&out_path, &snap, &options).map(|_| out_path);
+            let _ = tx.send(BgResult::Exported(result));
+            platform::wake_ui();
+        });
+    }
+
+    // ───────────── guardado ─────────────
+
+    /// Ruta donde se guarda la pestaña. Los cuadernos propios y los PDFs anotados se guardan solos
+    /// en la carpeta interna; el PDF original nunca se modifica.
+    fn ensure_save_path(&mut self, idx: usize) -> Option<PathBuf> {
+        let tab = self.tabs.get(idx)?;
+        if let Some(p) = &tab.file_path {
+            return Some(p.clone());
+        }
+        if tab.pdf.is_some() && !tab.dirty && !tab.has_annotations() {
+            return None;
+        }
+        let path = graphite_core::allocate_internal_notebook_path(&tab.title);
+        let tab = &mut self.tabs[idx];
+        tab.file_path = Some(path.clone());
+        let title = tab.title.clone();
+        let folder_id = tab.folder_id;
+        let pdf_path = tab.pdf.as_ref().map(|d| d.path().to_path_buf());
+        let hash = tab.pdf_hash.clone();
+        if let Some(lib) = &self.library {
+            lib.record_recent(&path, &title, "notebook", folder_id);
+            if let (Some(h), Some(pp)) = (hash, pdf_path) {
+                // Al volver a abrir este PDF se recuperan sus anotaciones
+                lib.set_annotation_for_pdf(&h, &path, &pp);
+            }
+        }
+        self.refresh_library();
+        Some(path)
+    }
+
+    fn submit_save(&mut self, idx: usize) -> bool {
+        let Some(path) = self.ensure_save_path(idx) else { return false };
+        let tab = &mut self.tabs[idx];
+        tab.autosave_due = None;
+        self.saver.submit(SaveJob {
+            key: tab.key,
+            path,
+            snapshot: tab.to_snapshot(),
+            generation: tab.edit_gen,
+            full: false,
+        });
+        true
+    }
+
+    /// Programa el guardado automático (agrupa ráfagas de cambios).
+    fn schedule_autosave(&mut self, idx: usize) {
+        if let Some(tab) = self.tabs.get_mut(idx)
+            && tab.dirty
+        {
+            tab.autosave_due = Some(Instant::now() + AUTOSAVE_DELAY);
+        }
+    }
+
+    fn autosave_tab(&mut self, idx: usize) {
+        self.schedule_autosave(idx);
+    }
+
+    fn run_due_saves(&mut self, force: bool) {
+        let now = Instant::now();
+        for idx in 0..self.tabs.len() {
+            let due = self.tabs[idx].autosave_due.is_some_and(|d| force || d <= now);
+            let busy = self.tabs[idx].ink.is_drawing()
+                || self.tabs[idx].shapes.is_drawing()
+                || self.tabs[idx].text_boxes.is_editing();
+            if due && (force || !busy) {
+                self.submit_save(idx);
+            }
+        }
+    }
+
+    /// Procesa resultados de guardados y tareas en segundo plano. Devuelve `true` si hay que repintar.
+    fn poll_background(&mut self) -> bool {
+        let mut changed = false;
+        for out in self.saver.take_results() {
+            let Some(tab) = self.tabs.iter_mut().find(|t| t.key == out.key) else { continue };
+            match out.result {
+                Ok(()) => {
+                    if tab.edit_gen == out.generation {
+                        tab.dirty = false;
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{}: {err}", self.lang.tr("Error al guardar", "Save error"));
+                    self.status_hint = Some(msg);
+                    self.status_until = Some(Instant::now() + TOAST_DURATION);
+                }
+            }
+            changed = true;
+        }
+        while let Ok(res) = self.bg_rx.try_recv() {
+            changed = true;
+            match res {
+                BgResult::PdfHash { tab_key, hash } => self.on_pdf_hash(tab_key, hash),
+                BgResult::PdfInfo { tab_key, info } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.key == tab_key) {
+                        tab.pdf_info = info.ok().map(Arc::new);
+                    }
+                }
+                BgResult::Exported(result) => {
+                    self.exporting = false;
+                    match result {
+                        Ok(p) => self.toast(format!(
+                            "{}: {}",
+                            self.lang.tr("PDF exportado", "PDF exported"),
+                            p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                        )),
+                        Err(err) => self.toast(format!("{}: {err}", self.lang.tr("Error al exportar PDF", "PDF export error"))),
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn on_pdf_hash(&mut self, tab_key: u64, hash: Option<String>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.key == tab_key) else { return };
+        let Some(hash) = hash else { return };
+        let previous = self.tabs[idx].pdf_hash.replace(hash.clone());
+        let tab = &self.tabs[idx];
+        if let Some(nb) = tab.file_path.clone() {
+            // Mantiene el vínculo PDF → anotaciones al día
+            if let (Some(lib), Some(pdf)) = (&self.library, &tab.pdf) {
+                lib.set_annotation_for_pdf(&hash, &nb, pdf.path());
+            }
+            if previous.is_some_and(|p| p != hash) {
+                self.toast(self.lang.tr(
+                    "Aviso: el PDF original cambió desde la última vez",
+                    "Warning: the original PDF changed since last time",
+                ));
+            }
+            return;
+        }
+        // PDF recién abierto: si ya tenía anotaciones guardadas, las reabrimos en su lugar
+        if tab.max_rev > 0 {
+            return;
+        }
+        let Some(nb_path) = self.library.as_ref().and_then(|l| l.annotation_for_pdf(&hash)) else {
+            return;
+        };
+        let pdf_path = tab.pdf.as_ref().map(|d| d.path().to_path_buf());
+        let was_active = self.active_idx() == Some(idx);
+        self.tabs.remove(idx);
+        if let Screen::Notebook(a) = self.screen
+            && a >= idx
+            && a > 0
+        {
+            self.screen = Screen::Notebook(a - 1);
+        }
+        // Si el PDF se movió de lugar, actualizamos el vínculo del cuaderno antes de abrirlo
+        if let Some(pp) = &pdf_path
+            && graphite_core::read_notebook_pdf_link(&nb_path)
+                .and_then(|(p, _)| p)
+                .is_none_or(|p| !graphite_core::same_path(Path::new(&p), pp))
+        {
+            let _ = graphite_core::relink_notebook_pdf(&nb_path, pp);
+        }
+        self.open_notebook_path(&nb_path);
+        if !was_active
+            && let Some(prev) = self.tabs.len().checked_sub(2)
+        {
+            self.screen = Screen::Notebook(prev.min(self.tabs.len() - 1));
+        }
+        self.toast(self.lang.tr(
+            "Se reabrieron tus anotaciones de este PDF",
+            "Your annotations for this PDF were restored",
+        ));
+    }
+
+    fn save_current_notebook(&mut self) -> bool {
+        let Some(idx) = self.active_idx() else {
+            return false;
+        };
+        self.finish_active_text();
+        let tab = &self.tabs[idx];
+        if tab.file_path.is_none() && tab.pdf.is_some() {
+            // PDF anotado: se elige dónde guardar el .notebook (el PDF original no se toca)
+            let Some(chosen) = platform::save_notebook_file(&tab.title) else {
+                return false;
+            };
+            self.tabs[idx].file_path = Some(chosen.clone());
+            let title = self.tabs[idx].title.clone();
+            let folder = self.tabs[idx].folder_id.or(self.selected_folder);
+            self.tabs[idx].folder_id = folder;
+            if let Some(lib) = &self.library {
+                lib.record_recent(&chosen, &title, "notebook", folder);
+                if let (Some(h), Some(pdf)) = (&self.tabs[idx].pdf_hash, &self.tabs[idx].pdf) {
+                    lib.set_annotation_for_pdf(h, &chosen, pdf.path());
+                }
+            }
+        }
+        // Guardar no cambia el título de la pestaña
+        self.tabs[idx].mark_changed();
+        if self.submit_save(idx) {
+            self.saver.flush();
+            self.poll_background();
+            if !self.tabs[idx].dirty {
+                self.toast(self.lang.tr("Cuaderno guardado", "Notebook saved"));
+            }
+            self.refresh_library();
+        }
+        true
     }
 
     fn import_notebooks_dialog(&mut self) {
@@ -992,33 +1324,30 @@ impl UiState {
         if paths.is_empty() {
             return;
         }
-        match graphite_core::import_notebooks_from_paths(
-            &paths,
-            self.library.as_ref(),
-            self.selected_folder,
-        ) {
-            Ok(0) => {
-                self.status_hint = Some("No se encontraron cuadernos para importar".to_string());
-            }
-            Ok(1) => {
-                self.refresh_library();
-                self.status_hint = Some("1 cuaderno importado".to_string());
-            }
-            Ok(n) => {
-                self.refresh_library();
-                self.status_hint = Some(format!("{n} cuadernos importados"));
-            }
-            Err(err) => {
-                self.status_hint = Some(format!("Error al importar: {err}"));
-            }
+        let report = graphite_core::import_notebooks_from_paths(&paths, self.library.as_ref(), self.selected_folder);
+        self.refresh_library();
+        let mut msg = match report.count {
+            0 => self.lang.tr("No se encontraron cuadernos para importar", "No notebooks found to import").to_string(),
+            1 => self.lang.tr("1 cuaderno importado", "1 notebook imported").to_string(),
+            n => format!("{n} {}", self.lang.tr("cuadernos importados", "notebooks imported")),
+        };
+        if !report.errors.is_empty() {
+            msg.push_str(&format!(" · {} {}", report.errors.len(), self.lang.tr("con errores", "with errors")));
         }
+        self.toast(msg);
     }
 
     fn open_export_modal(&mut self) {
-        // Primero auto-guardamos cualquier cuaderno ya vinculado para exportar la versión más reciente
-        for tab in &mut self.tabs {
-            tab.autosave_if_linked();
+        // Primero guardamos todo para exportar la versión más reciente
+        self.finish_active_text();
+        self.run_due_saves(true);
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty && self.tabs[i].file_path.is_some() {
+                self.submit_save(i);
+            }
         }
+        self.saver.flush();
+        self.poll_background();
         let all_folders = self
             .library
             .as_ref()
@@ -1033,60 +1362,28 @@ impl UiState {
         self.hover = None;
     }
 
-    fn autosave_tab(&mut self, idx: usize) {
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return;
-        };
-        if !tab.dirty {
-            return;
-        }
-        // Si es un cuaderno propio sin archivo todavía, le asignamos automáticamente su ruta interna .notebook
-        let path = if let Some(p) = &tab.file_path {
-            p.clone()
-        } else if tab.pdf.is_none() {
-            graphite_core::allocate_internal_notebook_path(&tab.title)
-        } else {
-            // PDF con anotaciones nuevas: espera a que el usuario elija dónde guardar o confirme al cerrar
-            return;
-        };
-
-        let snap = tab.to_snapshot();
-        if graphite_core::save_notebook(&path, &snap).is_ok() {
-            let is_new = tab.file_path.is_none();
-            tab.file_path = Some(path.clone());
-            tab.dirty = false;
-            let title = tab.title.clone();
-            let folder_id = tab.folder_id;
-            if let Some(lib) = &self.library {
-                lib.record_recent(&path, &title, "notebook", folder_id);
-                if folder_id.is_some() {
-                    lib.set_recent_folder(&path, folder_id);
-                }
-            }
-            if is_new {
-                self.refresh_library();
-            }
-        }
-    }
-
     /// Llamado al intentar cerrar la ventana (`WM_CLOSE`).
-    /// Auto-guarda todos los cuadernos propios y los ya vinculados; si queda algún PDF anotado sin guardar,
-    /// abre nuestra modal propia de GraphitePDF y devuelve `false` para esperar la decisión del usuario.
+    /// Guarda todo (cuadernos propios y PDFs anotados van a la carpeta interna) y espera a que termine.
     pub fn on_close_request(&mut self) -> bool {
         if self.wants_close {
             return true;
         }
         self.finish_active_text();
-
-        for i in 0..self.tabs.len() {
-            self.autosave_tab(i);
+        if let Some(idx) = self.active_idx() {
+            self.remember_view_state(idx);
         }
+        self.save_tool_prefs();
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty {
+                self.submit_save(i);
+            }
+        }
+        self.saver.flush();
+        self.poll_background();
 
-        let has_unsaved = self.tabs.iter().any(|t| t.dirty);
-        if !has_unsaved {
+        if !self.tabs.iter().any(|t| t.dirty) {
             return true;
         }
-
         self.pending_close = Some(PendingClose::Window);
         false
     }
@@ -1125,13 +1422,13 @@ impl UiState {
             RenameTarget::Tab(idx) => {
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     tab.title = new_name.clone();
-                    if let Some(p) = tab.file_path.clone() {
-                        if let Some(lib) = &self.library {
-                            lib.rename_recent(&p, &new_name);
-                        }
-                        let snap = tab.to_snapshot();
-                        let _ = graphite_core::save_notebook(&p, &snap);
+                    tab.mark_changed();
+                    if let Some(p) = tab.file_path.clone()
+                        && let Some(lib) = &self.library
+                    {
+                        lib.rename_recent(&p, &new_name);
                     }
+                    self.submit_save(idx);
                     self.refresh_library();
                 }
             }
@@ -1139,18 +1436,25 @@ impl UiState {
                 if let Some(lib) = &self.library {
                     lib.rename_recent(&path, &new_name);
                 }
-                for tab in &mut self.tabs {
-                    if tab.file_path.as_deref() == Some(path.as_path()) {
-                        tab.title = new_name.clone();
-                        let snap = tab.to_snapshot();
-                        let _ = graphite_core::save_notebook(&path, &snap);
-                    }
+                if let Some(idx) = self.find_open_tab(&path) {
+                    self.tabs[idx].title = new_name.clone();
+                    self.tabs[idx].mark_changed();
+                    self.submit_save(idx);
+                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("notebook"))
+                    && let Ok((mut snap, state)) = graphite_core::load_notebook_with_state(&path)
+                {
+                    snap.title = new_name.clone();
+                    let _ = graphite_core::save_notebook_incremental(&path, &snap, Some(&state));
                 }
                 self.refresh_library();
             }
             RenameTarget::Folder(fid) => {
-                if let Some(lib) = &self.library {
-                    lib.rename_folder(fid, &new_name);
+                let ok = self.library.as_ref().is_some_and(|lib| lib.rename_folder(fid, &new_name));
+                if !ok {
+                    self.toast(self.lang.tr(
+                        "Ya existe una carpeta con ese nombre acá",
+                        "A folder with that name already exists here",
+                    ));
                 }
                 self.refresh_library();
             }
@@ -1161,14 +1465,17 @@ impl UiState {
         if idx >= self.tabs.len() {
             return;
         }
+        self.remember_view_state(idx);
         self.tabs.remove(idx);
+        self.selection = None;
+        self.select_gesture = None;
         self.screen = match self.screen {
             Screen::Home => Screen::Home,
             Screen::Notebook(active) => {
                 if self.tabs.is_empty() {
                     Screen::Home
                 } else if active == idx {
-                    Screen::Notebook(idx.saturating_sub(1))
+                    Screen::Notebook(idx.saturating_sub(1).min(self.tabs.len() - 1))
                 } else if active > idx {
                     Screen::Notebook(active - 1)
                 } else {
@@ -1178,65 +1485,43 @@ impl UiState {
         };
     }
 
+    /// Guarda con diálogo (cuando no se pudo guardar solo) y cierra.
+    fn save_with_dialog(&mut self, idx: usize) -> bool {
+        let title = self.tabs[idx].title.clone();
+        let Some(chosen) = platform::save_notebook_file(&title) else {
+            return false;
+        };
+        self.tabs[idx].file_path = Some(chosen.clone());
+        let target_folder = self.tabs[idx].folder_id.or(self.selected_folder);
+        if let Some(lib) = &self.library {
+            lib.record_recent(&chosen, &title, "notebook", target_folder);
+        }
+        self.submit_save(idx);
+        self.saver.flush();
+        self.poll_background();
+        !self.tabs[idx].dirty
+    }
+
     fn execute_close_save(&mut self, pending: PendingClose) {
         match pending {
             PendingClose::Tab(idx) => {
-                if idx < self.tabs.len() {
-                    let title = self.tabs[idx].title.clone();
-                    let Some(chosen) = platform::save_notebook_file(&title) else {
-                        return;
-                    };
-                    let snap = self.tabs[idx].to_snapshot();
-                    if graphite_core::save_notebook(&chosen, &snap).is_err() {
-                        return;
-                    }
-                    let stem = chosen
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Notebook")
-                        .to_string();
-                    let target_folder = self.tabs[idx].folder_id.or(self.selected_folder);
-                    if let Some(lib) = &self.library {
-                        lib.record_recent(&chosen, &stem, "notebook", target_folder);
-                    }
+                if idx < self.tabs.len() && self.save_with_dialog(idx) {
                     self.refresh_library();
                     self.remove_tab_unchecked(idx);
                 }
             }
             PendingClose::Window => {
-                let unsaved: Vec<usize> = self
-                    .tabs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.dirty)
-                    .map(|(i, _)| i)
-                    .collect();
-                for idx in unsaved {
-                    let title = self.tabs[idx].title.clone();
-                    let Some(chosen) = platform::save_notebook_file(&title) else {
-                        return;
-                    };
-                    let snap = self.tabs[idx].to_snapshot();
-                    if graphite_core::save_notebook(&chosen, &snap).is_err() {
+                for idx in 0..self.tabs.len() {
+                    if self.tabs[idx].dirty && !self.save_with_dialog(idx) {
                         return;
                     }
-                    let stem = chosen
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Notebook")
-                        .to_string();
-                    let target_folder = self.tabs[idx].folder_id.or(self.selected_folder);
-                    if let Some(lib) = &self.library {
-                        lib.record_recent(&chosen, &stem, "notebook", target_folder);
-                    }
-                    self.tabs[idx].dirty = false;
                 }
                 self.wants_close = true;
             }
         }
     }
 
-    /// Convierte un punto de pantalla `(x, y)` a `(page_index, page_x, page_y)` si cae sobre una página.
+    /// Convierte un punto de pantalla `(x, y)` a `(posición de página, x, y)` si cae sobre una página.
     fn screen_to_page(&self, tab_idx: usize, x: f32, y: f32) -> Option<(u32, f32, f32)> {
         let tab = self.tabs.get(tab_idx)?;
         if self.presentation_mode {
@@ -1248,13 +1533,7 @@ impl UiState {
             }
             return None;
         }
-        let (max_x, max_y) = tab.layout.max_scroll(self.last_width, self.last_height, tab.zoom);
-        let sx = tab.scroll_x.clamp(-max_x, max_x);
-        let sy = tab.scroll_y.clamp(0.0, max_y);
-        for visible in tab
-            .layout
-            .visible_pages(self.last_width, self.last_height, tab.zoom, sx, sy)
-        {
+        for visible in self.visible_pages(tab) {
             if visible.rect.contains(x, y) {
                 let (src_w, src_h) = tab.layout.page_size(visible.index);
                 let px = (x - visible.rect.x) / visible.rect.w * src_w;
@@ -1265,11 +1544,35 @@ impl UiState {
         None
     }
 
+    /// Como `screen_to_page` pero sin exigir que el punto caiga dentro (para arrastres que salen de la hoja).
+    fn screen_to_page_index(&self, tab_idx: usize, index: u32, x: f32, y: f32) -> Option<(f32, f32)> {
+        let tab = self.tabs.get(tab_idx)?;
+        let (src_w, src_h) = tab.layout.page_size(index);
+        let rect = if self.presentation_mode {
+            self.presentation_page_rect(tab).0
+        } else {
+            let (w, h) = (self.doc_w(), self.last_height);
+            let (mx, my) = tab.layout.max_scroll(w, h, tab.zoom);
+            let mut r = tab.layout.page_rect(
+                index,
+                w,
+                h,
+                tab.zoom,
+                tab.scroll_x.clamp(-mx, mx),
+                tab.scroll_y.clamp(0.0, my),
+            )?;
+            r.x += self.doc_x();
+            r
+        };
+        Some(((x - rect.x) / rect.w * src_w, (y - rect.y) / rect.h * src_h))
+    }
+
     fn is_over_ui(&self, _tab_idx: usize, x: f32, y: f32) -> bool {
         if self.pending_close.is_some()
             || self.rename_dialog.is_some()
             || self.template_modal.open
             || self.export_modal.open
+            || self.export_dialog.is_some()
         {
             return true;
         }
@@ -1279,7 +1582,13 @@ impl UiState {
         if y <= STRIP_H || self.pill_rect().contains(x, y) || self.nav_pill_rect().contains(x, y) {
             return true;
         }
+        if self.sidebar_visible() && x < SIDEBAR_W {
+            return true;
+        }
         if self.show_left_panel() && self.left_panel_rect().contains(x, y) {
+            return true;
+        }
+        if self.show_aux_panel() && self.aux_panel_rect().contains(x, y) {
             return true;
         }
         if self.show_right_colors() && self.right_color_dock_rect().contains(x, y) {
@@ -1296,9 +1605,8 @@ impl UiState {
 
     fn refresh_spell_check(&mut self) {
         self.spell_errors.clear();
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get(idx)
-            && let Some(text) = tab.text_boxes.active_text()
+        if let Some(idx) = self.active_idx()
+            && let Some(text) = self.tabs[idx].text_boxes.active_text()
         {
             self.spell_errors = platform::check_spelling(text, self.lang == Lang::Es);
         }
@@ -1311,14 +1619,12 @@ impl UiState {
         let Some(replacement) = first_err.suggestions.get(suggestion_idx) else {
             return false;
         };
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get_mut(idx)
-            && tab
+        if let Some(idx) = self.active_idx()
+            && self.tabs[idx]
                 .text_boxes
                 .replace_active_range(first_err.start, first_err.len, replacement)
         {
-            tab.dirty = true;
-            self.autosave_tab(idx);
+            self.tabs[idx].mark_changed();
             self.refresh_spell_check();
             return true;
         }
@@ -1326,23 +1632,17 @@ impl UiState {
     }
 
     fn convert_handwriting_to_text(&mut self) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let Some(tab) = self.tabs.get(idx) else {
-            return false;
-        };
-        let page = tab.current_page;
-        let (strokes, anchor) = tab.ink.handwriting_strokes_on_page(page, tab.current_rev);
+        let tab = &self.tabs[idx];
+        let Some(page_id) = tab.page_id(tab.current_page) else { return false };
+        let (strokes, anchor) = tab.ink.handwriting_strokes_on_page(page_id, tab.current_rev);
         if strokes.is_empty() {
-            self.status_hint = Some(
-                self.lang
-                    .tr(
-                        "No hay trazos manuscritos en esta página",
-                        "No handwritten strokes on this page",
-                    )
-                    .to_string(),
-            );
+            self.toast(self.lang.tr(
+                "No hay trazos manuscritos en esta página",
+                "No handwritten strokes on this page",
+            ));
             return true;
         }
         let Some((ax, ay)) = anchor else {
@@ -1352,570 +1652,615 @@ impl UiState {
         match platform::recognize_handwriting(&strokes, self.lang == Lang::Es) {
             Ok(recognized) => {
                 let color_hex = self.active_color_hex();
-                if let Some(tab) = self.tabs.get_mut(idx) {
-                    let rev = tab.begin_new_revision();
-                    tab.ink.soft_delete_handwriting_on_page(page, rev);
-                    tab.text_boxes
-                        .add_box(page, ax, ay, recognized, color_hex, 16.0, rev);
-                    self.autosave_tab(idx);
-                }
-                self.status_hint = Some(
-                    self.lang
-                        .tr(
-                            "Escritura convertida a texto (Ctrl+Z para deshacer)",
-                            "Handwriting converted to text (Ctrl+Z to undo)",
-                        )
-                        .to_string(),
-                );
+                let size = self.text_size;
+                let tab = &mut self.tabs[idx];
+                let rev = tab.begin_new_revision();
+                tab.ink.soft_delete_handwriting_on_page(page_id, rev);
+                let uid = tab.next_uid;
+                tab.next_uid += 1;
+                tab.text_boxes.add_box(page_id, ax, ay, recognized, color_hex, size, rev, uid);
+                self.autosave_tab(idx);
+                self.toast(self.lang.tr(
+                    "Escritura convertida a texto (Ctrl+Z para deshacer)",
+                    "Handwriting converted to text (Ctrl+Z to undo)",
+                ));
             }
-            Err(err) => {
-                self.status_hint = Some(err);
-            }
+            Err(err) => self.toast(err),
         }
         true
     }
 
     fn finish_active_text(&mut self) {
         self.spell_errors.clear();
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get_mut(idx)
+        self.text_drag_page = None;
+        if let Some(idx) = self.active_idx()
+            && self.tabs[idx].finish_text_editing()
         {
-            if tab.text_boxes.finish_editing() {
-                self.autosave_tab(idx);
-            }
+            self.autosave_tab(idx);
         }
     }
 
+    // ───────────── entrada de lápiz / mouse / táctil sobre las páginas ─────────────
+
     /// Procesa entrada de lápiz Windows Ink (con presión), gestos táctiles (1 dedo pan / 2 dedos pinch-zoom) o mouse.
     pub fn on_pointer(&mut self, event: PointerEvent) -> PointerResult {
-        let Screen::Notebook(tab_idx) = self.screen else {
+        let Some(tab_idx) = self.active_idx() else {
             self.touch_points.clear();
             return PointerResult::Ignored;
         };
 
         // Gestos táctiles nativos (PT_TOUCH): 1 dedo desplaza, 2 dedos pinch-to-zoom + pan,
-        // tap rápido de 2 dedos = Deshacer, tap rápido de 3 dedos = Rehacer (estilo Noteastic)
+        // tap rápido de 2 dedos = Deshacer, tap rápido de 3 dedos = Rehacer
         if event.kind == PointerKind::Touch {
-            match event.phase {
-                PointerPhase::Down => {
-                    if self.is_over_ui(tab_idx, event.x, event.y) {
-                        return PointerResult::Ignored;
-                    }
-                    if self.touch_points.is_empty() {
-                        self.touch_tap_start = Some(Instant::now());
-                        self.touch_max_fingers = 0;
-                        self.touch_moved_far = false;
-                    }
-                    self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
-                    self.touch_points.push((event.pointer_id, event.x, event.y));
-                    self.touch_max_fingers = self.touch_max_fingers.max(self.touch_points.len());
-                    return PointerResult::Consumed;
-                }
-                PointerPhase::Move => {
-                    if self.touch_points.is_empty() {
-                        return PointerResult::Ignored;
-                    }
-                    let prev_pts = self.touch_points.clone();
-                    if let Some(slot) = self
-                        .touch_points
-                        .iter_mut()
-                        .find(|(id, _, _)| *id == event.pointer_id)
-                    {
-                        if (event.x - slot.1).hypot(event.y - slot.2) > 4.0 {
-                            self.touch_moved_far = true;
-                        }
-                        slot.1 = event.x;
-                        slot.2 = event.y;
-                    } else {
-                        return PointerResult::Ignored;
-                    }
-
-                    if prev_pts.len() >= 2 && self.touch_points.len() >= 2 {
-                        let (_, ax0, ay0) = prev_pts[0];
-                        let (_, bx0, by0) = prev_pts[1];
-                        let (_, ax1, ay1) = self.touch_points[0];
-                        let (_, bx1, by1) = self.touch_points[1];
-                        let d0 = ((bx0 - ax0).hypot(by0 - ay0)).max(1.0);
-                        let d1 = ((bx1 - ax1).hypot(by1 - ay1)).max(1.0);
-                        let mx0 = (ax0 + bx0) * 0.5;
-                        let my0 = (ay0 + by0) * 0.5;
-                        let mx1 = (ax1 + bx1) * 0.5;
-                        let my1 = (ay1 + by1) * 0.5;
-
-                        if (d1 - d0).abs() > 3.0 || (mx1 - mx0).hypot(my1 - my0) > 3.0 {
-                            self.touch_moved_far = true;
-                        }
-                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                            let ratio = (d1 / d0).clamp(0.85, 1.15);
-                            tab.zoom = (tab.zoom * ratio).clamp(0.5, 3.0);
-                            tab.scroll_x -= mx1 - mx0;
-                            tab.scroll_y -= my1 - my0;
-                        }
-                        self.clamp_tab_scroll(tab_idx);
-                    } else if prev_pts.len() == 1 && self.touch_points.len() == 1 {
-                        let dx = self.touch_points[0].1 - prev_pts[0].1;
-                        let dy = self.touch_points[0].2 - prev_pts[0].2;
-                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                            tab.scroll_x -= dx;
-                            tab.scroll_y -= dy;
-                        }
-                        self.clamp_tab_scroll(tab_idx);
-                    }
-                    return PointerResult::Consumed;
-                }
-                PointerPhase::Up => {
-                    let had = self.touch_points.iter().any(|(id, _, _)| *id == event.pointer_id);
-                    self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
-                    if self.touch_points.is_empty() {
-                        if !self.touch_moved_far
-                            && let Some(t0) = self.touch_tap_start.take()
-                            && t0.elapsed().as_millis() < 320
-                        {
-                            if self.touch_max_fingers == 2 {
-                                if let Some(tab) = self.tabs.get_mut(tab_idx)
-                                    && tab.undo()
-                                {
-                                    self.autosave_tab(tab_idx);
-                                }
-                            } else if self.touch_max_fingers == 3 {
-                                if let Some(tab) = self.tabs.get_mut(tab_idx)
-                                    && tab.redo()
-                                {
-                                    self.autosave_tab(tab_idx);
-                                }
-                            }
-                        }
-                        self.touch_tap_start = None;
-                        self.touch_max_fingers = 0;
-                        self.touch_moved_far = false;
-                    }
-                    return if had {
-                        PointerResult::Consumed
-                    } else {
-                        PointerResult::Ignored
-                    };
-                }
-            }
+            return self.on_touch(tab_idx, &event);
         }
 
-        let using_eraser = event.is_eraser || self.active_tool == Tool::Eraser;
-        let using_select = !using_eraser && self.active_tool == Tool::Select;
-        let using_pen = !using_eraser && self.active_tool == Tool::Pen;
-        let using_shapes = !using_eraser && self.active_tool == Tool::Shapes;
-        let using_text = !using_eraser && self.active_tool == Tool::Text;
-        if !using_select && !using_pen && !using_eraser && !using_shapes && !using_text {
-            return PointerResult::Ignored;
+        // Los campos de texto de la interfaz pierden el foco al tocar las páginas
+        if event.phase == PointerPhase::Down {
+            self.text_focus = None;
         }
 
-        if using_select {
-            return match event.phase {
-                PointerPhase::Down => {
-                    if self.is_over_ui(tab_idx, event.x, event.y) {
-                        return PointerResult::Ignored;
-                    }
-                    let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
-                    else {
-                        let had = self.selected_item.take().is_some();
-                        self.select_drag = None;
-                        self.finish_active_text();
-                        return if had {
-                            PointerResult::Consumed
-                        } else {
-                            PointerResult::Ignored
-                        };
-                    };
-
-                    // 1. Si ya hay un objeto seleccionado en esta página, revisar primero su tirador de tamaño
-                    if let Some((sel_page, sel_item)) = self.selected_item
-                        && sel_page == page_idx
-                        && let Some(tab) = self.tabs.get(tab_idx)
-                    {
-                        let handle_pt = match sel_item {
-                            SelectedItem::TextBox(i) => {
-                                tab.text_boxes.bounds_of(i).map(|b| (b.x + b.w, b.y + b.h))
-                            }
-                            SelectedItem::Shape(i) => tab.shapes.shapes.get(i).map(|s| {
-                                if matches!(s.kind, ShapeKind::Line | ShapeKind::Arrow) {
-                                    (s.x2, s.y2)
-                                } else {
-                                    (s.x1.max(s.x2) + 6.0, s.y1.max(s.y2) + 6.0)
-                                }
-                            }),
-                        };
-                        if let Some((hx, hy)) = handle_pt
-                            && (px - hx).hypot(py - hy) <= 16.0
-                        {
-                            self.finish_active_text();
-                            self.select_drag = Some(SelectDrag {
-                                page_index: page_idx,
-                                item: sel_item,
-                                mode: SelectDragMode::Resize,
-                                was_already_selected: true,
-                                last_px: px,
-                                last_py: py,
-                                moved: false,
-                            });
-                            return PointerResult::Consumed;
-                        }
-                    }
-
-                    // 2. Buscar si el clic cayó sobre un cuadro de texto o una forma
-                    let found = if let Some(tab) = self.tabs.get(tab_idx) {
-                        let rev = tab.current_rev;
-                        tab.text_boxes
-                            .hit_test(page_idx, px, py, rev)
-                            .map(SelectedItem::TextBox)
-                            .or_else(|| {
-                                tab.shapes
-                                    .hit_test(page_idx, px, py, rev)
-                                    .map(SelectedItem::Shape)
-                            })
-                    } else {
-                        None
-                    };
-
-                    if let Some(item) = found {
-                        let was_already = self.selected_item == Some((page_idx, item));
-                        if !was_already {
-                            self.finish_active_text();
-                        }
-                        self.selected_item = Some((page_idx, item));
-                        self.select_drag = Some(SelectDrag {
-                            page_index: page_idx,
-                            item,
-                            mode: SelectDragMode::Move,
-                            was_already_selected: was_already,
-                            last_px: px,
-                            last_py: py,
-                            moved: false,
-                        });
-                        return PointerResult::Consumed;
-                    }
-
-                    // 3. Clic fuera de cualquier objeto: deseleccionar y cerrar edición de texto
-                    let had = self.selected_item.take().is_some();
-                    self.select_drag = None;
-                    self.finish_active_text();
-                    if had {
-                        PointerResult::Consumed
-                    } else {
-                        PointerResult::Ignored
-                    }
-                }
-                PointerPhase::Move => {
-                    let Some(mut drag) = self.select_drag else {
-                        return PointerResult::Ignored;
-                    };
-                    if let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
-                        && page_idx == drag.page_index
-                        && let Some(tab) = self.tabs.get_mut(tab_idx)
-                    {
-                        let dx = px - drag.last_px;
-                        let dy = py - drag.last_py;
-                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                            match drag.mode {
-                                SelectDragMode::Move => {
-                                    tab.text_boxes.finish_editing();
-                                    match drag.item {
-                                        SelectedItem::TextBox(i) => {
-                                            tab.text_boxes.move_by(i, dx, dy)
-                                        }
-                                        SelectedItem::Shape(i) => tab.shapes.move_by(i, dx, dy),
-                                    }
-                                }
-                                SelectDragMode::Resize => match drag.item {
-                                    SelectedItem::TextBox(i) => {
-                                        tab.text_boxes.resize_font_to(i, px, py)
-                                    }
-                                    SelectedItem::Shape(i) => {
-                                        tab.shapes.resize_to(i, px, py, event.shift)
-                                    }
-                                },
-                            }
-                            drag.last_px = px;
-                            drag.last_py = py;
-                            drag.moved = true;
-                            self.select_drag = Some(drag);
-                        }
-                    }
-                    PointerResult::Consumed
-                }
-                PointerPhase::Up => {
-                    let Some(drag) = self.select_drag.take() else {
-                        return PointerResult::Ignored;
-                    };
-                    if drag.moved {
-                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                            tab.dirty = true;
-                        }
-                        self.autosave_tab(tab_idx);
-                    } else if drag.was_already_selected
-                        && drag.mode == SelectDragMode::Move
-                        && let SelectedItem::TextBox(i) = drag.item
-                    {
-                        // Tocar un cuadro de texto ya seleccionado permite editarlo directamente
-                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                            tab.text_boxes.start_editing(i);
-                        }
-                        self.refresh_spell_check();
-                    }
-                    PointerResult::Consumed
-                }
-            };
+        let tool = if event.is_eraser { Tool::Eraser } else { self.active_tool };
+        match tool {
+            Tool::Select => self.pointer_select(tab_idx, &event),
+            Tool::Text => self.pointer_text(tab_idx, &event),
+            Tool::Eraser => self.pointer_eraser(tab_idx, &event),
+            Tool::Pen | Tool::Shapes => self.pointer_draw(tab_idx, &event, tool),
         }
+    }
 
+    fn on_touch(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
         match event.phase {
             PointerPhase::Down => {
                 if self.is_over_ui(tab_idx, event.x, event.y) {
                     return PointerResult::Ignored;
                 }
-                let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
-                else {
+                if self.touch_points.is_empty() {
+                    self.touch_tap_start = Some(Instant::now());
+                    self.touch_max_fingers = 0;
+                    self.touch_moved_far = false;
+                }
+                self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
+                self.touch_points.push((event.pointer_id, event.x, event.y));
+                self.touch_max_fingers = self.touch_max_fingers.max(self.touch_points.len());
+                PointerResult::Consumed
+            }
+            PointerPhase::Move => {
+                if self.touch_points.is_empty() {
+                    return PointerResult::Ignored;
+                }
+                let prev_pts = self.touch_points.clone();
+                if let Some(slot) = self
+                    .touch_points
+                    .iter_mut()
+                    .find(|(id, _, _)| *id == event.pointer_id)
+                {
+                    if (event.x - slot.1).hypot(event.y - slot.2) > 4.0 {
+                        self.touch_moved_far = true;
+                    }
+                    slot.1 = event.x;
+                    slot.2 = event.y;
+                } else {
+                    return PointerResult::Ignored;
+                }
+
+                if prev_pts.len() >= 2 && self.touch_points.len() >= 2 {
+                    let (_, ax0, ay0) = prev_pts[0];
+                    let (_, bx0, by0) = prev_pts[1];
+                    let (_, ax1, ay1) = self.touch_points[0];
+                    let (_, bx1, by1) = self.touch_points[1];
+                    let d0 = ((bx0 - ax0).hypot(by0 - ay0)).max(1.0);
+                    let d1 = ((bx1 - ax1).hypot(by1 - ay1)).max(1.0);
+                    let (mx0, my0) = ((ax0 + bx0) * 0.5, (ay0 + by0) * 0.5);
+                    let (mx1, my1) = ((ax1 + bx1) * 0.5, (ay1 + by1) * 0.5);
+                    if (d1 - d0).abs() > 3.0 || (mx1 - mx0).hypot(my1 - my0) > 3.0 {
+                        self.touch_moved_far = true;
+                    }
+                    self.zoom_at(tab_idx, (d1 / d0).clamp(0.85, 1.15), mx1, my1);
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        tab.scroll_x -= mx1 - mx0;
+                        tab.scroll_y -= my1 - my0;
+                    }
+                    self.clamp_tab_scroll(tab_idx);
+                } else if prev_pts.len() == 1 && self.touch_points.len() == 1 {
+                    let dx = self.touch_points[0].1 - prev_pts[0].1;
+                    let dy = self.touch_points[0].2 - prev_pts[0].2;
+                    if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                        tab.scroll_x -= dx;
+                        tab.scroll_y -= dy;
+                    }
+                    self.clamp_tab_scroll(tab_idx);
+                }
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                let had = self.touch_points.iter().any(|(id, _, _)| *id == event.pointer_id);
+                self.touch_points.retain(|(id, _, _)| *id != event.pointer_id);
+                if self.touch_points.is_empty() {
+                    if !self.touch_moved_far
+                        && let Some(t0) = self.touch_tap_start.take()
+                        && t0.elapsed().as_millis() < 320
+                    {
+                        if self.touch_max_fingers == 2 {
+                            self.undo_active();
+                        } else if self.touch_max_fingers == 3 {
+                            self.redo_active();
+                        }
+                    }
+                    self.touch_tap_start = None;
+                    self.touch_max_fingers = 0;
+                    self.touch_moved_far = false;
+                }
+                if had { PointerResult::Consumed } else { PointerResult::Ignored }
+            }
+        }
+    }
+
+    fn undo_active(&mut self) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        self.spell_errors.clear();
+        self.selection = None;
+        self.select_gesture = None;
+        let changed = self.tabs[idx].undo();
+        if changed {
+            self.clamp_tab_scroll(idx);
+            self.autosave_tab(idx);
+        }
+        changed
+    }
+
+    fn redo_active(&mut self) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        self.spell_errors.clear();
+        self.selection = None;
+        self.select_gesture = None;
+        let changed = self.tabs[idx].redo();
+        if changed {
+            self.clamp_tab_scroll(idx);
+            self.autosave_tab(idx);
+        }
+        changed
+    }
+
+    /// Tirador de escala de la selección (esquina inferior derecha), en unidades de página.
+    fn selection_handle(&self, tab: &NotebookTab, sel: &Selection) -> Option<(Rect, (f32, f32))> {
+        let b = tab.selection_bounds(sel)?;
+        Some((b, (b.x + b.w + 4.0, b.y + b.h + 4.0)))
+    }
+
+    fn pointer_select(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
+        match event.phase {
+            PointerPhase::Down => {
+                if self.is_over_ui(tab_idx, event.x, event.y) {
+                    return PointerResult::Ignored;
+                }
+                self.finish_active_text();
+                let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    let had = self.selection.take().is_some();
+                    return if had { PointerResult::Consumed } else { PointerResult::Ignored };
+                };
+                let tab = &self.tabs[tab_idx];
+                let Some(page_id) = tab.page_id(index) else { return PointerResult::Ignored };
+                let tol = 8.0 / self.screen_scale(tab).max(0.05);
+
+                // 1. Tirador de escala o arrastre dentro de la selección actual
+                if let Some(sel) = self.selection.clone()
+                    && sel.page_id == page_id
+                    && let Some((b, (hx, hy))) = self.selection_handle(tab, &sel)
+                {
+                    if (px - hx).hypot(py - hy) <= tol * 1.6 {
+                        let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
+                        self.select_gesture = Some(SelectGesture::Scale {
+                            anchor: (b.x, b.y),
+                            start_diag: diag,
+                            last_scale: 1.0,
+                            rev: None,
+                        });
+                        return PointerResult::Consumed;
+                    }
+                    if b.inflate(tol).contains(px, py) {
+                        self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
+                        return PointerResult::Consumed;
+                    }
+                }
+
+                // 2. Clic sobre un elemento: se selecciona y se puede arrastrar enseguida
+                if let Some(sel) = tab.select_at(page_id, px, py, tol) {
+                    self.selection = Some(sel);
+                    self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
+                    return PointerResult::Consumed;
+                }
+
+                // 3. Zona vacía: empieza un lazo
+                self.selection = None;
+                self.select_gesture = Some(SelectGesture::Lasso { page_id, points: vec![(px, py)] });
+                PointerResult::Consumed
+            }
+            PointerPhase::Move => {
+                let Some(gesture) = self.select_gesture.take() else {
+                    return PointerResult::Ignored;
+                };
+                let page_id = match &gesture {
+                    SelectGesture::Lasso { page_id, .. } => *page_id,
+                    _ => match &self.selection {
+                        Some(s) => s.page_id,
+                        None => return PointerResult::Consumed,
+                    },
+                };
+                let Some(index) = self.tabs[tab_idx].index_of_page_id(page_id) else {
+                    return PointerResult::Consumed;
+                };
+                let Some((px, py)) = self.screen_to_page_index(tab_idx, index, event.x, event.y) else {
+                    return PointerResult::Consumed;
+                };
+                let next = match gesture {
+                    SelectGesture::Lasso { page_id, mut points } => {
+                        if points.last().is_none_or(|&(lx, ly)| (lx - px).hypot(ly - py) > 1.5) {
+                            points.push((px, py));
+                        }
+                        SelectGesture::Lasso { page_id, points }
+                    }
+                    SelectGesture::Move { last, mut rev } => {
+                        let (dx, dy) = (px - last.0, py - last.1);
+                        if (dx.abs() > 0.01 || dy.abs() > 0.01)
+                            && let Some(sel) = self.selection.clone() {
+                                let tab = &mut self.tabs[tab_idx];
+                                let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                                self.selection = Some(tab.transform_selection(&sel, &Xform::translate(dx, dy), r));
+                            }
+                        SelectGesture::Move { last: (px, py), rev }
+                    }
+                    SelectGesture::Scale { anchor, start_diag, last_scale, mut rev } => {
+                        let diag = (px - anchor.0).max(1.0).hypot((py - anchor.1).max(1.0));
+                        let scale = (diag / start_diag).clamp(0.05, 20.0);
+                        let ratio = scale / last_scale;
+                        if (ratio - 1.0).abs() > 0.002
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            let xf = Xform::scale_about(anchor.0, anchor.1, ratio, ratio);
+                            self.selection = Some(tab.transform_selection(&sel, &xf, r));
+                            SelectGesture::Scale { anchor, start_diag, last_scale: scale, rev }
+                        } else {
+                            SelectGesture::Scale { anchor, start_diag, last_scale, rev }
+                        }
+                    }
+                };
+                self.select_gesture = Some(next);
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                let Some(gesture) = self.select_gesture.take() else {
+                    return PointerResult::Ignored;
+                };
+                match gesture {
+                    SelectGesture::Lasso { page_id, points } => {
+                        if points.len() >= 3 {
+                            let sel = self.tabs[tab_idx].select_in_polygon(page_id, &points);
+                            self.selection = (!sel.is_empty()).then_some(sel);
+                        }
+                    }
+                    SelectGesture::Move { rev: Some(_), .. } | SelectGesture::Scale { rev: Some(_), .. } => {
+                        self.autosave_tab(tab_idx);
+                    }
+                    _ => {}
+                }
+                PointerResult::Consumed
+            }
+        }
+    }
+
+    fn pointer_text(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
+        match event.phase {
+            PointerPhase::Down => {
+                if self.is_over_ui(tab_idx, event.x, event.y) {
+                    return PointerResult::Ignored;
+                }
+                let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
                     self.finish_active_text();
                     return PointerResult::Ignored;
                 };
-
                 self.color_picker.open = false;
+                let Some(page_id) = self.tabs[tab_idx].page_id(index) else { return PointerResult::Ignored };
+                self.caret_epoch = Instant::now();
+                let tab = &self.tabs[tab_idx];
+                let hit = tab.text_boxes.hit_test(page_id, px, py, tab.current_rev);
+                let editing = tab.text_boxes.editing_uid();
 
-                let color_hex = self.active_color_hex();
-                let width = self.active_stroke_width();
+                // Clic dentro del cuadro que se está editando: mover el cursor (Shift extiende)
+                if hit.is_some() && hit == editing {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.text_boxes.place_caret(px, py, event.shift);
+                    self.text_drag_page = Some(page_id);
+                    return PointerResult::Consumed;
+                }
+
+                self.finish_active_text();
+                let color = self.active_color_hex;
+                let (size, bold) = (self.text_size, self.text_bold);
+                let tab = &mut self.tabs[tab_idx];
+                if let Some(uid) = hit {
+                    // Editar un cuadro existente (copia en una revisión nueva: Ctrl+Z vuelve al texto previo)
+                    let rev = tab.begin_new_revision();
+                    if !tab.text_boxes.begin_edit(uid, rev, &mut tab.next_uid, Some((px, py))) {
+                        tab.discard_revision(rev);
+                    }
+                } else {
+                    let rev = tab.begin_new_revision();
+                    let uid = tab.next_uid;
+                    tab.next_uid += 1;
+                    tab.text_boxes.new_box(page_id, px, py, color, size, bold, rev, uid);
+                }
+                self.text_drag_page = Some(page_id);
+                self.refresh_spell_check();
+                PointerResult::Consumed
+            }
+            PointerPhase::Move => {
+                let Some(page_id) = self.text_drag_page else { return PointerResult::Ignored };
+                let Some(index) = self.tabs[tab_idx].index_of_page_id(page_id) else {
+                    return PointerResult::Ignored;
+                };
+                if let Some((px, py)) = self.screen_to_page_index(tab_idx, index, event.x, event.y) {
+                    self.tabs[tab_idx].text_boxes.place_caret(px, py, true);
+                    self.caret_epoch = Instant::now();
+                }
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                if self.text_drag_page.take().is_some() {
+                    PointerResult::Consumed
+                } else {
+                    PointerResult::Ignored
+                }
+            }
+        }
+    }
+
+    fn pointer_eraser(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
+        match event.phase {
+            PointerPhase::Down | PointerPhase::Move => {
+                if event.phase == PointerPhase::Down {
+                    if self.is_over_ui(tab_idx, event.x, event.y) {
+                        return PointerResult::Ignored;
+                    }
+                    self.finish_active_text();
+                    self.color_picker.open = false;
+                    // El gesto empieza sin revisión: se crea con el primer borrado real
+                    self.tabs[tab_idx].gesture_rev = None;
+                    self.tabs[tab_idx].ink.cancel_stroke();
+                } else if self.is_over_ui(tab_idx, event.x, event.y) {
+                    return PointerResult::Consumed;
+                }
+                let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    return PointerResult::Consumed;
+                };
+                let partial = self.partial_eraser;
+                let tab = &mut self.tabs[tab_idx];
+                let Some(page_id) = tab.page_id(index) else { return PointerResult::Consumed };
+                let radius = 12.0 / self.screen_scale(&self.tabs[tab_idx]).max(0.05);
+                let tab = &mut self.tabs[tab_idx];
+                if tab.hits_anything(page_id, px, py, radius) {
+                    let rev = match tab.gesture_rev {
+                        Some(r) if r == tab.current_rev => r,
+                        _ => {
+                            let r = tab.begin_new_revision();
+                            tab.gesture_rev = Some(r);
+                            r
+                        }
+                    };
+                    tab.erase_at(page_id, px, py, radius, partial, rev);
+                }
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                if self.tabs[tab_idx].gesture_rev.take().is_some() {
+                    self.autosave_tab(tab_idx);
+                }
+                PointerResult::Consumed
+            }
+        }
+    }
+
+    fn pointer_draw(&mut self, tab_idx: usize, event: &PointerEvent, tool: Tool) -> PointerResult {
+        match event.phase {
+            PointerPhase::Down => {
+                if self.is_over_ui(tab_idx, event.x, event.y) {
+                    return PointerResult::Ignored;
+                }
+                let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    self.finish_active_text();
+                    return PointerResult::Ignored;
+                };
+                self.color_picker.open = false;
+                self.finish_active_text();
+                self.selection = None;
+                let scale = self.screen_scale(&self.tabs[tab_idx]);
+                let color_hex = self.active_color_hex;
+                let width = self.active_stroke_width;
+                let fill = self.shape_fill.then_some(color_hex);
+                let dashed = self.shape_dashed;
                 let pen_style = self.active_pen_style;
                 let shape_kind = self.active_shape;
-
-                if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                    if using_text {
-                        let rev = tab.current_rev + 1;
-                        if tab
-                            .text_boxes
-                            .click_at(page_idx, px, py, color_hex, 16.0, rev)
-                        {
-                            tab.ink.truncate_after(tab.current_rev);
-                            tab.shapes.truncate_after(tab.current_rev);
-                            tab.current_rev = rev;
-                            tab.max_rev = rev;
-                            tab.dirty = true;
-                        }
-                        self.refresh_spell_check();
-                    } else {
-                        tab.text_boxes.finish_editing();
-                        if using_eraser {
-                            let rev = tab.current_rev + 1;
-                            let e1 = tab.ink.erase_at(page_idx, px, py, 14.0, rev);
-                            let e2 = tab.shapes.erase_at(page_idx, px, py, 14.0, rev);
-                            let e3 = tab.text_boxes.erase_at(page_idx, px, py, 10.0, rev);
-                            if e1 || e2 || e3 {
-                                tab.ink.truncate_after(rev);
-                                tab.shapes.truncate_after(rev);
-                                tab.text_boxes.truncate_after(rev);
-                                tab.current_rev = rev;
-                                tab.max_rev = rev;
-                                tab.eraser_rev = Some(rev);
-                                tab.dirty = true;
-                            }
-                        } else if using_shapes {
-                            tab.shapes
-                                .begin(page_idx, shape_kind, px, py, color_hex, width);
-                        } else {
-                            tab.ink.begin_stroke(
-                                page_idx,
-                                px,
-                                py,
-                                event.pressure,
-                                color_hex,
-                                width,
-                                pen_style,
-                            );
-                        }
-                    }
+                let tab = &mut self.tabs[tab_idx];
+                let Some(page_id) = tab.page_id(index) else { return PointerResult::Ignored };
+                if tool == Tool::Shapes {
+                    tab.shapes.begin(page_id, shape_kind, px, py, color_hex, width, fill, dashed, scale);
+                } else {
+                    tab.ink.begin_stroke(
+                        page_id,
+                        px,
+                        py,
+                        event.pressure,
+                        color_hex,
+                        width,
+                        pen_style,
+                        event.time_ms,
+                        scale,
+                    );
                 }
                 PointerResult::Consumed
             }
             PointerPhase::Move => {
-                if using_text {
+                let tab = &self.tabs[tab_idx];
+                let page_id = tab
+                    .ink
+                    .active_stroke
+                    .as_ref()
+                    .map(|s| s.page_index)
+                    .or_else(|| tab.shapes.active_shape.as_ref().map(|s| s.page_index));
+                let Some(page_id) = page_id else { return PointerResult::Ignored };
+                let Some(index) = tab.index_of_page_id(page_id) else { return PointerResult::Consumed };
+                // Seguimos el trazo aunque el puntero salga un poco de la hoja o pase sobre la interfaz
+                let Some((px, py)) = self.screen_to_page_index(tab_idx, index, event.x, event.y) else {
+                    return PointerResult::Consumed;
+                };
+                let stabilize = self.stabilizer_enabled;
+                let tab = &mut self.tabs[tab_idx];
+                if tool == Tool::Shapes {
+                    tab.shapes.update(page_id, px, py, event.shift);
+                } else {
+                    tab.ink.push_point(page_id, px, py, event.pressure, stabilize, event.time_ms);
+                }
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                let scribble = self.scribble_erase_enabled;
+                let tab = &mut self.tabs[tab_idx];
+                let has_ink = tab.ink.is_drawing();
+                let has_shape = tab.shapes.is_drawing();
+                if !has_ink && !has_shape {
                     return PointerResult::Ignored;
                 }
-                let is_drawing = self
-                    .tabs
-                    .get(tab_idx)
-                    .is_some_and(|t| t.ink.is_drawing() || t.shapes.is_drawing());
-                if !is_drawing && !using_eraser {
-                    return PointerResult::Ignored;
-                }
-                let over_ui = self.is_over_ui(tab_idx, event.x, event.y);
-                if let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
-                    && let Some(tab) = self.tabs.get_mut(tab_idx)
+                // "Tachar para borrar" (scribble-to-erase)
+                if has_ink
+                    && scribble
+                    && let Some((page_id, area)) = tab.ink.take_if_scribble()
                 {
-                    if using_eraser {
-                        if !over_ui {
-                            let rev = tab.eraser_rev.unwrap_or(tab.current_rev + 1);
-                            let e1 = tab.ink.erase_at(page_idx, px, py, 14.0, rev);
-                            let e2 = tab.shapes.erase_at(page_idx, px, py, 14.0, rev);
-                            let e3 = tab.text_boxes.erase_at(page_idx, px, py, 10.0, rev);
-                            if (e1 || e2 || e3) && tab.eraser_rev.is_none() {
-                                tab.current_rev = rev;
-                                tab.max_rev = rev;
-                                tab.eraser_rev = Some(rev);
-                                tab.dirty = true;
-                            }
-                        }
-                    } else if using_shapes {
-                        tab.shapes.update(page_idx, px, py, event.shift);
+                    let rev = tab.begin_new_revision();
+                    let e1 = tab.ink.erase_in_rect(page_id, area, rev);
+                    let e2 = tab.shapes.erase_in_rect(page_id, area, rev);
+                    let e3 = tab.text_boxes.erase_in_rect(page_id, area, rev);
+                    if !(e1 || e2 || e3) {
+                        tab.discard_revision(rev);
                     } else {
-                        tab.ink.push_point(
-                            page_idx,
-                            px,
-                            py,
-                            event.pressure,
-                            self.stabilizer_enabled,
-                        );
+                        self.autosave_tab(tab_idx);
                     }
                     return PointerResult::Consumed;
                 }
-                if is_drawing {
-                    PointerResult::Consumed
-                } else {
-                    PointerResult::Ignored
-                }
-            }
-            PointerPhase::Up => {
-                let mut should_autosave = false;
-                let mut consumed = false;
-                if let Some(tab) = self.tabs.get_mut(tab_idx) {
-                    let was_erasing = tab.eraser_rev.take().is_some();
-                    let has_ink = tab.ink.is_drawing();
-                    let has_shape = tab.shapes.is_drawing();
-                    if has_ink || has_shape {
-                        consumed = true;
-                        // Detectar "tachar para borrar" (scribble-to-erase) si está activado
-                        if has_ink
-                            && self.scribble_erase_enabled
-                            && let Some((page_idx, area)) = tab.ink.take_if_scribble()
-                        {
-                            let rev = tab.current_rev + 1;
-                            let e1 = tab.ink.erase_in_rect(page_idx, area, rev);
-                            let e2 = tab.shapes.erase_in_rect(page_idx, area, rev);
-                            let e3 = tab.text_boxes.erase_in_rect(page_idx, area, rev);
-                            if e1 || e2 || e3 {
-                                tab.ink.truncate_after(rev);
-                                tab.shapes.truncate_after(rev);
-                                tab.text_boxes.truncate_after(rev);
-                                tab.current_rev = rev;
-                                tab.max_rev = rev;
-                                tab.dirty = true;
-                                should_autosave = true;
-                            }
-                        } else {
-                            let rev = tab.begin_new_revision();
-                            let ended_ink = tab.ink.end_stroke(rev);
-                            let ended_shape = tab.shapes.end(rev);
-                            if !ended_ink && !ended_shape {
-                                tab.current_rev = tab.current_rev.saturating_sub(1);
-                                tab.max_rev = tab.current_rev;
-                            } else {
-                                should_autosave = true;
-                            }
-                        }
-                    } else if was_erasing {
-                        should_autosave = true;
-                    }
-                }
-                if should_autosave {
+                let rev = tab.begin_new_revision();
+                let uid = tab.next_uid;
+                let ended = if has_ink { tab.ink.end_stroke(rev, uid) } else { tab.shapes.end(rev, uid) };
+                if ended {
+                    tab.next_uid += 1;
                     self.autosave_tab(tab_idx);
-                }
-                if consumed {
-                    PointerResult::Consumed
                 } else {
-                    PointerResult::Ignored
+                    tab.discard_revision(rev);
                 }
+                PointerResult::Consumed
             }
         }
     }
 
     /// Llamado periódicamente solo mientras se mantiene un trazo o forma (endereza/ajusta al sostener quieto).
     pub fn on_tick(&mut self) -> bool {
-        let Screen::Notebook(tab_idx) = self.screen else {
+        let Some(tab_idx) = self.active_idx() else {
             return false;
         };
-        if let Some(tab) = self.tabs.get_mut(tab_idx) {
-            let ink_snapped =
-                self.auto_straighten_enabled && tab.ink.check_hold_straighten();
-            let shape_snapped =
-                self.auto_shape_snap_enabled && tab.shapes.check_hold_snap();
-            return ink_snapped || shape_snapped;
-        }
-        false
+        let tab = &mut self.tabs[tab_idx];
+        let ink_snapped = self.auto_straighten_enabled && tab.ink.check_hold_straighten();
+        let shape_snapped = self.auto_shape_snap_enabled && tab.shapes.check_hold_snap();
+        ink_snapped || shape_snapped
     }
 
     fn clamp_tab_scroll(&mut self, idx: usize) {
-        let w = self.last_width;
+        let w = self.doc_w();
         let h = self.last_height;
         let Some(tab) = self.tabs.get_mut(idx) else {
             return;
         };
+        tab.sync_layout();
         let (max_x, max_y) = tab.layout.max_scroll(w, h, tab.zoom);
         tab.scroll_x = tab.scroll_x.clamp(-max_x, max_x);
         tab.scroll_y = tab.scroll_y.clamp(0.0, max_y);
-        tab.current_page = tab.layout.current_page(w, h, tab.zoom, tab.scroll_y);
+        if !self.presentation_mode {
+            tab.current_page = tab.layout.current_page(w, h, tab.zoom, tab.scroll_y);
+        }
+    }
+
+    /// Lleva la vista a la página `index` (posición en la lista).
+    fn go_to_page(&mut self, index: u32) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        let w = self.doc_w();
+        let h = self.last_height;
+        let tab = &mut self.tabs[idx];
+        let total = tab.page_count();
+        if total == 0 {
+            return false;
+        }
+        let index = index.min(total - 1);
+        tab.current_page = index;
+        tab.scroll_y = tab.layout.scroll_y_for_page(index, w, h, tab.zoom);
+        true
     }
 
     fn step_page(&mut self, delta: i32) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
-        let total = tab.layout.page_count();
+        let tab = &mut self.tabs[idx];
+        let total = tab.page_count();
         if total == 0 {
             return false;
         }
         // En cuadernos en blanco, avanzar desde la última página agrega una hoja nueva automáticamente
-        if tab.pdf.is_none() && delta > 0 && tab.current_page + 1 >= total {
-            let new_idx = tab.layout.add_blank_page();
-            tab.current_page = new_idx;
-            tab.scroll_y = tab.layout.scroll_y_for_page(new_idx, w, h, tab.zoom);
-            return true;
+        if tab.pdf.is_none() && delta > 0 && tab.current_page + 1 >= total && !self.presentation_mode {
+            let new_idx = tab.append_page();
+            self.autosave_tab(idx);
+            return self.go_to_page(new_idx);
         }
         let next = (tab.current_page as i32 + delta).clamp(0, (total - 1) as i32) as u32;
         if next != tab.current_page {
-            tab.current_page = next;
-            tab.scroll_y = tab.layout.scroll_y_for_page(next, w, h, tab.zoom);
-            return true;
+            return self.go_to_page(next);
         }
         false
     }
 
     fn step_zoom(&mut self, delta: f32) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let cx = self.doc_x() + self.doc_w() * 0.5;
+        let cy = self.last_height * 0.5;
+        let Some(idx) = self.active_idx() else { return false };
+        let z = self.tabs[idx].zoom;
+        self.zoom_at(idx, (z + delta) / z, cx, cy)
+    }
+
+    /// Zoom por un factor manteniendo fijo el punto de pantalla `(x, y)`.
+    fn zoom_at(&mut self, idx: usize, factor: f32, x: f32, y: f32) -> bool {
+        let (w, h, dx) = (self.doc_w(), self.last_height, self.doc_x());
+        let Some(tab) = self.tabs.get_mut(idx) else { return false };
+        let old = tab.zoom;
+        let next = (old * factor).clamp(0.3, 4.0);
+        if (next - old).abs() < 0.0005 {
             return false;
-        };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
-        let next = (tab.zoom + delta).clamp(0.5, 3.0);
-        if (next - tab.zoom).abs() > 0.001 {
-            let page = tab.current_page;
-            tab.zoom = next;
-            tab.scroll_y = tab.layout.scroll_y_for_page(page, w, h, next);
-            self.clamp_tab_scroll(idx);
-            return true;
         }
-        false
+        // Contenido bajo el cursor antes del zoom (coordenadas de documento sin escalar)
+        let s_old = tab.layout.scale(w, h, old);
+        let s_new = tab.layout.scale(w, h, next);
+        let ratio = s_new / s_old.max(1e-4);
+        let local_x = x - dx - w * 0.5;
+        tab.scroll_y = (tab.scroll_y + y) * ratio - y;
+        tab.scroll_x = (tab.scroll_x + local_x) * ratio - local_x;
+        tab.zoom = next;
+        self.clamp_tab_scroll(idx);
+        true
     }
 
     fn fit_width(&mut self) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
+        let (w, h) = (self.doc_w(), self.last_height);
+        let tab = &mut self.tabs[idx];
         let page = tab.current_page;
         let target_zoom = tab.layout.fit_width_zoom(page, w, h);
         tab.zoom = target_zoom;
@@ -1925,14 +2270,11 @@ impl UiState {
     }
 
     fn fit_height(&mut self) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
+        let (w, h) = (self.doc_w(), self.last_height);
+        let tab = &mut self.tabs[idx];
         let page = tab.current_page;
         tab.zoom = 1.0;
         tab.scroll_x = 0.0;
@@ -1941,14 +2283,11 @@ impl UiState {
     }
 
     fn scroll_vertical(&mut self, dy: f32) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
+        let (w, h) = (self.doc_w(), self.last_height);
+        let tab = &mut self.tabs[idx];
         let (_, max_y) = tab.layout.max_scroll(w, h, tab.zoom);
         let next = (tab.scroll_y + dy).clamp(0.0, max_y);
         if (next - tab.scroll_y).abs() > 0.5 {
@@ -1960,14 +2299,11 @@ impl UiState {
     }
 
     fn scroll_horizontal(&mut self, dx: f32) -> bool {
-        let Screen::Notebook(idx) = self.screen else {
+        let Some(idx) = self.active_idx() else {
             return false;
         };
-        let w = self.last_width;
-        let h = self.last_height;
-        let Some(tab) = self.tabs.get_mut(idx) else {
-            return false;
-        };
+        let (w, h) = (self.doc_w(), self.last_height);
+        let tab = &mut self.tabs[idx];
         let (max_x, _) = tab.layout.max_scroll(w, h, tab.zoom);
         if max_x <= 1.0 {
             return false;
@@ -1984,16 +2320,268 @@ impl UiState {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs[idx].text_boxes.finish_editing();
-        self.autosave_tab(idx);
-
-        // Si todavía tiene cambios sin guardar (ej. un PDF anotado sin archivo .notebook), abrir modal propia
+        if self.active_idx() == Some(idx) {
+            self.finish_active_text();
+        } else {
+            self.tabs[idx].finish_text_editing();
+        }
+        if self.tabs[idx].dirty {
+            self.submit_save(idx);
+            self.saver.flush();
+            self.poll_background();
+        }
+        // Si todavía tiene cambios sin guardar, se pregunta con la modal propia
         if self.tabs[idx].dirty {
             self.pending_close = Some(PendingClose::Tab(idx));
             return;
         }
-
         self.remove_tab_unchecked(idx);
+    }
+
+    // ───────────── acciones ─────────────
+
+    fn export_dialog_click(&mut self, x: f32, y: f32) -> bool {
+        if !self.export_dialog_rect().contains(x, y) || self.export_cancel_rect().contains(x, y) {
+            self.export_dialog = None;
+            self.text_focus = None;
+            return true;
+        }
+        if self.export_ok_rect().contains(x, y) {
+            self.text_focus = None;
+            self.run_pdf_export();
+            return true;
+        }
+        let option = (0..3).find(|&i| self.export_option_rect(i).contains(x, y));
+        let print = self.export_print_rect().contains(x, y);
+        let Some(dlg) = self.export_dialog.as_mut() else { return false };
+        if let Some(i) = option {
+            dlg.range = [ExportRange::All, ExportRange::Current, ExportRange::Custom][i];
+            self.text_focus = (i == 2).then_some(TextFocus::ExportRange);
+            return true;
+        }
+        if print {
+            dlg.print_friendly = !dlg.print_friendly;
+            return true;
+        }
+        false
+    }
+
+    fn export_zip(&mut self, items: Vec<ExportItem>) {
+        let Some(zip_path) = platform::save_zip_file("GraphitePDF_notebooks") else { return };
+        match graphite_core::export_notebooks_to_zip(&zip_path, &items) {
+            Ok(report) => {
+                let mut msg = format!(
+                    "{} {}",
+                    report.count,
+                    self.lang.tr("cuadernos exportados a .zip", "notebooks exported to .zip")
+                );
+                if report.pdfs > 0 {
+                    msg.push_str(&format!(" ({} PDF)", report.pdfs));
+                }
+                if !report.errors.is_empty() {
+                    msg.push_str(&format!(" · {} {}", report.errors.len(), self.lang.tr("con errores", "with errors")));
+                }
+                self.toast(msg);
+            }
+            Err(err) => self.toast(format!("{}: {err}", self.lang.tr("Error al exportar", "Export error"))),
+        }
+    }
+
+    /// Posición en la lista de la página que muestra la página `source` del PDF original.
+    fn index_of_source(tab: &NotebookTab, source: u32) -> Option<u32> {
+        tab.pages().iter().position(|p| p.source == Some(source)).map(|i| i as u32)
+    }
+
+    fn run_search(&mut self) {
+        self.search_hits.clear();
+        self.search_index = 0;
+        self.sidebar_scroll = 0.0;
+        let Some(idx) = self.active_idx() else { return };
+        let Some(info) = self.tabs[idx].pdf_info.clone() else {
+            if self.tabs[idx].pdf.is_some() {
+                self.toast(self.lang.tr("Todavía se está leyendo el texto del PDF…", "Still reading the PDF text…"));
+            }
+            return;
+        };
+        self.search_hits = pdf::search_pages(&info.page_texts, &self.search_query, 500);
+        if self.search_hits.is_empty() && !self.search_query.trim().is_empty() {
+            let msg = if info.page_texts.iter().all(|t| t.is_empty()) {
+                self.lang.tr("Este PDF no tiene texto para buscar (¿es escaneado?)", "This PDF has no searchable text (scanned?)")
+            } else {
+                self.lang.tr("Sin resultados", "No results")
+            };
+            self.toast(msg);
+        }
+    }
+
+    fn go_to_search_hit(&mut self) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        let Some(hit) = self.search_hits.get(self.search_index).cloned() else { return false };
+        match Self::index_of_source(&self.tabs[idx], hit.page) {
+            Some(p) => self.go_to_page(p),
+            None => false,
+        }
+    }
+
+    fn step_search(&mut self, forward: bool) -> bool {
+        if self.search_hits.is_empty() {
+            return false;
+        }
+        let n = self.search_hits.len();
+        self.search_index = if forward { (self.search_index + 1) % n } else { (self.search_index + n - 1) % n };
+        // Mantener visible el resultado en la lista
+        let row = self.sidebar_row_rect(self.search_index, Self::HIT_ROW_H);
+        let list = self.sidebar_list_rect();
+        if row.y < list.y || row.y + row.h > list.y + list.h {
+            self.sidebar_scroll = (self.search_index as f32 * Self::HIT_ROW_H).min(self.sidebar_max_scroll());
+        }
+        self.go_to_search_hit()
+    }
+
+    fn page_action(&mut self, action: PageAction) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        self.finish_active_text();
+        self.selection = None;
+        let tpl = self.default_template;
+        let tab = &mut self.tabs[idx];
+        let cur = tab.current_page;
+        let target = match action {
+            PageAction::Insert => Some(tab.insert_page_after(cur, tpl)),
+            PageAction::Duplicate => tab.duplicate_page(cur),
+            PageAction::Delete => {
+                if tab.delete_page(cur) {
+                    Some(cur.min(tab.page_count().saturating_sub(1)))
+                } else {
+                    self.toast(self.lang.tr("El documento necesita al menos una página", "The document needs at least one page"));
+                    return true;
+                }
+            }
+            PageAction::MoveUp => tab.move_page(cur, -1),
+            PageAction::MoveDown => tab.move_page(cur, 1),
+            PageAction::Template => {
+                let info = tab.page_info(cur);
+                if info.is_some_and(|p| p.source.is_some()) {
+                    self.toast(self.lang.tr(
+                        "El diseño solo se aplica a hojas en blanco",
+                        "Designs only apply to blank sheets",
+                    ));
+                    return true;
+                }
+                let next = info.map(|p| p.template.next()).unwrap_or(tpl);
+                tab.set_page_template(cur, next).then_some(cur)
+            }
+        };
+        let Some(target) = target else { return false };
+        self.clamp_tab_scroll(idx);
+        self.go_to_page(target);
+        // La miniatura de la página actual queda visible
+        let row_y = target as f32 * Self::THUMB_ROW_H;
+        let list_h = self.sidebar_list_rect().h;
+        if row_y < self.sidebar_scroll || row_y + Self::THUMB_ROW_H > self.sidebar_scroll + list_h {
+            self.sidebar_scroll = (row_y - list_h * 0.3).clamp(0.0, self.sidebar_max_scroll());
+        }
+        self.autosave_tab(idx);
+        true
+    }
+
+    fn step_text_size(&mut self, up: bool) -> bool {
+        let step = if self.text_size >= 24.0 { 4.0 } else { 2.0 };
+        self.text_size = (self.text_size + if up { step } else { -step }).clamp(8.0, 96.0);
+        let size = self.text_size;
+        self.style_active_text(None, Some(size), None);
+        self.save_tool_prefs();
+        true
+    }
+
+    /// Cambia el estilo del texto que se está editando, o de los cuadros seleccionados.
+    fn style_active_text(&mut self, bold: Option<bool>, size: Option<f32>, color: Option<u32>) {
+        let Some(idx) = self.active_idx() else { return };
+        let tab = &mut self.tabs[idx];
+        if tab.text_boxes.is_editing() {
+            if tab.text_boxes.style_active(bold, size, color) {
+                tab.mark_changed();
+            }
+            return;
+        }
+        if let Some(sel) = self.selection.clone()
+            && !sel.texts.is_empty()
+        {
+            let rev = tab.begin_new_revision();
+            let texts = tab.text_boxes.restyle(&sel.texts, color, bold, size, rev, &mut tab.next_uid);
+            self.selection = Some(Selection { texts, ..sel });
+            self.autosave_tab(idx);
+        }
+    }
+
+    /// Elegir un color también lo aplica a la selección o al texto en edición.
+    fn apply_color(&mut self, hex: u32) {
+        self.active_color_hex = hex;
+        self.save_tool_prefs();
+        let Some(idx) = self.active_idx() else { return };
+        if self.tabs[idx].text_boxes.is_editing() {
+            self.style_active_text(None, None, Some(hex));
+            return;
+        }
+        if self.active_tool == Tool::Select
+            && let Some(sel) = self.selection.clone()
+            && let Some(new_sel) = self.tabs[idx].recolor_selection(&sel, hex)
+        {
+            self.selection = Some(new_sel);
+            self.autosave_tab(idx);
+        }
+    }
+
+    fn sel_action(&mut self, action: SelAction) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        match action {
+            SelAction::Copy | SelAction::Cut => {
+                let Some(sel) = self.selection.clone() else { return false };
+                self.clipboard = self.tabs[idx].copy_selection(&sel);
+                if action == SelAction::Cut {
+                    self.tabs[idx].delete_selection(&sel);
+                    self.selection = None;
+                    self.autosave_tab(idx);
+                }
+                true
+            }
+            SelAction::Paste => {
+                if self.clipboard.is_empty() {
+                    return false;
+                }
+                let tab = &self.tabs[idx];
+                // Se pega en la página actual; si es otra página, en la misma posición
+                let Some(page_id) = tab.page_id(tab.current_page) else { return false };
+                let same_page = self.selection.as_ref().is_some_and(|s| s.page_id == page_id);
+                let at = if same_page { None } else { self.clipboard.bounds.map(|b| (b.x, b.y)) };
+                let clip = self.clipboard.clone();
+                let tab = &mut self.tabs[idx];
+                self.selection = tab.paste(&clip, page_id, at);
+                // La próxima vez se pega un poco más abajo
+                if let Some(b) = &mut self.clipboard.bounds
+                    && at.is_none()
+                {
+                    b.x += 18.0;
+                    b.y += 18.0;
+                }
+                self.active_tool = Tool::Select;
+                self.autosave_tab(idx);
+                true
+            }
+            SelAction::Duplicate => {
+                let Some(sel) = self.selection.clone() else { return false };
+                let clip = self.tabs[idx].copy_selection(&sel);
+                self.selection = self.tabs[idx].paste(&clip, sel.page_id, None);
+                self.autosave_tab(idx);
+                true
+            }
+            SelAction::Delete => {
+                let Some(sel) = self.selection.take() else { return false };
+                if self.tabs[idx].delete_selection(&sel) {
+                    self.autosave_tab(idx);
+                }
+                true
+            }
+        }
     }
 
     // --- Layout de la barra superior de pestañas ---
@@ -2018,7 +2606,7 @@ impl UiState {
     }
 
     fn show_export_pdf_btn(&self) -> bool {
-        matches!(self.screen, Screen::Notebook(_)) && !self.active_tab_is_pdf()
+        matches!(self.screen, Screen::Notebook(_))
     }
 
     fn right_controls_left_x(&self) -> f32 {
@@ -2195,7 +2783,7 @@ impl UiState {
     fn pill_rect(&self) -> Rect {
         let pill_w = 672.0;
         Rect {
-            x: ((self.last_width - pill_w) / 2.0).max(16.0),
+            x: (self.doc_x() + (self.doc_w() - pill_w) / 2.0).max(16.0),
             y: STRIP_H + 14.0,
             w: pill_w,
             h: 50.0,
@@ -2236,9 +2824,9 @@ impl UiState {
 
     fn left_panel_rect(&self) -> Rect {
         let panel_tool = self.left_panel_tool();
-        let mode_count = if panel_tool == Tool::Pen { 3 } else { 4 };
+        let mode_count = if panel_tool == Tool::Pen { 3 } else { ALL_SHAPES.len() };
         let preset_count = self.stroke_widths.len();
-        let toggle_count = if panel_tool == Tool::Pen { 4 } else { 1 };
+        let toggle_count = if panel_tool == Tool::Pen { 4 } else { 3 };
         // Arriba: modos (34px c/u) + sep (12) + presets grosor (28px c/u) + stepper (+/val/-, 62px)
         // + favorito ★ (28px) + sep (12) + toggles (34px c/u) + padding (20px)
         let h = 16.0
@@ -2251,7 +2839,7 @@ impl UiState {
             + (toggle_count as f32) * 34.0
             + 10.0;
         Rect {
-            x: 16.0,
+            x: 16.0 + self.doc_x(),
             y: ((self.last_height - h) * 0.5).max(108.0),
             w: 48.0,
             h,
@@ -2280,7 +2868,7 @@ impl UiState {
 
     fn left_presets_start_y(&self) -> f32 {
         let p = self.left_panel_rect();
-        let mode_count = if self.left_panel_tool() == Tool::Pen { 3 } else { 4 };
+        let mode_count = if self.left_panel_tool() == Tool::Pen { 3 } else { ALL_SHAPES.len() };
         p.y + 10.0 + (mode_count as f32) * 34.0 + 16.0
     }
 
@@ -2355,9 +2943,9 @@ impl UiState {
     }
 
     fn spell_bar_rect(&self) -> Rect {
-        let w = 420.0_f32.min((self.last_width - 32.0).max(260.0));
+        let w = 420.0_f32.min((self.doc_w() - 32.0).max(260.0));
         Rect {
-            x: ((self.last_width - w) * 0.5).max(16.0),
+            x: (self.doc_x() + (self.doc_w() - w) * 0.5).max(16.0),
             y: (self.last_height - 98.0).max(120.0),
             w,
             h: 34.0,
@@ -2372,6 +2960,16 @@ impl UiState {
             w: 88.0,
             h: 26.0,
         }
+    }
+
+    fn toggle_shape_fill_rect(&self) -> Rect {
+        let p = self.left_panel_rect();
+        Rect { x: p.x + 7.0, y: p.y + p.h - 110.0, w: 34.0, h: 30.0 }
+    }
+
+    fn toggle_shape_dash_rect(&self) -> Rect {
+        let p = self.left_panel_rect();
+        Rect { x: p.x + 7.0, y: p.y + p.h - 76.0, w: 34.0, h: 30.0 }
     }
 
     fn toggle_auto_shape_rect(&self) -> Rect {
@@ -2456,43 +3054,165 @@ impl UiState {
     // --- Layout de la píldora inferior de navegación PDF ---
 
     fn nav_pill_rect(&self) -> Rect {
-        let w = 420.0;
+        let w = 458.0;
         Rect {
-            x: ((self.last_width - w) / 2.0).max(16.0),
+            x: (self.doc_x() + (self.doc_w() - w) / 2.0).max(16.0),
             y: (self.last_height - 54.0).max(140.0),
             w,
             h: 38.0,
         }
     }
 
+    /// Botón que abre/cierra el panel de páginas, índice y búsqueda.
+    fn nav_sidebar_rect(&self) -> Rect {
+        let n = self.nav_pill_rect();
+        Rect { x: n.x + 6.0, y: n.y + 5.0, w: 30.0, h: 28.0 }
+    }
+
     fn nav_prev_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 8.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 44.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+    }
+
+    /// Indicador de página: clic para escribir a qué página ir (también `Ctrl+G`).
+    fn nav_page_label_rect(&self) -> Rect {
+        let n = self.nav_pill_rect();
+        Rect { x: n.x + 74.0, y: n.y + 5.0, w: 92.0, h: 28.0 }
     }
 
     fn nav_next_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 132.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 168.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_out_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 178.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 214.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_in_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 260.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 296.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_fit_width_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 304.0, y: n.y + 5.0, w: 54.0, h: 28.0 }
+        Rect { x: n.x + 340.0, y: n.y + 5.0, w: 54.0, h: 28.0 }
     }
 
     fn nav_fit_height_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 362.0, y: n.y + 5.0, w: 48.0, h: 28.0 }
+        Rect { x: n.x + 398.0, y: n.y + 5.0, w: 52.0, h: 28.0 }
+    }
+
+    // --- Panel lateral de páginas / índice / búsqueda ---
+
+    fn sidebar_rect(&self) -> Rect {
+        Rect { x: 0.0, y: STRIP_H, w: SIDEBAR_W, h: (self.last_height - STRIP_H).max(100.0) }
+    }
+
+    fn sidebar_tab_rect(&self, i: usize) -> Rect {
+        let w = (SIDEBAR_W - 16.0) / 3.0;
+        Rect { x: 8.0 + i as f32 * w, y: STRIP_H + 8.0, w: w - 4.0, h: 28.0 }
+    }
+
+    /// Zona con scroll del panel lateral (debajo de las pestañas y del buscador).
+    fn sidebar_list_rect(&self) -> Rect {
+        let top = STRIP_H + 44.0 + if self.side_tab == SideTab::Search { 40.0 } else { 0.0 };
+        let bottom_pad = if self.side_tab == SideTab::Pages { 84.0 } else { 8.0 };
+        Rect { x: 0.0, y: top, w: SIDEBAR_W, h: (self.last_height - top - bottom_pad).max(40.0) }
+    }
+
+    fn sidebar_search_rect(&self) -> Rect {
+        Rect { x: 10.0, y: STRIP_H + 44.0, w: SIDEBAR_W - 20.0, h: 30.0 }
+    }
+
+    const THUMB_ROW_H: f32 = 168.0;
+    const LIST_ROW_H: f32 = 30.0;
+    const HIT_ROW_H: f32 = 52.0;
+
+    /// Rectángulo de la miniatura `i` (sin recortar por el scroll).
+    fn sidebar_thumb_rect(&self, tab: &NotebookTab, i: u32) -> Rect {
+        let list = self.sidebar_list_rect();
+        let (pw, ph) = tab.layout.page_size(i);
+        let max_w = SIDEBAR_W - 72.0;
+        let max_h = Self::THUMB_ROW_H - 30.0;
+        let k = (max_w / pw.max(1.0)).min(max_h / ph.max(1.0));
+        let (w, h) = (pw * k, ph * k);
+        let row_y = list.y + i as f32 * Self::THUMB_ROW_H - self.sidebar_scroll;
+        Rect { x: (SIDEBAR_W - w) * 0.5, y: row_y + 6.0, w, h }
+    }
+
+    fn sidebar_row_rect(&self, i: usize, row_h: f32) -> Rect {
+        let list = self.sidebar_list_rect();
+        Rect { x: 8.0, y: list.y + i as f32 * row_h - self.sidebar_scroll, w: SIDEBAR_W - 16.0, h: row_h - 4.0 }
+    }
+
+    fn sidebar_content_h(&self) -> f32 {
+        let Some(idx) = self.active_idx() else { return 0.0 };
+        let tab = &self.tabs[idx];
+        match self.side_tab {
+            SideTab::Pages => tab.page_count() as f32 * Self::THUMB_ROW_H,
+            SideTab::Outline => {
+                tab.pdf_info.as_ref().map(|i| i.outline.len()).unwrap_or(0) as f32 * Self::LIST_ROW_H
+            }
+            SideTab::Search => self.search_hits.len() as f32 * Self::HIT_ROW_H,
+        }
+    }
+
+    fn sidebar_max_scroll(&self) -> f32 {
+        (self.sidebar_content_h() - self.sidebar_list_rect().h).max(0.0)
+    }
+
+    const PAGE_ACTIONS: [PageAction; 6] = [
+        PageAction::Insert,
+        PageAction::Duplicate,
+        PageAction::Delete,
+        PageAction::MoveUp,
+        PageAction::MoveDown,
+        PageAction::Template,
+    ];
+
+    fn page_action_rect(&self, i: usize) -> Rect {
+        let w = (SIDEBAR_W - 20.0) / 3.0;
+        let (col, row) = (i % 3, i / 3);
+        Rect {
+            x: 10.0 + col as f32 * w,
+            y: self.last_height - 80.0 + row as f32 * 36.0,
+            w: w - 4.0,
+            h: 32.0,
+        }
+    }
+
+    // --- Diálogo de exportación a PDF ---
+
+    fn export_dialog_rect(&self) -> Rect {
+        let (w, h) = (420.0, 258.0);
+        Rect { x: (self.last_width - w) * 0.5, y: (self.last_height - h) * 0.5, w, h }
+    }
+
+    fn export_option_rect(&self, i: usize) -> Rect {
+        let m = self.export_dialog_rect();
+        Rect { x: m.x + 20.0, y: m.y + 54.0 + i as f32 * 34.0, w: m.w - 40.0, h: 30.0 }
+    }
+
+    fn export_range_input_rect(&self) -> Rect {
+        let r = self.export_option_rect(2);
+        Rect { x: r.x + 150.0, y: r.y + 2.0, w: r.w - 152.0, h: r.h - 4.0 }
+    }
+
+    fn export_print_rect(&self) -> Rect {
+        self.export_option_rect(3)
+    }
+
+    fn export_cancel_rect(&self) -> Rect {
+        let m = self.export_dialog_rect();
+        Rect { x: m.x + m.w - 216.0, y: m.y + m.h - 48.0, w: 96.0, h: 32.0 }
+    }
+
+    fn export_ok_rect(&self) -> Rect {
+        let m = self.export_dialog_rect();
+        Rect { x: m.x + m.w - 112.0, y: m.y + m.h - 48.0, w: 92.0, h: 32.0 }
     }
 
     // --- Layout de la pantalla de Inicio (Home): 3 tarjetas + Carpetas (izq) + Abiertos/Recientes (der) ---
@@ -2552,11 +3272,32 @@ impl UiState {
         Rect { x: rx + 412.0, y: 258.0, w: 80.0, h: 26.0 }
     }
 
+    /// Desplazamiento vertical de la columna derecha del Inicio (solo dentro de una carpeta).
+    fn home_col_scroll(&self) -> f32 {
+        if self.selected_folder.is_some() { self.home_scroll } else { 0.0 }
+    }
+
+    fn home_recents_count(&self) -> usize {
+        if self.selected_folder.is_some() {
+            self.recents.len()
+        } else {
+            self.recents.len().min(HOME_RECENTS_ROOT)
+        }
+    }
+
+    fn home_max_scroll(&self) -> f32 {
+        if self.selected_folder.is_none() {
+            return 0.0;
+        }
+        let bottom = self.home_recents_start_y() + self.home_recents_count() as f32 * 44.0;
+        (bottom - (self.last_height - 24.0)).max(0.0)
+    }
+
     fn home_subfolder_card(&self, slot: usize) -> Rect {
         let rx = self.home_origin_x() + 208.0;
         Rect {
             x: rx,
-            y: 292.0 + (slot as f32) * 44.0,
+            y: 292.0 + (slot as f32) * 44.0 - self.home_col_scroll(),
             w: 492.0,
             h: 38.0,
         }
@@ -2571,7 +3312,7 @@ impl UiState {
         };
         Rect {
             x: rx,
-            y: 292.0 + sub_offset + (slot as f32) * 44.0,
+            y: 292.0 + sub_offset + (slot as f32) * 44.0 - self.home_col_scroll(),
             w: 492.0,
             h: 38.0,
         }
@@ -2592,13 +3333,53 @@ impl UiState {
         let rx = self.home_origin_x() + 208.0;
         Rect {
             x: rx,
-            y: self.home_recents_start_y() + (idx as f32) * 44.0,
+            y: self.home_recents_start_y() + (idx as f32) * 44.0 - self.home_col_scroll(),
             w: 492.0,
             h: 38.0,
         }
     }
 
     // --- Hit-testing ---
+
+    fn sidebar_hit(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        for (i, t) in [SideTab::Pages, SideTab::Outline, SideTab::Search].into_iter().enumerate() {
+            if self.sidebar_tab_rect(i).contains(x, y) {
+                return Some(HoverTarget::SidebarTab(t));
+            }
+        }
+        let idx = self.active_idx()?;
+        let tab = &self.tabs[idx];
+        if self.side_tab == SideTab::Pages {
+            for (i, a) in Self::PAGE_ACTIONS.iter().enumerate() {
+                if self.page_action_rect(i).contains(x, y) {
+                    return Some(HoverTarget::PageAct(*a));
+                }
+            }
+        }
+        if self.side_tab == SideTab::Search && self.sidebar_search_rect().contains(x, y) {
+            return Some(HoverTarget::SidebarSearchBox);
+        }
+        let list = self.sidebar_list_rect();
+        if !list.contains(x, y) {
+            return None;
+        }
+        let rel = y - list.y + self.sidebar_scroll;
+        match self.side_tab {
+            SideTab::Pages => {
+                let i = (rel / Self::THUMB_ROW_H).floor();
+                (i >= 0.0 && (i as u32) < tab.page_count()).then_some(HoverTarget::SidebarThumb(i as u32))
+            }
+            SideTab::Outline => {
+                let i = (rel / Self::LIST_ROW_H).floor() as usize;
+                let n = tab.pdf_info.as_ref().map(|p| p.outline.len()).unwrap_or(0);
+                (rel >= 0.0 && i < n).then_some(HoverTarget::SidebarOutline(i))
+            }
+            SideTab::Search => {
+                let i = (rel / Self::HIT_ROW_H).floor() as usize;
+                (rel >= 0.0 && i < self.search_hits.len()).then_some(HoverTarget::SidebarSearchHit(i))
+            }
+        }
+    }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<HoverTarget> {
         if self.presentation_mode {
@@ -2642,7 +3423,7 @@ impl UiState {
         if self.new_tab_rect().contains(x, y) {
             return Some(HoverTarget::NewTabBtn);
         }
-        if self.show_export_pdf_btn() && self.export_pdf_btn_rect().contains(x, y) {
+        if matches!(self.screen, Screen::Notebook(_)) && self.export_pdf_btn_rect().contains(x, y) {
             return Some(HoverTarget::ExportPdfBtn);
         }
         if matches!(self.screen, Screen::Notebook(_)) && self.save_btn_rect().contains(x, y) {
@@ -2665,6 +3446,25 @@ impl UiState {
         // 2. Controles según la pantalla activa
         match self.screen {
             Screen::Notebook(_) => {
+                if self.color_picker.contains(self.last_width, self.last_height, x, y) {
+                    return Some(HoverTarget::ColorPickerArea);
+                }
+                if self.sidebar_visible() && x < SIDEBAR_W {
+                    return self.sidebar_hit(x, y);
+                }
+                if self.nav_sidebar_rect().contains(x, y) {
+                    return Some(HoverTarget::SidebarToggle);
+                }
+                if self.nav_page_label_rect().contains(x, y) {
+                    return Some(HoverTarget::PageLabel);
+                }
+                if self.show_aux_panel() {
+                    for (i, item) in self.aux_items().into_iter().enumerate() {
+                        if self.aux_item_rect(i).contains(x, y) {
+                            return Some(item);
+                        }
+                    }
+                }
                 if self.nav_prev_rect().contains(x, y) {
                     return Some(HoverTarget::PrevPage);
                 }
@@ -2682,9 +3482,6 @@ impl UiState {
                 }
                 if self.nav_fit_height_rect().contains(x, y) {
                     return Some(HoverTarget::FitHeight);
-                }
-                if self.color_picker.contains(self.last_width, self.last_height, x, y) {
-                    return Some(HoverTarget::ColorPickerArea);
                 }
                 if !self.spell_errors.is_empty()
                     && let Some(first) = self.spell_errors.first()
@@ -2722,6 +3519,12 @@ impl UiState {
                         }
                         if self.toggle_auto_shape_rect().contains(x, y) {
                             return Some(HoverTarget::ToggleAutoShapeSnap);
+                        }
+                        if self.toggle_shape_fill_rect().contains(x, y) {
+                            return Some(HoverTarget::ShapeFillToggle);
+                        }
+                        if self.toggle_shape_dash_rect().contains(x, y) {
+                            return Some(HoverTarget::ShapeDashToggle);
                         }
                     }
                     for i in 0..self.stroke_widths.len() {
@@ -2846,9 +3649,9 @@ impl UiState {
                         return Some(HoverTarget::HomeTabCard(tab_idx));
                     }
                 }
-                for i in 0..self.recents.len().min(6) {
+                for i in 0..self.home_recents_count() {
                     let r = self.home_recent_card(i);
-                    if r.contains(x, y) {
+                    if r.y >= 286.0 && r.contains(x, y) {
                         let ren_r = Rect { x: r.x + r.w - 114.0, y: r.y + 7.0, w: 24.0, h: 24.0 };
                         if ren_r.contains(x, y) {
                             return Some(HoverTarget::HomeRecentRename(i));
@@ -2954,6 +3757,19 @@ impl UiState {
             return false;
         }
 
+        if self.export_dialog.is_some() {
+            return match event {
+                MouseEvent::Down { x, y } => self.export_dialog_click(x, y),
+                MouseEvent::Move { x, y } => {
+                    let next = self.export_dialog_rect().contains(x, y).then_some(HoverTarget::PageLabel);
+                    let changed = next != self.hover;
+                    self.hover = next;
+                    changed
+                }
+                _ => false,
+            };
+        }
+
         if self.template_modal.open {
             return match event {
                 MouseEvent::Down { x, y } => {
@@ -2972,20 +3788,22 @@ impl UiState {
                             }
                             // Actualizar también cualquier cuaderno nuevo vacío que ya estuviera abierto
                             for tab in &mut self.tabs {
-                                if tab.pdf.is_none()
-                                    && tab.file_path.is_none()
-                                    && !tab.dirty
-                                    && tab.current_rev == 0
-                                {
+                                if tab.is_pristine() {
                                     tab.page_template = tpl;
                                     tab.page_paper = paper;
+                                    for v in &mut tab.page_versions {
+                                        for p in &mut v.pages {
+                                            p.template = tpl;
+                                        }
+                                    }
                                 }
                             }
-                            self.status_hint = Some(format!(
-                                "Diseño guardado: {} ({})",
-                                tpl.label(),
-                                paper.label()
-                            ));
+                            let (tl, pl) = if self.lang == Lang::Es {
+                                (tpl.label(), paper.label())
+                            } else {
+                                (tpl.label_en(), paper.label_en())
+                            };
+                            self.toast(format!("{}: {tl} ({pl})", self.lang.tr("Diseño guardado", "Design saved")));
                             true
                         }
                     }
@@ -3004,22 +3822,7 @@ impl UiState {
                         ExportModalAction::None => false,
                         ExportModalAction::Redraw | ExportModalAction::Close => true,
                         ExportModalAction::Confirm(items) => {
-                            if let Some(zip_path) = platform::save_zip_file("GraphitePDF_notebooks") {
-                                match graphite_core::export_notebooks_to_zip(&zip_path, &items) {
-                                    Ok(1) => {
-                                        self.status_hint =
-                                            Some("1 cuaderno exportado a .zip".to_string());
-                                    }
-                                    Ok(n) => {
-                                        self.status_hint =
-                                            Some(format!("{n} cuadernos exportados a .zip"));
-                                    }
-                                    Err(err) => {
-                                        self.status_hint =
-                                            Some(format!("Error al exportar: {err}"));
-                                    }
-                                }
-                            }
+                            self.export_zip(items);
                             true
                         }
                     }
@@ -3050,15 +3853,14 @@ impl UiState {
                     self.hover = next;
                     return is_dragging || hover_changed;
                 }
-                if self.color_picker.is_dragging() {
-                    if let ColorPickerAction::Changed(hex) =
+                if self.color_picker.is_dragging()
+                    && let ColorPickerAction::Changed(hex) =
                         self.color_picker
                             .on_move(self.last_width, self.last_height, x, y)
                     {
                         self.active_color_hex = hex;
                         return true;
                     }
-                }
                 let next = self.hit_test(x, y);
                 if next != self.hover {
                     self.hover = next;
@@ -3080,7 +3882,8 @@ impl UiState {
                             if !self.preset_colors.contains(&hex) && self.preset_colors.len() < 12 {
                                 self.preset_colors.push(hex);
                             }
-                            self.active_color_hex = hex;
+                            self.apply_color(hex);
+                            self.save_tool_prefs();
                             true
                         }
                         ColorPickerAction::Close => true,
@@ -3088,6 +3891,69 @@ impl UiState {
                     }
                 }
                 Some(HoverTarget::ExportPdfBtn) => self.export_current_pdf(),
+                Some(HoverTarget::SidebarToggle) => {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.sidebar_scroll = 0.0;
+                    if let Some(idx) = self.active_idx() {
+                        self.clamp_tab_scroll(idx);
+                    }
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::SidebarTab(t)) => {
+                    self.side_tab = t;
+                    self.sidebar_scroll = 0.0;
+                    self.text_focus = (t == SideTab::Search).then_some(TextFocus::Search);
+                    true
+                }
+                Some(HoverTarget::SidebarThumb(i)) => self.go_to_page(i),
+                Some(HoverTarget::SidebarOutline(i)) => {
+                    let target = self.active_idx().and_then(|idx| {
+                        let tab = &self.tabs[idx];
+                        let item = tab.pdf_info.as_ref()?.outline.get(i)?.clone();
+                        Self::index_of_source(tab, item.page)
+                    });
+                    target.is_some_and(|p| self.go_to_page(p))
+                }
+                Some(HoverTarget::SidebarSearchBox) => {
+                    self.text_focus = Some(TextFocus::Search);
+                    true
+                }
+                Some(HoverTarget::SidebarSearchHit(i)) => {
+                    self.search_index = i;
+                    self.go_to_search_hit()
+                }
+                Some(HoverTarget::PageAct(a)) => self.page_action(a),
+                Some(HoverTarget::PageLabel) => {
+                    self.text_focus = Some(TextFocus::GoToPage);
+                    self.goto_text.clear();
+                    true
+                }
+                Some(HoverTarget::TextBold) => {
+                    self.text_bold = !self.text_bold;
+                    let bold = self.text_bold;
+                    self.style_active_text(Some(bold), None, None);
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::TextSizeUp) => self.step_text_size(true),
+                Some(HoverTarget::TextSizeDown) => self.step_text_size(false),
+                Some(HoverTarget::EraserMode(partial)) => {
+                    self.partial_eraser = partial;
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::ShapeFillToggle) => {
+                    self.shape_fill = !self.shape_fill;
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::ShapeDashToggle) => {
+                    self.shape_dashed = !self.shape_dashed;
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::Sel(a)) => self.sel_action(a),
                 Some(HoverTarget::SaveBtn) => self.save_current_notebook(),
                 Some(HoverTarget::PresentBtn) | Some(HoverTarget::PresentExit) => {
                     self.toggle_presentation_mode()
@@ -3145,7 +4011,7 @@ impl UiState {
                         }
                     } else {
                         self.last_click = Some((now, HoverTarget::Tab(idx)));
-                        self.screen = Screen::Notebook(idx);
+                        self.switch_to_tab(idx);
                     }
                     self.color_picker.open = false;
                     self.hover = None;
@@ -3202,6 +4068,7 @@ impl UiState {
                 Some(HoverTarget::HomeFolderBackBtn) => {
                     let parent = self.selected_folder_entry().and_then(|f| f.parent_id);
                     self.selected_folder = parent;
+                    self.home_scroll = 0.0;
                     self.creating_folder = false;
                     self.status_hint = None;
                     self.refresh_library();
@@ -3232,7 +4099,7 @@ impl UiState {
                     true
                 }
                 Some(HoverTarget::HomeOpenPdf) => {
-                    self.open_pdf_dialog();
+                    self.open_documents_dialog();
                     self.hover = None;
                     true
                 }
@@ -3247,6 +4114,7 @@ impl UiState {
                 }
                 Some(HoverTarget::HomeFolderAll) => {
                     self.selected_folder = None;
+                    self.home_scroll = 0.0;
                     self.creating_folder = false;
                     self.status_hint = None;
                     self.refresh_library();
@@ -3287,6 +4155,7 @@ impl UiState {
                 }
                 Some(HoverTarget::LangToggle) => {
                     self.lang = self.lang.toggle();
+                    platform::set_dialog_language_spanish(self.lang == Lang::Es);
                     if let Some(lib) = &self.library {
                         lib.set_pref("ui_lang", self.lang.code());
                     }
@@ -3326,8 +4195,8 @@ impl UiState {
                 }
                 Some(HoverTarget::Tool(tool)) => {
                     self.finish_active_text();
-                    self.selected_item = None;
-                    self.select_drag = None;
+                    self.selection = None;
+                    self.select_gesture = None;
                     let prev_left = self.show_left_panel();
                     let prev_right = self.show_right_colors();
                     let prev_tool = self.active_tool;
@@ -3345,31 +4214,11 @@ impl UiState {
                     }
                     true
                 }
-                Some(HoverTarget::UndoBtn) => {
-                    if let Screen::Notebook(idx) = self.screen
-                        && let Some(tab) = self.tabs.get_mut(idx)
-                        && tab.undo()
-                    {
-                        self.autosave_tab(idx);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                Some(HoverTarget::RedoBtn) => {
-                    if let Screen::Notebook(idx) = self.screen
-                        && let Some(tab) = self.tabs.get_mut(idx)
-                        && tab.redo()
-                    {
-                        self.autosave_tab(idx);
-                        true
-                    } else {
-                        false
-                    }
-                }
+                Some(HoverTarget::UndoBtn) => self.undo_active(),
+                Some(HoverTarget::RedoBtn) => self.redo_active(),
                 Some(HoverTarget::Color(idx)) => {
                     if let Some(&hex) = self.preset_colors.get(idx) {
-                        self.active_color_hex = hex;
+                        self.apply_color(hex);
                     }
                     self.color_picker.open = false;
                     true
@@ -3390,25 +4239,30 @@ impl UiState {
                 Some(HoverTarget::PenStyleOption(style)) => {
                     self.active_pen_style = style;
                     self.active_tool = Tool::Pen;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::ShapeOption(kind)) => {
                     self.active_shape = kind;
                     self.active_tool = Tool::Shapes;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::WidthPreset(idx)) => {
                     if let Some(&w) = self.stroke_widths.get(idx) {
                         self.active_stroke_width = w;
                     }
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::WidthDec) => {
                     self.active_stroke_width = (self.active_stroke_width - 0.5).clamp(0.5, 16.0);
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::WidthInc) => {
                     self.active_stroke_width = (self.active_stroke_width + 0.5).clamp(0.5, 16.0);
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::WidthSave) => {
@@ -3418,24 +4272,29 @@ impl UiState {
                     {
                         self.stroke_widths.push(w);
                     }
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::ToggleAutoStraighten) => {
                     self.auto_straighten_enabled = !self.auto_straighten_enabled;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::ToggleScribbleErase) => {
                     self.scribble_erase_enabled = !self.scribble_erase_enabled;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::ToggleStabilizer) => {
                     self.stabilizer_enabled = !self.stabilizer_enabled;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::InkToTextBtn) => self.convert_handwriting_to_text(),
                 Some(HoverTarget::SpellSuggestion(idx)) => self.apply_spell_suggestion(idx),
                 Some(HoverTarget::ToggleAutoShapeSnap) => {
                     self.auto_shape_snap_enabled = !self.auto_shape_snap_enabled;
+                    self.save_tool_prefs();
                     true
                 }
                 Some(HoverTarget::PrevPage) => self.step_page(-1),
@@ -3445,12 +4304,12 @@ impl UiState {
                 Some(HoverTarget::FitWidth) => self.fit_width(),
                 Some(HoverTarget::FitHeight) => self.fit_height(),
                 None => {
+                    let mut changed = self.text_focus.take().is_some();
                     if self.color_picker.open {
                         self.color_picker.open = false;
-                        true
-                    } else {
-                        false
+                        changed = true;
                     }
+                    changed
                 }
             },
             MouseEvent::Up { x, y } => {
@@ -3461,9 +4320,7 @@ impl UiState {
                         match drag.source {
                             DragSource::Tab(idx) => {
                                 if idx < self.tabs.len() {
-                                    self.screen = Screen::Notebook(idx);
-                                    self.color_picker.open = false;
-                                    self.hover = None;
+                                    self.switch_to_tab(idx);
                                 }
                             }
                             DragSource::Recent(idx) => {
@@ -3494,6 +4351,7 @@ impl UiState {
                                 } else {
                                     self.last_click = Some((now, HoverTarget::HomeFolder(fid)));
                                     self.selected_folder = Some(fid);
+                                    self.home_scroll = 0.0;
                                     self.expanded_folders.insert(fid);
                                     self.creating_folder = false;
                                     self.status_hint = None;
@@ -3651,7 +4509,9 @@ impl UiState {
                 }
                 _ => false,
             },
-            MouseEvent::Wheel { delta, mods, .. } => {
+            MouseEvent::Wheel { delta, x, y, mods } => {
+                // Rueda: 120 unidades por muesca (los touchpads mandan valores más chicos)
+                let steps = delta as f32 / 120.0;
                 if self.presentation_mode {
                     return if delta < 0 {
                         self.step_page(1)
@@ -3661,33 +4521,46 @@ impl UiState {
                         false
                     };
                 }
+                if self.screen == Screen::Home {
+                    let next = (self.home_scroll - steps * 60.0).clamp(0.0, self.home_max_scroll());
+                    let changed = (next - self.home_scroll).abs() > 0.1;
+                    self.home_scroll = next;
+                    return changed;
+                }
+                if self.sidebar_visible() && x < SIDEBAR_W {
+                    let next = (self.sidebar_scroll - steps * 60.0).clamp(0.0, self.sidebar_max_scroll());
+                    let changed = (next - self.sidebar_scroll).abs() > 0.1;
+                    self.sidebar_scroll = next;
+                    return changed;
+                }
                 if mods.ctrl {
-                    if delta > 0 {
-                        self.step_zoom(0.15)
-                    } else {
-                        self.step_zoom(-0.15)
-                    }
+                    // Zoom anclado al puntero
+                    let Some(idx) = self.active_idx() else { return false };
+                    self.zoom_at(idx, 1.12_f32.powf(steps), x, y)
                 } else if mods.shift {
-                    if delta > 0 {
-                        self.scroll_horizontal(-64.0)
-                    } else {
-                        self.scroll_horizontal(64.0)
-                    }
-                } else if delta < 0 {
-                    self.scroll_vertical(96.0)
-                } else if delta > 0 {
-                    self.scroll_vertical(-96.0)
+                    self.scroll_horizontal(-steps * 64.0)
                 } else {
-                    false
+                    self.scroll_vertical(-steps * 96.0)
                 }
             }
-            MouseEvent::HWheel { delta, .. } => self.scroll_horizontal(delta as f32 * 0.8),
-            MouseEvent::DoubleClick { x, y } => self.on_mouse(MouseEvent::Down { x, y }),
+            MouseEvent::HWheel { delta, .. } => self.scroll_horizontal(delta as f32 / 120.0 * 64.0),
+            MouseEvent::DoubleClick { x, y } => {
+                // Doble clic dentro del texto que se edita: selecciona la palabra
+                if self.active_tool == Tool::Text
+                    && let Some(idx) = self.active_idx()
+                    && self.tabs[idx].text_boxes.is_editing()
+                    && !self.is_over_ui(idx, x, y)
+                {
+                    self.text_drag_page = None;
+                    return self.tabs[idx].text_boxes.select_word_at_caret();
+                }
+                false
+            }
             MouseEvent::Cancel => false,
         }
     }
 
-    /// Procesa atajos de teclado y teclas de edición (`Backspace`, `Enter`, `Escape`).
+    /// Procesa atajos de teclado y teclas de edición.
     pub fn on_key(&mut self, key: Key, mods: Modifiers) -> bool {
         if self.pending_close.is_some() {
             if key == Key::Escape {
@@ -3706,6 +4579,14 @@ impl UiState {
                 }
                 Key::Escape => {
                     self.rename_dialog = None;
+                    true
+                }
+                Key::V if mods.ctrl => {
+                    if let Some(t) = platform::clipboard_text() {
+                        let line: String = t.lines().next().unwrap_or("").chars().take(48).collect();
+                        dlg.text.push_str(&line);
+                        dlg.text = dlg.text.chars().take(48).collect();
+                    }
                     true
                 }
                 _ => false,
@@ -3728,6 +4609,66 @@ impl UiState {
             return false;
         }
 
+        if self.export_dialog.is_some() {
+            return match key {
+                Key::Escape => {
+                    self.export_dialog = None;
+                    self.text_focus = None;
+                    true
+                }
+                Key::Enter => {
+                    self.text_focus = None;
+                    self.run_pdf_export();
+                    true
+                }
+                Key::Backspace if self.text_focus == Some(TextFocus::ExportRange) => {
+                    self.export_dialog.as_mut().is_some_and(|d| d.custom.pop().is_some())
+                }
+                _ => false,
+            };
+        }
+
+        // Campos de texto de la interfaz (búsqueda e "ir a página")
+        if let Some(focus) = self.text_focus {
+            match (focus, key) {
+                (_, Key::Escape) => {
+                    self.text_focus = None;
+                    return true;
+                }
+                (TextFocus::Search, Key::Backspace) => {
+                    if self.search_query.pop().is_some() {
+                        self.run_search();
+                    }
+                    return true;
+                }
+                (TextFocus::Search, Key::Enter) => {
+                    if self.search_hits.is_empty() {
+                        self.run_search();
+                        return self.go_to_search_hit() || true;
+                    }
+                    return self.step_search(!mods.shift);
+                }
+                (TextFocus::Search, Key::V) if mods.ctrl => {
+                    if let Some(t) = platform::clipboard_text() {
+                        self.search_query.push_str(t.lines().next().unwrap_or("").trim());
+                        self.run_search();
+                    }
+                    return true;
+                }
+                (TextFocus::GoToPage, Key::Backspace) => return self.goto_text.pop().is_some(),
+                (TextFocus::GoToPage, Key::Enter) => {
+                    self.text_focus = None;
+                    if let Ok(n) = self.goto_text.trim().parse::<u32>() {
+                        self.go_to_page(n.saturating_sub(1));
+                    }
+                    self.goto_text.clear();
+                    return true;
+                }
+                (TextFocus::ExportRange, _) => {}
+                _ => {}
+            }
+        }
+
         if key == Key::F11 {
             return self.toggle_presentation_mode();
         }
@@ -3735,32 +4676,9 @@ impl UiState {
         if self.presentation_mode {
             if mods.ctrl {
                 return match key {
-                    Key::Z => {
-                        if let Screen::Notebook(idx) = self.screen
-                            && let Some(tab) = self.tabs.get_mut(idx)
-                        {
-                            let changed = if mods.shift { tab.redo() } else { tab.undo() };
-                            if changed {
-                                tab.autosave_if_linked();
-                            }
-                            changed
-                        } else {
-                            false
-                        }
-                    }
-                    Key::Y => {
-                        if let Screen::Notebook(idx) = self.screen
-                            && let Some(tab) = self.tabs.get_mut(idx)
-                        {
-                            let changed = tab.redo();
-                            if changed {
-                                tab.autosave_if_linked();
-                            }
-                            changed
-                        } else {
-                            false
-                        }
-                    }
+                    Key::Z if mods.shift => self.redo_active(),
+                    Key::Z => self.undo_active(),
+                    Key::Y => self.redo_active(),
                     _ => false,
                 };
             }
@@ -3768,6 +4686,8 @@ impl UiState {
                 Key::Escape => self.toggle_presentation_mode(),
                 Key::Right | Key::PageDown | Key::Down | Key::Space => self.step_page(1),
                 Key::Left | Key::PageUp | Key::Up => self.step_page(-1),
+                Key::Home => self.go_to_page(0),
+                Key::End => self.go_to_page(u32::MAX),
                 _ => false,
             };
         }
@@ -3777,11 +4697,18 @@ impl UiState {
             return match key {
                 Key::Backspace => self.new_folder_name.pop().is_some(),
                 Key::Enter => {
-                    if let Some(lib) = &self.library {
-                        let _ = lib.create_folder_in(&self.new_folder_name, self.selected_folder);
-                        if let Some(pid) = self.selected_folder {
-                            self.expanded_folders.insert(pid);
-                        }
+                    let created = self
+                        .library
+                        .as_ref()
+                        .and_then(|lib| lib.create_folder_in(&self.new_folder_name, self.selected_folder));
+                    if created.is_none() && !self.new_folder_name.trim().is_empty() {
+                        self.toast(self.lang.tr(
+                            "Ya existe una carpeta con ese nombre acá",
+                            "A folder with that name already exists here",
+                        ));
+                    }
+                    if let Some(pid) = self.selected_folder {
+                        self.expanded_folders.insert(pid);
                     }
                     self.creating_folder = false;
                     self.new_folder_name.clear();
@@ -3804,7 +4731,8 @@ impl UiState {
                     return self.color_picker.on_backspace();
                 }
                 Key::Enter => {
-                    self.active_color_hex = self.color_picker.current_hex();
+                    let hex = self.color_picker.current_hex();
+                    self.apply_color(hex);
                     self.color_picker.open = false;
                     return true;
                 }
@@ -3816,42 +4744,12 @@ impl UiState {
             }
         }
 
-        // 2. Si hay un cuadro de texto activo en edición, intercepta Backspace / Enter / Escape
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get_mut(idx)
-            && tab.text_boxes.is_editing()
-        {
-            return match key {
-                Key::Backspace => {
-                    let changed = tab.text_boxes.backspace();
-                    if changed {
-                        tab.dirty = true;
-                        // Si ya había errores visibles, actualizamos; evitamos grabar SQLite por cada tecla
-                        if !self.spell_errors.is_empty() {
-                            self.refresh_spell_check();
-                        }
-                    }
-                    changed
-                }
-                Key::Enter => {
-                    let changed = tab.text_boxes.newline();
-                    if changed {
-                        tab.dirty = true;
-                        self.refresh_spell_check();
-                    }
-                    changed
-                }
-                Key::Escape => {
-                    let finished = tab.text_boxes.finish_editing();
-                    if finished {
-                        self.spell_errors.clear();
-                        self.autosave_tab(idx);
-                    }
-                    finished
-                }
-                _ => false,
-            };
-        }
+        // 2. Cuadro de texto en edición: teclas de edición y atajos propios del texto
+        if let Some(idx) = self.active_idx()
+            && self.tabs[idx].text_boxes.is_editing()
+            && let Some(handled) = self.on_text_edit_key(idx, key, mods) {
+                return handled;
+            }
 
         if mods.ctrl {
             return match key {
@@ -3859,36 +4757,72 @@ impl UiState {
                 Key::Minus => self.step_zoom(-0.15),
                 Key::Zero => self.fit_height(),
                 Key::O => {
-                    self.open_pdf_dialog();
+                    self.open_documents_dialog();
+                    true
+                }
+                Key::N => {
+                    self.create_notebook();
                     true
                 }
                 Key::S => self.save_current_notebook(),
-                Key::Z => {
-                    if let Screen::Notebook(idx) = self.screen
-                        && let Some(tab) = self.tabs.get_mut(idx)
-                    {
-                        let changed = if mods.shift { tab.redo() } else { tab.undo() };
-                        if changed {
-                            tab.autosave_if_linked();
-                        }
-                        changed
+                Key::P => self.export_current_pdf(),
+                Key::Z if mods.shift => self.redo_active(),
+                Key::Z => self.undo_active(),
+                Key::Y => self.redo_active(),
+                Key::A => self.select_all_on_page(),
+                Key::C => self.sel_action(SelAction::Copy),
+                Key::X => self.sel_action(SelAction::Cut),
+                Key::V => self.paste_any(),
+                Key::D => self.sel_action(SelAction::Duplicate),
+                Key::G => {
+                    if self.active_idx().is_some() {
+                        self.text_focus = Some(TextFocus::GoToPage);
+                        self.goto_text.clear();
+                        true
                     } else {
                         false
                     }
                 }
-                Key::Y => {
-                    if let Screen::Notebook(idx) = self.screen
-                        && let Some(tab) = self.tabs.get_mut(idx)
-                    {
-                        let changed = tab.redo();
-                        if changed {
-                            tab.autosave_if_linked();
-                        }
-                        changed
+                Key::F => {
+                    if self.active_idx().is_some() {
+                        self.sidebar_open = true;
+                        self.side_tab = SideTab::Search;
+                        self.text_focus = Some(TextFocus::Search);
+                        true
                     } else {
                         false
                     }
                 }
+                Key::B => {
+                    if self.active_idx().is_some() {
+                        self.sidebar_open = !self.sidebar_open;
+                        self.save_tool_prefs();
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::W => {
+                    if let Some(idx) = self.active_idx() {
+                        self.close_tab(idx);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Key::Tab => {
+                    if self.tabs.is_empty() {
+                        return false;
+                    }
+                    let cur = self.active_idx().unwrap_or(0);
+                    let n = self.tabs.len();
+                    let next = if mods.shift { (cur + n - 1) % n } else { (cur + 1) % n };
+                    self.switch_to_tab(next);
+                    self.ensure_tab_visible(next);
+                    true
+                }
+                Key::Home => self.go_to_page(0),
+                Key::End => self.go_to_page(u32::MAX),
                 _ => false,
             };
         }
@@ -3898,9 +4832,16 @@ impl UiState {
             Key::Left | Key::PageUp => self.step_page(-1),
             Key::Down => self.scroll_vertical(72.0),
             Key::Up => self.scroll_vertical(-72.0),
+            Key::Home => self.go_to_page(0),
+            Key::End => self.go_to_page(u32::MAX),
+            Key::F3 => self.step_search(!mods.shift),
+            Key::Delete | Key::Backspace => self.sel_action(SelAction::Delete),
             Key::Escape => {
                 if self.color_picker.open {
                     self.color_picker.open = false;
+                    true
+                } else if self.selection.is_some() {
+                    self.selection = None;
                     true
                 } else {
                     false
@@ -3910,14 +4851,142 @@ impl UiState {
         }
     }
 
+    /// Teclas mientras se edita un cuadro de texto. `None` = la tecla sigue a los atajos generales.
+    fn on_text_edit_key(&mut self, idx: usize, key: Key, mods: Modifiers) -> Option<bool> {
+        self.caret_epoch = Instant::now();
+        let word = mods.ctrl;
+        let extend = mods.shift;
+        let tb = &mut self.tabs[idx].text_boxes;
+        let (handled, edited) = match key {
+            Key::Backspace => (true, tb.backspace(word)),
+            Key::Delete => (true, tb.delete_forward(word)),
+            Key::Enter => (true, tb.newline()),
+            Key::Left => (tb.move_left(word, extend) || true, false),
+            Key::Right => (tb.move_right(word, extend) || true, false),
+            Key::Up => (tb.move_vertical(false, extend) || true, false),
+            Key::Down => (tb.move_vertical(true, extend) || true, false),
+            Key::Home => (tb.move_home_end(false, mods.ctrl, extend) || true, false),
+            Key::End => (tb.move_home_end(true, mods.ctrl, extend) || true, false),
+            Key::A if mods.ctrl => (tb.select_all() || true, false),
+            Key::C if mods.ctrl => {
+                if let Some(t) = tb.selected_text() {
+                    platform::set_clipboard_text(&t);
+                }
+                (true, false)
+            }
+            Key::X if mods.ctrl => match tb.cut_selection() {
+                Some(t) => {
+                    platform::set_clipboard_text(&t);
+                    (true, true)
+                }
+                None => (true, false),
+            },
+            Key::V if mods.ctrl => match platform::clipboard_text() {
+                Some(t) => {
+                    let t = t.replace("\r\n", "\n").replace('\r', "\n");
+                    (true, tb.insert_str(&t))
+                }
+                None => (true, false),
+            },
+            Key::B if mods.ctrl => {
+                let bold = !tb.active_box().is_some_and(|b| b.bold);
+                self.text_bold = bold;
+                (true, self.tabs[idx].text_boxes.style_active(Some(bold), None, None))
+            }
+            Key::Escape | Key::Tab => {
+                self.finish_active_text();
+                return Some(true);
+            }
+            // Deshacer/rehacer cierran la edición y siguen al historial general
+            Key::Z | Key::Y if mods.ctrl => {
+                self.finish_active_text();
+                return None;
+            }
+            _ => (false, false),
+        };
+        if edited {
+            self.tabs[idx].mark_changed();
+            if !self.spell_errors.is_empty() || key == Key::Enter {
+                self.refresh_spell_check();
+            }
+        }
+        if handled { Some(true) } else if mods.ctrl { None } else { Some(false) }
+    }
+
+    /// Selecciona todo lo de la página actual (herramienta Selector).
+    fn select_all_on_page(&mut self) -> bool {
+        let Some(idx) = self.active_idx() else { return false };
+        let tab = &self.tabs[idx];
+        let Some(page_id) = tab.page_id(tab.current_page) else { return false };
+        let (w, h) = tab.layout.page_size(tab.current_page);
+        let poly = [(-1.0, -1.0), (w + 1.0, -1.0), (w + 1.0, h + 1.0), (-1.0, h + 1.0)];
+        let sel = tab.select_in_polygon(page_id, &poly);
+        self.active_tool = Tool::Select;
+        self.selection = (!sel.is_empty()).then_some(sel);
+        true
+    }
+
+    /// `Ctrl+V`: pega anotaciones copiadas o, si el portapapeles de Windows tiene texto, crea un cuadro.
+    fn paste_any(&mut self) -> bool {
+        if !self.clipboard.is_empty() && (self.active_tool == Tool::Select || platform::clipboard_text().is_none()) {
+            return self.sel_action(SelAction::Paste);
+        }
+        let Some(text) = platform::clipboard_text().filter(|t| !t.trim().is_empty()) else {
+            return self.sel_action(SelAction::Paste);
+        };
+        let Some(idx) = self.active_idx() else { return false };
+        let color = self.active_color_hex;
+        let size = self.text_size;
+        let tab = &mut self.tabs[idx];
+        let Some(page_id) = tab.page_id(tab.current_page) else { return false };
+        let rev = tab.begin_new_revision();
+        let uid = tab.next_uid;
+        tab.next_uid += 1;
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        tab.text_boxes.add_box(page_id, 48.0, 64.0, text, color, size, rev, uid);
+        self.selection = Some(Selection { page_id, texts: vec![uid], ..Default::default() });
+        self.active_tool = Tool::Select;
+        self.autosave_tab(idx);
+        true
+    }
+
     /// Recibe caracteres Unicode (`WM_CHAR`) para escribir en cuadros de texto, carpetas, renombrar o `#RRGGBB`.
     pub fn on_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
         if let Some(dlg) = &mut self.rename_dialog {
             if dlg.text.chars().count() < 48 {
                 dlg.text.push(ch);
                 return true;
             }
             return false;
+        }
+
+        if let Some(focus) = self.text_focus {
+            match focus {
+                TextFocus::Search => {
+                    if self.search_query.chars().count() < 80 {
+                        self.search_query.push(ch);
+                        self.run_search();
+                    }
+                }
+                TextFocus::GoToPage => {
+                    if ch.is_ascii_digit() && self.goto_text.len() < 6 {
+                        self.goto_text.push(ch);
+                    }
+                }
+                TextFocus::ExportRange => {
+                    if (ch.is_ascii_digit() || matches!(ch, '-' | ',' | ' ' | ';'))
+                        && let Some(d) = &mut self.export_dialog
+                        && d.custom.len() < 60
+                    {
+                        d.custom.push(ch);
+                        d.range = ExportRange::Custom;
+                    }
+                }
+            }
+            return true;
         }
 
         if self.screen == Screen::Home && self.creating_folder {
@@ -3936,13 +5005,13 @@ impl UiState {
             return false;
         }
 
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get_mut(idx)
-            && tab.text_boxes.is_editing()
+        if let Some(idx) = self.active_idx()
+            && self.tabs[idx].text_boxes.is_editing()
         {
-            let changed = tab.text_boxes.push_char(ch);
+            self.caret_epoch = Instant::now();
+            let changed = self.tabs[idx].text_boxes.push_char(ch);
             if changed {
-                tab.dirty = true;
+                self.tabs[idx].mark_changed();
                 // Revisar ortografía al terminar cada palabra (espacio o puntuación), sin bloquear por tecla
                 if ch.is_whitespace() || matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') {
                     self.refresh_spell_check();
@@ -3966,15 +5035,14 @@ impl UiState {
             return;
         }
         let paths = std::mem::take(&mut self.pending_open_paths);
-        let initial_blank_only = self.tabs.len() == 1
-            && self.tabs[0].file_path.is_none()
-            && self.tabs[0].pdf.is_none()
-            && !self.tabs[0].dirty
-            && self.tabs[0].current_rev == 0;
+        let initial_blank_only = self.tabs.len() == 1 && self.tabs[0].is_pristine();
+        let blank_key = self.tabs.first().map(|t| t.key);
 
         let mut opened_any = false;
+        let mut skipped = 0;
         for path in paths {
             if !path.exists() {
+                skipped += 1;
                 continue;
             }
             let ext = path
@@ -3982,20 +5050,140 @@ impl UiState {
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if ext == "pdf" {
-                self.open_pdf_path(&path);
-                opened_any = true;
-            } else if ext == "notebook" || ext == "cuaderno" {
-                self.open_notebook_path(&path);
-                opened_any = true;
+            match ext.as_str() {
+                "pdf" => {
+                    self.open_pdf_path(&path);
+                    opened_any = true;
+                }
+                "notebook" | "cuaderno" => {
+                    self.open_notebook_path(&path);
+                    opened_any = true;
+                }
+                "zip" => {
+                    let report = graphite_core::import_notebooks_from_paths(
+                        std::slice::from_ref(&path),
+                        self.library.as_ref(),
+                        self.selected_folder,
+                    );
+                    self.refresh_library();
+                    self.toast(format!(
+                        "{} {}",
+                        report.count,
+                        self.lang.tr("cuadernos importados", "notebooks imported")
+                    ));
+                }
+                _ => skipped += 1,
             }
+        }
+        if skipped > 0 {
+            self.toast(self.lang.tr(
+                "Algunos archivos no se pudieron abrir (solo PDF, .notebook y .zip)",
+                "Some files could not be opened (only PDF, .notebook and .zip)",
+            ));
         }
 
         // Si arrancamos abriendo un archivo externo, cerramos el "Cuaderno 1" vacío inicial
-        if opened_any && initial_blank_only && self.tabs.len() > 1 {
-            self.tabs.remove(0);
-            if let Screen::Notebook(idx) = self.screen {
+        if opened_any
+            && initial_blank_only
+            && self.tabs.len() > 1
+            && let Some(pos) = self.tabs.iter().position(|t| Some(t.key) == blank_key && t.is_pristine())
+        {
+            self.tabs.remove(pos);
+            if let Screen::Notebook(idx) = self.screen
+                && idx >= pos
+            {
                 self.screen = Screen::Notebook(idx.saturating_sub(1));
+            }
+        }
+    }
+
+    /// Archivos soltados sobre la ventana o enviados desde otra instancia.
+    pub fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> bool {
+        self.queue_open_paths(paths);
+        self.process_pending_opens();
+        true
+    }
+
+    /// Resultados de hilos de fondo (guardado, hash, índice del PDF, exportación).
+    pub fn on_wake(&mut self) -> bool {
+        self.poll_background()
+    }
+
+    /// Próximo momento en que la interfaz necesita despertarse (guardado diferido, cursor, avisos).
+    pub fn next_timer_ms(&self) -> Option<u32> {
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        let mut consider = |d: Duration| next = Some(next.map_or(d, |n| n.min(d)));
+        for tab in &self.tabs {
+            if let Some(due) = tab.autosave_due {
+                consider(due.saturating_duration_since(now));
+            }
+        }
+        if let Some(until) = self.status_until {
+            consider(until.saturating_duration_since(now));
+        }
+        if self.caret_blinking() {
+            let elapsed = self.caret_epoch.elapsed().as_millis() as u64;
+            consider(Duration::from_millis(CARET_BLINK_MS - elapsed % CARET_BLINK_MS));
+        }
+        next.map(|d| (d.as_millis() as u32).max(15))
+    }
+
+    pub fn on_timer(&mut self) -> bool {
+        let mut changed = false;
+        self.run_due_saves(false);
+        if self.status_until.is_some_and(|u| u <= Instant::now()) {
+            self.status_until = None;
+            self.status_hint = None;
+            changed = true;
+        }
+        if self.caret_blinking() {
+            changed = true;
+        }
+        changed | self.poll_background()
+    }
+
+    fn caret_blinking(&self) -> bool {
+        self.active_idx().is_some_and(|i| self.tabs[i].text_boxes.is_editing())
+            || self.text_focus.is_some()
+    }
+
+    fn caret_visible(&self) -> bool {
+        (self.caret_epoch.elapsed().as_millis() as u64 / CARET_BLINK_MS).is_multiple_of(2)
+    }
+
+    /// Cursor según lo que hay debajo del puntero.
+    pub fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        let Some(idx) = self.active_idx() else {
+            return if self.hit_test(x, y).is_some() { CursorKind::Hand } else { CursorKind::Arrow };
+        };
+        if self.is_over_ui(idx, x, y) {
+            if self.export_dialog.as_ref().is_some_and(|_| self.export_range_input_rect().contains(x, y))
+                || (self.sidebar_visible() && self.side_tab == SideTab::Search && self.sidebar_search_rect().contains(x, y))
+            {
+                return CursorKind::IBeam;
+            }
+            return if self.hit_test(x, y).is_some() { CursorKind::Hand } else { CursorKind::Arrow };
+        }
+        let Some((index, px, py)) = self.screen_to_page(idx, x, y) else { return CursorKind::Arrow };
+        let tab = &self.tabs[idx];
+        match self.active_tool {
+            Tool::Pen | Tool::Shapes | Tool::Eraser => CursorKind::Cross,
+            Tool::Text => CursorKind::IBeam,
+            Tool::Select => {
+                if let Some(sel) = &self.selection
+                    && Some(sel.page_id) == tab.page_id(index)
+                    && let Some((b, (hx, hy))) = self.selection_handle(tab, sel)
+                {
+                    let tol = 8.0 / self.screen_scale(tab).max(0.05);
+                    if (px - hx).hypot(py - hy) <= tol * 1.6 {
+                        return CursorKind::ResizeDiagonal;
+                    }
+                    if b.inflate(tol).contains(px, py) {
+                        return CursorKind::Move;
+                    }
+                }
+                CursorKind::Arrow
             }
         }
     }
@@ -4008,15 +5196,17 @@ impl UiState {
         let t = self.theme;
 
         // Ajustar al ancho automáticamente la primera vez que se muestra cualquier cuaderno o PDF
-        if let Screen::Notebook(idx) = self.screen
-            && let Some(tab) = self.tabs.get_mut(idx)
-            && tab.needs_fit_width
-        {
-            let page = tab.current_page;
-            tab.zoom = tab.layout.fit_width_zoom(page, w, h);
-            tab.scroll_x = 0.0;
-            tab.scroll_y = tab.layout.scroll_y_for_page(page, w, h, tab.zoom);
-            tab.needs_fit_width = false;
+        let doc_w = self.doc_w();
+        if let Some(idx) = self.active_idx() {
+            let tab = &mut self.tabs[idx];
+            tab.sync_layout();
+            if tab.needs_fit_width {
+                let page = tab.current_page;
+                tab.zoom = tab.layout.fit_width_zoom(page, doc_w, h);
+                tab.scroll_x = 0.0;
+                tab.scroll_y = tab.layout.scroll_y_for_page(page, doc_w, h, tab.zoom);
+                tab.needs_fit_width = false;
+            }
         }
 
         painter.clear(if self.presentation_mode {
@@ -4053,12 +5243,16 @@ impl UiState {
         if self.template_modal.open {
             self.template_modal.draw(painter, w, h, t);
         }
+        if self.export_dialog.is_some() {
+            self.draw_export_dialog(painter, w, h, t);
+        }
         if self.rename_dialog.is_some() {
             self.draw_rename_modal(painter, w, h, t);
         }
         if self.pending_close.is_some() {
             self.draw_close_confirm_modal(painter, w, h, t);
         }
+        self.draw_toast(painter, w, h, t);
     }
 
     fn draw_close_confirm_modal(&self, painter: &Painter, w: f32, h: f32, t: Theme) {
@@ -4474,80 +5668,83 @@ impl UiState {
         }
     }
 
+    /// Dibuja una página: fondo (PDF u hoja con su diseño), anotaciones, selección y lazo.
+    fn draw_page_content(
+        &self,
+        painter: &Painter,
+        tab: &NotebookTab,
+        info: &graphite_core::PageInfo,
+        rect: Rect,
+        view: Rect,
+        caret_on: bool,
+    ) {
+        let t = self.theme;
+        let (src_w, src_h) = (info.width.max(1.0), info.height.max(1.0));
+        match (info.source, &tab.pdf) {
+            (Some(src), Some(doc)) => painter.draw_pdf_page(doc.native(), src, rect),
+            _ => {
+                painter.fill_rounded_rect(rect, 6.0, paper_bg_color(tab.page_paper));
+                draw_page_template(painter, rect, src_w, src_h, info.template, tab.page_paper);
+            }
+        }
+        let rev = tab.current_rev;
+        tab.ink.draw_page(painter, info.id, rect, src_w, src_h, rev, view);
+        tab.shapes.draw_page(painter, info.id, rect, src_w, src_h, rev);
+        tab.text_boxes
+            .draw_page(painter, info.id, rect, src_w, src_h, t.accent, rev, caret_on);
+
+        let (sx, sy) = (rect.w / src_w, rect.h / src_h);
+        let to_screen = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
+
+        // Marco de la selección con su tirador de escala
+        if self.active_tool == Tool::Select
+            && let Some(sel) = &self.selection
+            && sel.page_id == info.id
+            && let Some((b, (hx, hy))) = self.selection_handle(tab, sel)
+        {
+            let r = Rect {
+                x: rect.x + b.x * sx - 4.0,
+                y: rect.y + b.y * sy - 4.0,
+                w: b.w * sx + 8.0,
+                h: b.h * sy + 8.0,
+            };
+            painter.fill_rect(r, t.accent.with_alpha(0.06));
+            painter.stroke_rect_styled(r, t.accent, 1.5, true);
+            let (hx, hy) = to_screen(hx, hy);
+            painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
+            painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+        }
+
+        // Lazo en curso
+        if let Some(SelectGesture::Lasso { page_id, points }) = &self.select_gesture
+            && *page_id == info.id
+            && points.len() > 1
+        {
+            let pts: Vec<(f32, f32)> = points.iter().map(|&(x, y)| to_screen(x, y)).collect();
+            if pts.len() > 2 {
+                painter.fill_polygon(&pts, t.accent.with_alpha(0.08));
+            }
+            painter.stroke_polyline(&pts, 1.5, t.accent, true, true);
+        }
+    }
+
     fn draw_notebook_view(&self, painter: &Painter, tab_idx: usize, w: f32, h: f32) {
         let t = self.theme;
         let tab = self.tabs.get(tab_idx);
 
         // 1. Scroll continuo unificado para PDFs y cuadernos en blanco
         if let Some(tab) = tab {
-            let (max_x, max_y) = tab.layout.max_scroll(w, h, tab.zoom);
-            let sx = tab.scroll_x.clamp(-max_x, max_x);
-            let sy = tab.scroll_y.clamp(0.0, max_y);
-
-            for visible in tab.layout.visible_pages(w, h, tab.zoom, sx, sy) {
-                let (src_w, src_h) = tab.layout.page_size(visible.index);
-                if let Some(doc) = &tab.pdf {
-                    painter.draw_pdf_page(doc.native(), visible.index, visible.rect);
-                } else {
-                    painter.fill_rounded_rect(visible.rect, 6.0, paper_bg_color(tab.page_paper));
-                    draw_page_template(
-                        painter,
-                        visible.rect,
-                        src_w,
-                        src_h,
-                        tab.page_template,
-                        tab.page_paper,
-                    );
-                }
-                let rev = tab.current_rev;
-                tab.ink
-                    .draw_page(painter, visible.index, visible.rect, src_w, src_h, rev);
-                tab.shapes
-                    .draw_page(painter, visible.index, visible.rect, src_w, src_h, rev);
-                tab.text_boxes.draw_page(
-                    painter,
-                    visible.index,
-                    visible.rect,
-                    src_w,
-                    src_h,
-                    t.accent,
-                    rev,
-                );
-                // Marco de selección persistente + tirador circular de redimensión en la esquina inferior derecha
-                if self.active_tool == Tool::Select
-                    && let Some((sel_page, sel_item)) = self.selected_item
-                    && sel_page == visible.index
-                {
-                    let sx = visible.rect.w / src_w;
-                    let sy = visible.rect.h / src_h;
-                    let bounds = match sel_item {
-                        SelectedItem::TextBox(i) => tab.text_boxes.bounds_of(i),
-                        SelectedItem::Shape(i) => tab.shapes.bounds_of(i),
-                    };
-                    if let Some(b) = bounds {
-                        let sel_r = Rect {
-                            x: visible.rect.x + b.x * sx - 3.0,
-                            y: visible.rect.y + b.y * sy - 3.0,
-                            w: b.w * sx + 6.0,
-                            h: b.h * sy + 6.0,
-                        };
-                        painter.stroke_rounded_rect(sel_r, 6.0, t.accent, 1.5);
-
-                        let (hx, hy) = match sel_item {
-                            SelectedItem::TextBox(_) => (sel_r.x + sel_r.w, sel_r.y + sel_r.h),
-                            SelectedItem::Shape(i) => tab
-                                .shapes
-                                .shapes
-                                .get(i)
-                                .filter(|s| matches!(s.kind, ShapeKind::Line | ShapeKind::Arrow))
-                                .map(|s| (visible.rect.x + s.x2 * sx, visible.rect.y + s.y2 * sy))
-                                .unwrap_or((sel_r.x + sel_r.w, sel_r.y + sel_r.h)),
-                        };
-                        painter.fill_circle(hx, hy, 6.0, Color::from_hex(0xFFFFFF));
-                        painter.stroke_circle(hx, hy, 6.0, t.accent, 2.0);
-                    }
-                }
+            let view = Rect { x: self.doc_x(), y: 0.0, w: self.doc_w(), h };
+            let caret_on = self.caret_visible();
+            painter.push_clip(view);
+            for visible in self.visible_pages(tab) {
+                let Some(info) = tab.page_info(visible.index) else { continue };
+                self.draw_page_content(painter, tab, &info, visible.rect, view, caret_on);
                 painter.stroke_rounded_rect(visible.rect, 2.0, t.border, 1.0);
+            }
+            painter.pop_clip();
+            if self.sidebar_visible() {
+                self.draw_sidebar(painter, tab);
             }
         }
 
@@ -4622,8 +5819,8 @@ impl UiState {
             0.0,
             t.separator,
         );
-        let can_undo = tab.is_some_and(|tb| tb.current_rev > 0);
-        let can_redo = tab.is_some_and(|tb| tb.current_rev < tb.max_rev);
+        let can_undo = tab.is_some_and(|tb| tb.can_undo());
+        let can_redo = tab.is_some_and(|tb| tb.can_redo());
 
         let ur = self.undo_btn_rect();
         if can_undo && self.hover == Some(HoverTarget::UndoBtn) {
@@ -4790,7 +5987,7 @@ impl UiState {
             let sep2_y = if panel_tool == Tool::Pen {
                 p.y + p.h - 152.0
             } else {
-                p.y + p.h - 50.0
+                p.y + p.h - 118.0
             };
             painter.fill_rounded_rect(
                 Rect { x: p.x + 11.0, y: sep2_y, w: p.w - 22.0, h: 1.0 },
@@ -4898,7 +6095,47 @@ impl UiState {
                 );
                 if fr_hover {
                     let st = if self.auto_shape_snap_enabled { "ON" } else { "OFF" };
-                    tooltip = Some((fr.y + fr.h * 0.5, format!("Auto-ajuste 1:1 / 45° ({st})")));
+                    tooltip = Some((
+                        fr.y + fr.h * 0.5,
+                        format!("{} ({st})", self.lang.tr("Auto-ajuste 1:1 / 45°", "Snap 1:1 / 45°")),
+                    ));
+                }
+
+                // Relleno translúcido de figuras cerradas
+                let mut fill_r = self.toggle_shape_fill_rect();
+                fill_r.x += slide_x;
+                let fill_hover = self.hover == Some(HoverTarget::ShapeFillToggle);
+                if self.shape_fill {
+                    painter.fill_rounded_rect(fill_r, 15.0, t.btn_active);
+                } else if fill_hover {
+                    painter.fill_rounded_rect(fill_r, 15.0, t.btn_hover);
+                }
+                let sq = Rect { x: fill_r.x + 9.0, y: fill_r.y + 7.0, w: 16.0, h: 16.0 };
+                let fg = if self.shape_fill { Color::from_hex(0xFFFFFF) } else { t.text_muted };
+                if self.shape_fill {
+                    painter.fill_rounded_rect(sq, 3.0, self.active_color().with_alpha(0.55));
+                }
+                painter.stroke_rounded_rect(sq, 3.0, fg, 1.5);
+                if fill_hover {
+                    let st = if self.shape_fill { "ON" } else { "OFF" };
+                    tooltip = Some((fill_r.y + fill_r.h * 0.5, format!("{} ({st})", self.lang.tr("Relleno", "Fill"))));
+                }
+
+                // Línea punteada
+                let mut dash_r = self.toggle_shape_dash_rect();
+                dash_r.x += slide_x;
+                let dash_hover = self.hover == Some(HoverTarget::ShapeDashToggle);
+                if self.shape_dashed {
+                    painter.fill_rounded_rect(dash_r, 15.0, t.btn_active);
+                } else if dash_hover {
+                    painter.fill_rounded_rect(dash_r, 15.0, t.btn_hover);
+                }
+                let fg = if self.shape_dashed { Color::from_hex(0xFFFFFF) } else { t.text_muted };
+                let cy = dash_r.y + dash_r.h * 0.5;
+                painter.draw_line_styled(dash_r.x + 7.0, cy, dash_r.x + dash_r.w - 7.0, cy, 2.0, fg, true);
+                if dash_hover {
+                    let st = if self.shape_dashed { "ON" } else { "OFF" };
+                    tooltip = Some((dash_r.y + dash_r.h * 0.5, format!("{} ({st})", self.lang.tr("Punteada", "Dashed"))));
                 }
             }
 
@@ -4911,6 +6148,67 @@ impl UiState {
                     w: tip_w,
                     h: 28.0,
                 };
+                draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
+                painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
+                painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
+                painter.draw_text(&text, tip_rect, 11.5, false, TextAlign::Center, t.text_primary);
+            }
+        }
+
+        // 3.5 Panel auxiliar: texto (negrita/tamaño), borrador (modo) o acciones de selección
+        if self.show_aux_panel() {
+            let p = self.aux_panel_rect();
+            draw_soft_shadow(painter, p, 24.0, t.is_dark);
+            painter.fill_rounded_rect(p, 24.0, t.pill_bg);
+            painter.stroke_rounded_rect(p, 24.0, t.border, 1.0);
+            let mut tooltip: Option<(f32, String)> = None;
+            let l = self.lang;
+            for (i, item) in self.aux_items().into_iter().enumerate() {
+                let r = self.aux_item_rect(i);
+                let active = match item {
+                    HoverTarget::TextBold => self.text_bold,
+                    HoverTarget::EraserMode(partial) => self.partial_eraser == partial,
+                    _ => false,
+                };
+                let hover = self.hover == Some(item);
+                if active {
+                    painter.fill_rounded_rect(r, 15.0, t.btn_active);
+                } else if hover {
+                    painter.fill_rounded_rect(r, 15.0, t.btn_hover);
+                }
+                let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+                let (glyph, tip) = match item {
+                    HoverTarget::TextBold => ("B", l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
+                    HoverTarget::TextSizeUp => ("A+", l.tr("Texto más grande", "Larger text")),
+                    HoverTarget::TextSizeDown => ("A−", l.tr("Texto más chico", "Smaller text")),
+                    HoverTarget::EraserMode(false) => ("◐", l.tr("Borrar trazos completos", "Erase whole strokes")),
+                    HoverTarget::EraserMode(true) => ("✂", l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)")),
+                    HoverTarget::Sel(SelAction::Copy) => ("⧉", l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
+                    HoverTarget::Sel(SelAction::Cut) => ("✂", l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
+                    HoverTarget::Sel(SelAction::Paste) => ("📋", l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
+                    HoverTarget::Sel(SelAction::Duplicate) => ("⊕", l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)")),
+                    HoverTarget::Sel(SelAction::Delete) => ("🗑", l.tr("Borrar (Supr)", "Delete (Del)")),
+                    _ => ("", ""),
+                };
+                painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg);
+                if hover {
+                    tooltip = Some((r.y + r.h * 0.5, tip.to_string()));
+                }
+            }
+            if self.active_tool == Tool::Text {
+                let r1 = self.aux_item_rect(1);
+                painter.draw_text(
+                    &format!("{:.0}", self.text_size),
+                    Rect { x: p.x, y: r1.y + r1.h + 1.0, w: p.w, h: 20.0 },
+                    10.5,
+                    true,
+                    TextAlign::Center,
+                    t.text_muted,
+                );
+            }
+            if let Some((ty, text)) = tooltip {
+                let tip_w = (text.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, 260.0);
+                let tip_rect = Rect { x: p.x + p.w + 10.0, y: ty - 14.0, w: tip_w, h: 28.0 };
                 draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
                 painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
                 painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
@@ -5020,26 +6318,43 @@ impl UiState {
             painter.fill_rounded_rect(nav, 19.0, t.pill_bg);
             painter.stroke_rounded_rect(nav, 19.0, t.border, 1.0);
 
+            let sb_r = self.nav_sidebar_rect();
+            if self.sidebar_open {
+                painter.fill_rounded_rect(sb_r, 14.0, t.btn_active);
+            } else if self.hover == Some(HoverTarget::SidebarToggle) {
+                painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
+            }
+            painter.draw_text(
+                "☰",
+                sb_r,
+                13.0,
+                false,
+                TextAlign::Center,
+                if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
+            );
+
             let prev_r = self.nav_prev_rect();
             if self.hover == Some(HoverTarget::PrevPage) {
                 painter.fill_rounded_rect(prev_r, 14.0, t.btn_hover);
             }
             painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, t.text_primary);
 
-            let page_label = format!("{} / {}", tab.current_page + 1, tab.layout.page_count());
-            painter.draw_text(
-                &page_label,
-                Rect {
-                    x: nav.x + 38.0,
-                    y: nav.y,
-                    w: 92.0,
-                    h: nav.h,
-                },
-                12.5,
-                true,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            // Indicador de página editable (clic o Ctrl+G)
+            let pl_r = self.nav_page_label_rect();
+            let editing_goto = self.text_focus == Some(TextFocus::GoToPage);
+            if editing_goto {
+                painter.fill_rounded_rect(pl_r, 8.0, t.card_bg);
+                painter.stroke_rounded_rect(pl_r, 8.0, t.accent, 1.5);
+            } else if self.hover == Some(HoverTarget::PageLabel) {
+                painter.fill_rounded_rect(pl_r, 8.0, t.btn_hover);
+            }
+            let page_label = if editing_goto {
+                let caret = if self.caret_visible() { "|" } else { " " };
+                format!("{}{caret} / {}", self.goto_text, tab.page_count())
+            } else {
+                format!("{} / {}", tab.current_page + 1, tab.page_count())
+            };
+            painter.draw_text(&page_label, pl_r, 12.5, true, TextAlign::Center, t.text_primary);
 
             let next_r = self.nav_next_rect();
             if self.hover == Some(HoverTarget::NextPage) {
@@ -5048,7 +6363,7 @@ impl UiState {
             painter.draw_text("▶", next_r, 11.0, false, TextAlign::Center, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 168.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 204.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );
@@ -5063,7 +6378,7 @@ impl UiState {
             painter.draw_text(
                 &zoom_label,
                 Rect {
-                    x: nav.x + 206.0,
+                    x: nav.x + 242.0,
                     y: nav.y,
                     w: 54.0,
                     h: nav.h,
@@ -5081,7 +6396,7 @@ impl UiState {
             painter.draw_text("+", zin_r, 14.0, true, TextAlign::Center, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 295.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 331.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );
@@ -5120,29 +6435,11 @@ impl UiState {
             return;
         };
         let t = self.theme;
-        let (page, src_w, src_h) = self.presentation_page_rect(tab);
-
-        if let Some(doc) = &tab.pdf {
-            painter.draw_pdf_page(doc.native(), tab.current_page, page);
-        } else {
-            painter.fill_rounded_rect(page, 6.0, paper_bg_color(tab.page_paper));
-            draw_page_template(
-                painter,
-                page,
-                src_w,
-                src_h,
-                tab.page_template,
-                tab.page_paper,
-            );
+        let (page, _, _) = self.presentation_page_rect(tab);
+        if let Some(info) = tab.page_info(tab.current_page) {
+            let view = Rect { x: 0.0, y: 0.0, w: self.last_width, h: self.last_height };
+            self.draw_page_content(painter, tab, &info, page, view, false);
         }
-
-        let rev = tab.current_rev;
-        tab.ink
-            .draw_page(painter, tab.current_page, page, src_w, src_h, rev);
-        tab.shapes
-            .draw_page(painter, tab.current_page, page, src_w, src_h, rev);
-        tab.text_boxes
-            .draw_page(painter, tab.current_page, page, src_w, src_h, t.accent, rev);
 
         // Barra discreta inferior de presentación
         let bar = self.present_bar_rect();
@@ -5156,7 +6453,7 @@ impl UiState {
         }
         painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
 
-        let label = format!("{} / {}", tab.current_page + 1, tab.layout.page_count());
+        let label = format!("{} / {}", tab.current_page + 1, tab.page_count());
         painter.draw_text(
             &label,
             Rect { x: bar.x + 38.0, y: bar.y, w: 68.0, h: bar.h },
@@ -5179,7 +6476,14 @@ impl UiState {
         } else if self.hover == Some(HoverTarget::PresentPenToggle) {
             painter.fill_rounded_rect(pen_r, 14.0, Color::from_hex(0x323240));
         }
-        painter.draw_text("Lápiz", pen_r, 11.5, pen_on, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        painter.draw_text(
+            self.lang.tr("Lápiz", "Pen"),
+            pen_r,
+            11.5,
+            pen_on,
+            TextAlign::Center,
+            Color::from_hex(0xF4F4F5),
+        );
 
         let eraser_r = self.present_eraser_rect();
         let eraser_on = self.active_tool == Tool::Eraser;
@@ -5189,7 +6493,7 @@ impl UiState {
             painter.fill_rounded_rect(eraser_r, 14.0, Color::from_hex(0x323240));
         }
         painter.draw_text(
-            "Borrador",
+            self.lang.tr("Borrador", "Eraser"),
             eraser_r,
             11.5,
             eraser_on,
@@ -5201,7 +6505,296 @@ impl UiState {
         if self.hover == Some(HoverTarget::PresentExit) {
             painter.fill_rounded_rect(exit_r, 14.0, Color::from_hex(0xEF4444));
         }
-        painter.draw_text("Salir", exit_r, 11.5, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        painter.draw_text(
+            self.lang.tr("Salir", "Exit"),
+            exit_r,
+            11.5,
+            false,
+            TextAlign::Center,
+            Color::from_hex(0xF4F4F5),
+        );
+    }
+
+    /// Panel lateral: miniaturas con gestión de páginas, índice del PDF y búsqueda.
+    fn draw_sidebar(&self, painter: &Painter, tab: &NotebookTab) {
+        let t = self.theme;
+        let l = self.lang;
+        let sr = self.sidebar_rect();
+        painter.fill_rect(sr, t.strip_bg);
+        painter.fill_rect(Rect { x: sr.x + sr.w - 1.0, y: sr.y, w: 1.0, h: sr.h }, t.border);
+
+        let labels = [
+            (SideTab::Pages, l.tr("Páginas", "Pages")),
+            (SideTab::Outline, l.tr("Índice", "Outline")),
+            (SideTab::Search, l.tr("Buscar", "Search")),
+        ];
+        for (i, (st, label)) in labels.into_iter().enumerate() {
+            let r = self.sidebar_tab_rect(i);
+            let active = self.side_tab == st;
+            if active {
+                painter.fill_rounded_rect(r, 8.0, t.btn_active);
+            } else if self.hover == Some(HoverTarget::SidebarTab(st)) {
+                painter.fill_rounded_rect(r, 8.0, t.btn_hover);
+            }
+            let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+            painter.draw_text(label, r, 11.5, active, TextAlign::Center, fg);
+        }
+
+        if self.side_tab == SideTab::Search {
+            let br = self.sidebar_search_rect();
+            let focused = self.text_focus == Some(TextFocus::Search);
+            painter.fill_rounded_rect(br, 8.0, t.card_bg);
+            painter.stroke_rounded_rect(br, 8.0, if focused { t.accent } else { t.border }, if focused { 1.5 } else { 1.0 });
+            let caret = if focused && self.caret_visible() { "|" } else { "" };
+            let (txt, fg) = if self.search_query.is_empty() && !focused {
+                (l.tr("Buscar en el PDF (Ctrl+F)", "Search the PDF (Ctrl+F)").to_string(), t.text_muted)
+            } else {
+                (format!("{}{caret}", self.search_query), t.text_primary)
+            };
+            painter.draw_text(
+                &truncate_ellipsis(&txt, 30),
+                Rect { x: br.x + 10.0, y: br.y, w: br.w - 64.0, h: br.h },
+                12.0,
+                false,
+                TextAlign::Left,
+                fg,
+            );
+            if !self.search_hits.is_empty() {
+                painter.draw_text(
+                    &format!("{}/{}", self.search_index + 1, self.search_hits.len()),
+                    Rect { x: br.x + br.w - 58.0, y: br.y, w: 52.0, h: br.h },
+                    10.5,
+                    false,
+                    TextAlign::Center,
+                    t.text_muted,
+                );
+            }
+        }
+
+        let list = self.sidebar_list_rect();
+        painter.push_clip(list);
+        match self.side_tab {
+            SideTab::Pages => {
+                let first = (self.sidebar_scroll / Self::THUMB_ROW_H).floor().max(0.0) as u32;
+                let last = ((self.sidebar_scroll + list.h) / Self::THUMB_ROW_H).ceil() as u32;
+                let mut renders_left = 4;
+                for i in first..last.min(tab.page_count()) {
+                    let Some(info) = tab.page_info(i) else { continue };
+                    let r = self.sidebar_thumb_rect(tab, i);
+                    let current = i == tab.current_page;
+                    let hover = self.hover == Some(HoverTarget::SidebarThumb(i));
+                    let frame = r.inflate(4.0);
+                    if current {
+                        painter.fill_rounded_rect(frame, 6.0, t.accent.with_alpha(0.18));
+                    } else if hover {
+                        painter.fill_rounded_rect(frame, 6.0, t.btn_hover);
+                    }
+                    // Fondo de la miniatura (miniatura del PDF en caché; si no, hoja con su diseño)
+                    let drew_pdf = match (info.source, &tab.pdf) {
+                        (Some(src), Some(doc)) if renders_left > 0 => {
+                            renders_left -= 1;
+                            painter.draw_pdf_thumbnail(doc.native(), src, r)
+                        }
+                        _ => false,
+                    };
+                    if !drew_pdf {
+                        let bg = if info.source.is_some() { Color::from_hex(0xFFFFFF) } else { paper_bg_color(tab.page_paper) };
+                        painter.fill_rect(r, bg);
+                        if info.source.is_none() {
+                            draw_page_template(painter, r, info.width, info.height, info.template, tab.page_paper);
+                        }
+                    }
+                    let rev = tab.current_rev;
+                    tab.ink.draw_page(painter, info.id, r, info.width, info.height, rev, list);
+                    tab.shapes.draw_page(painter, info.id, r, info.width, info.height, rev);
+                    painter.stroke_rect_styled(r, if current { t.accent } else { t.border }, if current { 2.0 } else { 1.0 }, false);
+                    painter.draw_text(
+                        &(i + 1).to_string(),
+                        Rect { x: 0.0, y: r.y + r.h + 4.0, w: SIDEBAR_W, h: 18.0 },
+                        10.5,
+                        current,
+                        TextAlign::Center,
+                        if current { t.accent } else { t.text_muted },
+                    );
+                }
+            }
+            SideTab::Outline => match &tab.pdf_info {
+                Some(info) if !info.outline.is_empty() => {
+                    for (i, item) in info.outline.iter().enumerate() {
+                        let r = self.sidebar_row_rect(i, Self::LIST_ROW_H);
+                        if r.y + r.h < list.y || r.y > list.y + list.h {
+                            continue;
+                        }
+                        if self.hover == Some(HoverTarget::SidebarOutline(i)) {
+                            painter.fill_rounded_rect(r, 6.0, t.btn_hover);
+                        }
+                        let indent = (item.level.min(5) as f32) * 12.0;
+                        painter.draw_text(
+                            &truncate_ellipsis(&item.title, 30 - item.level.min(5) as usize * 2),
+                            Rect { x: r.x + 6.0 + indent, y: r.y, w: r.w - 44.0 - indent, h: r.h },
+                            11.5,
+                            item.level == 0,
+                            TextAlign::Left,
+                            t.text_primary,
+                        );
+                        painter.draw_text(
+                            &(item.page + 1).to_string(),
+                            Rect { x: r.x + r.w - 38.0, y: r.y, w: 34.0, h: r.h },
+                            10.5,
+                            false,
+                            TextAlign::Center,
+                            t.text_muted,
+                        );
+                    }
+                }
+                _ => {
+                    let msg = if tab.pdf.is_none() {
+                        l.tr("Los cuadernos no tienen índice.", "Notebooks have no outline.")
+                    } else if tab.pdf_info.is_none() {
+                        l.tr("Leyendo el índice…", "Reading the outline…")
+                    } else {
+                        l.tr("Este PDF no tiene índice.", "This PDF has no outline.")
+                    };
+                    painter.draw_text(msg, Rect { x: 12.0, y: list.y + 8.0, w: SIDEBAR_W - 24.0, h: 24.0 }, 11.5, false, TextAlign::Left, t.text_muted);
+                }
+            },
+            SideTab::Search => {
+                if tab.pdf.is_none() {
+                    painter.draw_text(
+                        l.tr("La búsqueda funciona en el texto de los PDFs.", "Search works on PDF text."),
+                        Rect { x: 12.0, y: list.y + 8.0, w: SIDEBAR_W - 24.0, h: 24.0 },
+                        11.0,
+                        false,
+                        TextAlign::Left,
+                        t.text_muted,
+                    );
+                }
+                for (i, hit) in self.search_hits.iter().enumerate() {
+                    let r = self.sidebar_row_rect(i, Self::HIT_ROW_H);
+                    if r.y + r.h < list.y || r.y > list.y + list.h {
+                        continue;
+                    }
+                    let active = i == self.search_index;
+                    if active {
+                        painter.fill_rounded_rect(r, 6.0, t.accent.with_alpha(0.18));
+                    } else if self.hover == Some(HoverTarget::SidebarSearchHit(i)) {
+                        painter.fill_rounded_rect(r, 6.0, t.btn_hover);
+                    }
+                    painter.draw_text(
+                        &format!("{} {}", l.tr("Página", "Page"), hit.page + 1),
+                        Rect { x: r.x + 8.0, y: r.y + 2.0, w: r.w - 16.0, h: 18.0 },
+                        10.5,
+                        true,
+                        TextAlign::Left,
+                        t.accent,
+                    );
+                    painter.draw_text_block(&hit.snippet, r.x + 8.0, r.y + 20.0, r.w - 16.0, 10.5, false, t.text_primary);
+                }
+            }
+        }
+        painter.pop_clip();
+
+        // Acciones sobre la página actual
+        if self.side_tab == SideTab::Pages {
+            let labels: [(&str, &str); 6] = [
+                ("+ Hoja", "+ Page"),
+                ("Duplicar", "Duplicate"),
+                ("Borrar", "Delete"),
+                ("▲ Subir", "▲ Up"),
+                ("▼ Bajar", "▼ Down"),
+                ("Diseño", "Design"),
+            ];
+            for (i, (a, (es, en))) in Self::PAGE_ACTIONS.iter().zip(labels).enumerate() {
+                let r = self.page_action_rect(i);
+                let hover = self.hover == Some(HoverTarget::PageAct(*a));
+                painter.fill_rounded_rect(r, 7.0, if hover { t.btn_hover } else { t.card_bg });
+                painter.stroke_rounded_rect(r, 7.0, t.border, 1.0);
+                painter.draw_text(l.tr(es, en), r, 11.0, false, TextAlign::Center, t.text_primary);
+            }
+        }
+    }
+
+    fn draw_export_dialog(&self, painter: &Painter, w: f32, h: f32, t: Theme) {
+        let Some(dlg) = &self.export_dialog else { return };
+        let l = self.lang;
+        painter.fill_rect(Rect { x: 0.0, y: 0.0, w, h }, Color::from_hex_alpha(0x000000, 0.35));
+        let m = self.export_dialog_rect();
+        draw_soft_shadow(painter, m, 14.0, t.is_dark);
+        painter.fill_rounded_rect(m, 14.0, t.pill_bg);
+        painter.stroke_rounded_rect(m, 14.0, t.border, 1.0);
+        painter.draw_text(
+            l.tr("Exportar a PDF", "Export to PDF"),
+            Rect { x: m.x + 20.0, y: m.y + 14.0, w: m.w - 40.0, h: 28.0 },
+            15.0,
+            true,
+            TextAlign::Left,
+            t.text_primary,
+        );
+        let count = self.active_idx().map(|i| self.tabs[i].page_count()).unwrap_or(0);
+        let options = [
+            (ExportRange::All, format!("{} ({count})", l.tr("Todas las páginas", "All pages"))),
+            (ExportRange::Current, l.tr("Página actual", "Current page").to_string()),
+            (ExportRange::Custom, l.tr("Páginas:", "Pages:").to_string()),
+        ];
+        for (i, (range, label)) in options.iter().enumerate() {
+            let r = self.export_option_rect(i);
+            let on = dlg.range == *range;
+            painter.stroke_circle(r.x + 10.0, r.y + r.h * 0.5, 7.0, if on { t.accent } else { t.border }, 1.5);
+            if on {
+                painter.fill_circle(r.x + 10.0, r.y + r.h * 0.5, 4.0, t.accent);
+            }
+            painter.draw_text(label, Rect { x: r.x + 26.0, y: r.y, w: 220.0, h: r.h }, 12.5, false, TextAlign::Left, t.text_primary);
+        }
+        let ir = self.export_range_input_rect();
+        let focused = self.text_focus == Some(TextFocus::ExportRange);
+        painter.fill_rounded_rect(ir, 6.0, t.card_bg);
+        painter.stroke_rounded_rect(ir, 6.0, if focused { t.accent } else { t.border }, 1.0);
+        let caret = if focused && self.caret_visible() { "|" } else { "" };
+        let (txt, fg) = if dlg.custom.is_empty() && !focused {
+            ("1-3, 5".to_string(), t.text_muted)
+        } else {
+            (format!("{}{caret}", dlg.custom), t.text_primary)
+        };
+        painter.draw_text(&txt, Rect { x: ir.x + 8.0, y: ir.y, w: ir.w - 12.0, h: ir.h }, 12.0, false, TextAlign::Left, fg);
+
+        let pr = self.export_print_rect();
+        let cb = Rect { x: pr.x + 3.0, y: pr.y + 7.0, w: 16.0, h: 16.0 };
+        painter.stroke_rounded_rect(cb, 4.0, if dlg.print_friendly { t.accent } else { t.border }, 1.5);
+        if dlg.print_friendly {
+            painter.fill_rounded_rect(cb.inflate(-3.0), 2.0, t.accent);
+        }
+        painter.draw_text(
+            l.tr("Modo impresión (hoja blanca, tinta clara en negro)", "Print mode (white paper, light ink as black)"),
+            Rect { x: pr.x + 26.0, y: pr.y, w: pr.w - 26.0, h: pr.h },
+            12.0,
+            false,
+            TextAlign::Left,
+            t.text_primary,
+        );
+
+        let cr = self.export_cancel_rect();
+        painter.fill_rounded_rect(cr, 8.0, t.card_bg);
+        painter.stroke_rounded_rect(cr, 8.0, t.border, 1.0);
+        painter.draw_text(l.tr("Cancelar", "Cancel"), cr, 12.0, false, TextAlign::Center, t.text_primary);
+        let or = self.export_ok_rect();
+        painter.fill_rounded_rect(or, 8.0, t.btn_active);
+        painter.draw_text(l.tr("Exportar", "Export"), or, 12.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+    }
+
+    /// Aviso flotante (guardado, errores, exportación...) visible en cualquier pantalla.
+    fn draw_toast(&self, painter: &Painter, w: f32, h: f32, t: Theme) {
+        let Some(hint) = &self.status_hint else { return };
+        if self.status_until.is_none() {
+            return;
+        }
+        let text = truncate_ellipsis(hint, 110);
+        let tw = (text.chars().count() as f32 * 6.9 + 36.0).clamp(160.0, (w - 40.0).max(160.0));
+        let bottom = if matches!(self.screen, Screen::Notebook(_)) && !self.presentation_mode { 108.0 } else { 64.0 };
+        let r = Rect { x: (w - tw) * 0.5, y: (h - bottom).max(60.0), w: tw, h: 34.0 };
+        draw_soft_shadow(painter, r, 17.0, t.is_dark);
+        painter.fill_rounded_rect(r, 17.0, t.pill_bg);
+        painter.stroke_rounded_rect(r, 17.0, t.accent, 1.0);
+        painter.draw_text(&text, r, 12.0, false, TextAlign::Center, t.text_primary);
     }
 
     fn draw_home_view(&self, painter: &Painter, _w: f32) {
@@ -5534,6 +7127,8 @@ impl UiState {
             painter.draw_text("← Volver", back_r, 11.5, false, TextAlign::Center, t.text_primary);
 
             let subs = self.direct_subfolders();
+            // La columna se desplaza con la rueda dentro de la carpeta
+            painter.push_clip(Rect { x: rx - 4.0, y: 288.0, w: 504.0, h: (self.last_height - 288.0).max(10.0) });
             for (slot, sub) in subs.iter().enumerate() {
                 let sr = self.home_subfolder_card(slot);
                 let sub_hover = matches!(
@@ -5615,7 +7210,7 @@ impl UiState {
                 );
             }
 
-            for (i, entry) in self.recents.iter().take(6).enumerate() {
+            for (i, entry) in self.recents.iter().enumerate() {
                 let r = self.home_recent_card(i);
                 let row_hover = self.hover == Some(HoverTarget::HomeRecentCard(i))
                     || self.hover == Some(HoverTarget::HomeRecentRename(i));
@@ -5648,9 +7243,13 @@ impl UiState {
                 );
             }
 
+            painter.pop_clip();
             if subs.is_empty() && visible_tabs.is_empty() && self.recents.is_empty() {
                 painter.draw_text(
-                    "Esta carpeta está vacía. Creá un cuaderno o arrastrá archivos acá.",
+                    l.tr(
+                        "Esta carpeta está vacía. Creá un cuaderno o arrastrá archivos acá.",
+                        "This folder is empty. Create a notebook or drop files here.",
+                    ),
                     Rect { x: rx, y: 298.0, w: 492.0, h: 28.0 },
                     12.5,
                     false,
@@ -5671,7 +7270,7 @@ impl UiState {
 
             if visible_tabs.is_empty() {
                 painter.draw_text(
-                    "No hay pestañas abiertas.",
+                    l.tr("No hay pestañas abiertas.", "No open tabs."),
                     Rect { x: rx, y: 292.0, w: 492.0, h: 32.0 },
                     12.5,
                     false,
@@ -5724,7 +7323,10 @@ impl UiState {
 
             if self.recents.is_empty() {
                 painter.draw_text(
-                    "Los PDFs y .notebook que abras o guardes aparecerán acá.",
+                    l.tr(
+                        "Los PDFs y .notebook que abras o guardes aparecerán acá.",
+                        "PDFs and notebooks you open or save will appear here.",
+                    ),
                     Rect { x: rx, y: rec_y, w: 492.0, h: 28.0 },
                     12.5,
                     false,
@@ -5732,7 +7334,7 @@ impl UiState {
                     t.text_muted,
                 );
             } else {
-                for (i, entry) in self.recents.iter().take(6).enumerate() {
+                for (i, entry) in self.recents.iter().take(HOME_RECENTS_ROOT).enumerate() {
                     let r = self.home_recent_card(i);
                     let row_hover = self.hover == Some(HoverTarget::HomeRecentCard(i))
                         || self.hover == Some(HoverTarget::HomeRecentRename(i));
@@ -5765,25 +7367,6 @@ impl UiState {
                     );
                 }
             }
-        }
-
-        if let Some(hint) = &self.status_hint {
-            let left_bottom = nf_r.y + nf_r.h;
-            let right_bottom = rec_y + (self.recents.len().min(6).max(1) as f32) * 44.0;
-            let hint_y = left_bottom.max(right_bottom) + 18.0;
-            painter.draw_text(
-                hint,
-                Rect {
-                    x: ox,
-                    y: hint_y,
-                    w: 700.0,
-                    h: 24.0,
-                },
-                12.5,
-                false,
-                TextAlign::Left,
-                t.accent,
-            );
         }
 
         // Tarjeta fantasma flotante mientras arrastrás un cuaderno o PDF hacia una carpeta
@@ -5840,44 +7423,17 @@ fn draw_page_template(
     if template == PageTemplate::Blank || src_w <= 0.0 || src_h <= 0.0 {
         return;
     }
-
     let sx = rect.w / src_w;
     let sy = rect.h / src_h;
     let line_col = paper_line_color(paper);
-
-    match template {
-        PageTemplate::Blank => {}
-        PageTemplate::Ruled => {
-            let margin_x = 24.0 * sx;
-            let mut py = 64.0;
-            while py <= src_h - 32.0 {
-                let y = rect.y + py * sy;
-                painter.draw_line_round(
-                    rect.x + margin_x,
-                    y,
-                    rect.x + rect.w - margin_x,
-                    y,
-                    1.0,
-                    line_col,
-                );
-                py += 28.0;
-            }
-        }
-        PageTemplate::Grid => {
-            let step = 24.0;
-            let mut px = step;
-            while px <= src_w - step * 0.5 {
-                let x = rect.x + px * sx;
-                painter.draw_line_round(x, rect.y + 8.0, x, rect.y + rect.h - 8.0, 1.0, line_col);
-                px += step;
-            }
-            let mut py = step;
-            while py <= src_h - step * 0.5 {
-                let y = rect.y + py * sy;
-                painter.draw_line_round(rect.x + 8.0, y, rect.x + rect.w - 8.0, y, 1.0, line_col);
-                py += step;
-            }
-        }
+    // Misma geometría que en el PDF exportado
+    let g = template.geometry(src_w, src_h);
+    let width = (sx.min(sy)).clamp(0.4, 1.0);
+    for ((x1, y1), (x2, y2)) in g.lines {
+        painter.draw_line_round(rect.x + x1 * sx, rect.y + y1 * sy, rect.x + x2 * sx, rect.y + y2 * sy, width, line_col);
+    }
+    let dot_r = (1.1 * sx.min(sy)).clamp(0.5, 2.2);
+    for (x, y) in g.dots {
+        painter.fill_circle(rect.x + x * sx, rect.y + y * sy, dot_r, line_col);
     }
 }
-
