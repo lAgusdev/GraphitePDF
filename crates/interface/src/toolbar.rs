@@ -24,7 +24,7 @@ use crate::{
         draw_export_icon, draw_home_icon, draw_import_icon, draw_page_design_icon,
         draw_pen_style_icon, draw_redo_icon, draw_scribble_icon, draw_shape_icon,
         draw_snap_shape_icon, draw_soft_shadow, draw_straighten_icon, draw_theme_icon,
-        draw_tool_icon, draw_undo_icon,
+        draw_tool_icon, draw_undo_icon, draw_icon, draw_icon_sized, Icon,
     },
     notebook::{ClipboardContent, NotebookTab, Selection},
     template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_line_color},
@@ -5152,6 +5152,23 @@ impl UiState {
         (self.caret_epoch.elapsed().as_millis() as u64 / CARET_BLINK_MS).is_multiple_of(2)
     }
 
+    /// Estilo del rastro de tinta delegada mientras se dibuja con lápiz o pluma.
+    /// El resaltador queda afuera: sus círculos translúcidos superpuestos no coincidirían con el trazo.
+    pub fn ink_trail_style(&self) -> Option<platform::InkTrailStyle> {
+        let tab = &self.tabs[self.active_idx()?];
+        let stroke = tab.ink.active_stroke.as_ref()?;
+        if stroke.style == PenStyle::Highlighter {
+            return None;
+        }
+        let half = stroke.base_width * stroke.style.width_multiplier() * 0.5 * self.screen_scale(tab);
+        Some(platform::InkTrailStyle {
+            color: stroke.color_hex,
+            alpha: stroke.style.alpha(),
+            radius_min: half * stroke.style.pressure_factor(0.0),
+            radius_max: half * stroke.style.pressure_factor(1.0),
+        })
+    }
+
     /// Cursor según lo que hay debajo del puntero.
     pub fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
         let Some(idx) = self.active_idx() else {
@@ -5465,12 +5482,11 @@ impl UiState {
             if can_left && self.hover == Some(HoverTarget::TabScrollLeft) {
                 painter.fill_rounded_rect(lr, 7.0, t.btn_hover);
             }
-            painter.draw_text(
-                "‹",
+            draw_icon_sized(
+                painter,
+                Icon::ChevronLeft,
                 lr,
                 16.0,
-                can_left,
-                TextAlign::Center,
                 if can_left { t.text_primary } else { t.separator },
             );
         }
@@ -5513,7 +5529,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::TabClose(i)) {
                 painter.fill_rounded_rect(cr, 5.0, t.btn_hover);
             }
-            painter.draw_text("×", cr, 14.0, false, TextAlign::Center, t.text_muted);
+            draw_icon_sized(painter, Icon::Close, cr, 17.0, t.text_muted);
         }
 
         if overflows {
@@ -5522,12 +5538,11 @@ impl UiState {
             if can_right && self.hover == Some(HoverTarget::TabScrollRight) {
                 painter.fill_rounded_rect(rr, 7.0, t.btn_hover);
             }
-            painter.draw_text(
-                "›",
+            draw_icon_sized(
+                painter,
+                Icon::ChevronRight,
                 rr,
                 16.0,
-                can_right,
-                TextAlign::Center,
                 if can_right { t.text_primary } else { t.separator },
             );
         }
@@ -5537,7 +5552,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::NewTabBtn) {
             painter.fill_rounded_rect(nr, 7.0, t.btn_hover);
         }
-        painter.draw_text("+", nr, 16.0, false, TextAlign::Center, t.text_muted);
+        draw_icon_sized(painter, Icon::Plus, nr, 18.0, t.text_muted);
 
         // 3.3 Botón "Exportar PDF" únicamente en cuadernos propios (no cuando ya estamos viendo un PDF)
         if self.show_export_pdf_btn() {
@@ -5942,7 +5957,7 @@ impl UiState {
 
             let inc_hover = self.hover == Some(HoverTarget::WidthInc);
             painter.fill_rounded_rect(inc_r, 8.0, if inc_hover { t.btn_hover } else { t.strip_bg });
-            painter.draw_text("+", inc_r, 12.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Plus, inc_r, 14.0, t.text_primary);
             if inc_hover {
                 tooltip = Some((inc_r.y + inc_r.h * 0.5, "Subir grosor".to_string()));
             }
@@ -5959,7 +5974,7 @@ impl UiState {
 
             let dec_hover = self.hover == Some(HoverTarget::WidthDec);
             painter.fill_rounded_rect(dec_r, 8.0, if dec_hover { t.btn_hover } else { t.strip_bg });
-            painter.draw_text("−", dec_r, 12.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Minus, dec_r, 14.0, t.text_primary);
             if dec_hover {
                 tooltip = Some((dec_r.y + dec_r.h * 0.5, "Bajar grosor".to_string()));
             }
@@ -5971,12 +5986,11 @@ impl UiState {
                 if save_hover { t.btn_active } else { t.strip_bg },
             );
             painter.stroke_rounded_rect(save_r, 9.0, t.border, 1.0);
-            painter.draw_text(
-                "★",
+            draw_icon_sized(
+                painter,
+                Icon::Star,
                 save_r,
-                10.5,
-                false,
-                TextAlign::Center,
+                15.0,
                 if save_hover { Color::from_hex(0xFFFFFF) } else { t.text_muted },
             );
             if save_hover {
@@ -6043,12 +6057,10 @@ impl UiState {
                 } else if st_hover {
                     painter.fill_rounded_rect(st_r, 15.0, t.btn_hover);
                 }
-                painter.draw_text(
-                    "~",
+                draw_icon(
+                    painter,
+                    Icon::Stabilizer,
                     st_r,
-                    16.0,
-                    true,
-                    TextAlign::Center,
                     if self.stabilizer_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
                 );
                 if st_hover {
@@ -6069,7 +6081,7 @@ impl UiState {
                 if ocr_hover {
                     painter.fill_rounded_rect(ocr_r, 15.0, t.btn_hover);
                 }
-                painter.draw_text("Aa", ocr_r, 12.0, true, TextAlign::Center, t.text_primary);
+                draw_icon(painter, Icon::InkToText, ocr_r, t.text_primary);
                 if ocr_hover {
                     tooltip = Some((
                         ocr_r.y + ocr_r.h * 0.5,
@@ -6110,12 +6122,8 @@ impl UiState {
                 } else if fill_hover {
                     painter.fill_rounded_rect(fill_r, 15.0, t.btn_hover);
                 }
-                let sq = Rect { x: fill_r.x + 9.0, y: fill_r.y + 7.0, w: 16.0, h: 16.0 };
                 let fg = if self.shape_fill { Color::from_hex(0xFFFFFF) } else { t.text_muted };
-                if self.shape_fill {
-                    painter.fill_rounded_rect(sq, 3.0, self.active_color().with_alpha(0.55));
-                }
-                painter.stroke_rounded_rect(sq, 3.0, fg, 1.5);
+                draw_icon(painter, Icon::ShapeFill, fill_r, fg);
                 if fill_hover {
                     let st = if self.shape_fill { "ON" } else { "OFF" };
                     tooltip = Some((fill_r.y + fill_r.h * 0.5, format!("{} ({st})", self.lang.tr("Relleno", "Fill"))));
@@ -6131,8 +6139,7 @@ impl UiState {
                     painter.fill_rounded_rect(dash_r, 15.0, t.btn_hover);
                 }
                 let fg = if self.shape_dashed { Color::from_hex(0xFFFFFF) } else { t.text_muted };
-                let cy = dash_r.y + dash_r.h * 0.5;
-                painter.draw_line_styled(dash_r.x + 7.0, cy, dash_r.x + dash_r.w - 7.0, cy, 2.0, fg, true);
+                draw_icon(painter, Icon::ShapeDash, dash_r, fg);
                 if dash_hover {
                     let st = if self.shape_dashed { "ON" } else { "OFF" };
                     tooltip = Some((dash_r.y + dash_r.h * 0.5, format!("{} ({st})", self.lang.tr("Punteada", "Dashed"))));
@@ -6177,20 +6184,31 @@ impl UiState {
                     painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                 }
                 let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
-                let (glyph, tip) = match item {
-                    HoverTarget::TextBold => ("B", l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
-                    HoverTarget::TextSizeUp => ("A+", l.tr("Texto más grande", "Larger text")),
-                    HoverTarget::TextSizeDown => ("A−", l.tr("Texto más chico", "Smaller text")),
-                    HoverTarget::EraserMode(false) => ("◐", l.tr("Borrar trazos completos", "Erase whole strokes")),
-                    HoverTarget::EraserMode(true) => ("✂", l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)")),
-                    HoverTarget::Sel(SelAction::Copy) => ("⧉", l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
-                    HoverTarget::Sel(SelAction::Cut) => ("✂", l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
-                    HoverTarget::Sel(SelAction::Paste) => ("📋", l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
-                    HoverTarget::Sel(SelAction::Duplicate) => ("⊕", l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)")),
-                    HoverTarget::Sel(SelAction::Delete) => ("🗑", l.tr("Borrar (Supr)", "Delete (Del)")),
-                    _ => ("", ""),
+                let (glyph, icon, tip) = match item {
+                    HoverTarget::TextBold => ("B", None, l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
+                    HoverTarget::TextSizeUp => ("A+", None, l.tr("Texto más grande", "Larger text")),
+                    HoverTarget::TextSizeDown => ("A−", None, l.tr("Texto más chico", "Smaller text")),
+                    HoverTarget::EraserMode(false) => {
+                        ("", Some(Icon::EraserWhole), l.tr("Borrar trazos completos", "Erase whole strokes"))
+                    }
+                    HoverTarget::EraserMode(true) => (
+                        "",
+                        Some(Icon::EraserPartial),
+                        l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)"),
+                    ),
+                    HoverTarget::Sel(SelAction::Copy) => ("", Some(Icon::Copy), l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
+                    HoverTarget::Sel(SelAction::Cut) => ("", Some(Icon::Cut), l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
+                    HoverTarget::Sel(SelAction::Paste) => ("", Some(Icon::Paste), l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
+                    HoverTarget::Sel(SelAction::Duplicate) => {
+                        ("", Some(Icon::Duplicate), l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)"))
+                    }
+                    HoverTarget::Sel(SelAction::Delete) => ("", Some(Icon::Trash), l.tr("Borrar (Supr)", "Delete (Del)")),
+                    _ => ("", None, ""),
                 };
-                painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg);
+                match icon {
+                    Some(icon) => draw_icon(painter, icon, r, fg),
+                    None => painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg),
+                }
                 if hover {
                     tooltip = Some((r.y + r.h * 0.5, tip.to_string()));
                 }
@@ -6249,7 +6267,7 @@ impl UiState {
                         6.5,
                         Color::from_hex(0xEF4444),
                     );
-                    painter.draw_text("×", dr, 9.5, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                    draw_icon_sized(painter, Icon::Close, dr, 12.5, Color::from_hex(0xFFFFFF));
                 }
             }
 
@@ -6324,12 +6342,11 @@ impl UiState {
             } else if self.hover == Some(HoverTarget::SidebarToggle) {
                 painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                "☰",
+            draw_icon_sized(
+                painter,
+                Icon::Sidebar,
                 sb_r,
-                13.0,
-                false,
-                TextAlign::Center,
+                18.0,
                 if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
             );
 
@@ -6337,7 +6354,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::PrevPage) {
                 painter.fill_rounded_rect(prev_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::ChevronLeft, prev_r, 16.0, t.text_primary);
 
             // Indicador de página editable (clic o Ctrl+G)
             let pl_r = self.nav_page_label_rect();
@@ -6360,7 +6377,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::NextPage) {
                 painter.fill_rounded_rect(next_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("▶", next_r, 11.0, false, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
                 Rect { x: nav.x + 204.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
@@ -6372,7 +6389,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::ZoomOut) {
                 painter.fill_rounded_rect(zout_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("−", zout_r, 14.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Minus, zout_r, 16.0, t.text_primary);
 
             let zoom_label = format!("{}%", (tab.zoom * 100.0).round() as i32);
             painter.draw_text(
@@ -6393,7 +6410,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::ZoomIn) {
                 painter.fill_rounded_rect(zin_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("+", zin_r, 14.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Plus, zin_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
                 Rect { x: nav.x + 331.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
@@ -6405,27 +6422,40 @@ impl UiState {
             if self.hover == Some(HoverTarget::FitWidth) {
                 painter.fill_rounded_rect(fw_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                self.lang.tr("Ancho", "Width"),
-                fw_r,
-                11.5,
-                false,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            draw_icon_sized(painter, Icon::FitWidth, fw_r, 19.0, t.text_primary);
 
             let fh_r = self.nav_fit_height_rect();
             if self.hover == Some(HoverTarget::FitHeight) {
                 painter.fill_rounded_rect(fh_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                self.lang.tr("Alto", "Height"),
-                fh_r,
-                11.5,
-                false,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            draw_icon_sized(painter, Icon::FitHeight, fh_r, 19.0, t.text_primary);
+
+            // Tooltip de los botones de la píldora de navegación
+            let l = self.lang;
+            let tip = match self.hover {
+                Some(HoverTarget::SidebarToggle) => Some((sb_r, l.tr("Panel lateral (Ctrl+B)", "Side panel (Ctrl+B)"))),
+                Some(HoverTarget::PrevPage) => Some((prev_r, l.tr("Página anterior", "Previous page"))),
+                Some(HoverTarget::NextPage) => Some((next_r, l.tr("Página siguiente", "Next page"))),
+                Some(HoverTarget::PageLabel) => Some((pl_r, l.tr("Ir a página (Ctrl+G)", "Go to page (Ctrl+G)"))),
+                Some(HoverTarget::ZoomOut) => Some((zout_r, l.tr("Alejar (Ctrl −)", "Zoom out (Ctrl −)"))),
+                Some(HoverTarget::ZoomIn) => Some((self.nav_zoom_in_rect(), l.tr("Acercar (Ctrl +)", "Zoom in (Ctrl +)"))),
+                Some(HoverTarget::FitWidth) => Some((fw_r, l.tr("Ajustar al ancho", "Fit width"))),
+                Some(HoverTarget::FitHeight) => Some((fh_r, l.tr("Ajustar al alto (Ctrl 0)", "Fit height (Ctrl 0)"))),
+                _ => None,
+            };
+            if let Some((anchor, text)) = tip {
+                let tw = (text.chars().count() as f32 * 6.8 + 22.0).clamp(70.0, 240.0);
+                let tr = Rect {
+                    x: (anchor.x + anchor.w * 0.5 - tw * 0.5).max(4.0),
+                    y: nav.y - 36.0,
+                    w: tw,
+                    h: 28.0,
+                };
+                draw_soft_shadow(painter, tr, 8.0, t.is_dark);
+                painter.fill_rounded_rect(tr, 8.0, t.pill_bg);
+                painter.stroke_rounded_rect(tr, 8.0, t.border, 1.0);
+                painter.draw_text(text, tr, 11.5, false, TextAlign::Center, t.text_primary);
+            }
         }
     }
 
@@ -6451,7 +6481,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::PrevPage) {
             painter.fill_rounded_rect(prev_r, 14.0, Color::from_hex(0x323240));
         }
-        painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        draw_icon_sized(painter, Icon::ChevronLeft, prev_r, 16.0, Color::from_hex(0xF4F4F5));
 
         let label = format!("{} / {}", tab.current_page + 1, tab.page_count());
         painter.draw_text(
@@ -6467,7 +6497,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::NextPage) {
             painter.fill_rounded_rect(next_r, 14.0, Color::from_hex(0x323240));
         }
-        painter.draw_text("▶", next_r, 11.0, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, Color::from_hex(0xF4F4F5));
 
         let pen_r = self.present_pen_rect();
         let pen_on = self.active_tool == Tool::Pen;
@@ -7012,16 +7042,15 @@ impl UiState {
             };
             if *has_children {
                 let arrow = if self.expanded_folders.contains(&folder.id) {
-                    "▾"
+                    Icon::ChevronDown
                 } else {
-                    "▸"
+                    Icon::ChevronRight
                 };
-                painter.draw_text(
+                draw_icon_sized(
+                    painter,
                     arrow,
                     Rect { x: fr.x + 4.0 + indent, y: fr.y, w: 16.0, h: fr.h },
-                    11.5,
-                    false,
-                    TextAlign::Center,
+                    14.0,
                     if is_sel { Color::from_hex(0xFFFFFF) } else { t.text_muted },
                 );
             }
@@ -7051,12 +7080,12 @@ impl UiState {
                 if self.hover == Some(HoverTarget::HomeFolderRename(folder.id)) {
                     painter.fill_rounded_rect(ren_r, 5.0, t.pill_bg);
                 }
-                painter.draw_text("✎", ren_r, 11.5, false, TextAlign::Center, fg);
+                draw_icon_sized(painter, Icon::Edit, ren_r, 14.5, fg);
                 if self.hover == Some(HoverTarget::HomeFolderDelete(folder.id)) {
                     painter.fill_rounded_rect(del_r, 5.0, Color::from_hex(0xEF4444));
-                    painter.draw_text("×", del_r, 13.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                    draw_icon_sized(painter, Icon::Close, del_r, 16.0, Color::from_hex(0xFFFFFF));
                 } else {
-                    painter.draw_text("×", del_r, 13.0, false, TextAlign::Center, fg);
+                    draw_icon_sized(painter, Icon::Close, del_r, 16.0, fg);
                 }
             }
         }
@@ -7167,12 +7196,12 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeFolderRename(sub.id)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     if self.hover == Some(HoverTarget::HomeFolderDelete(sub.id)) {
                         painter.fill_rounded_rect(del_r, 6.0, Color::from_hex(0xEF4444));
-                        painter.draw_text("×", del_r, 14.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                        draw_icon_sized(painter, Icon::Close, del_r, 17.0, Color::from_hex(0xFFFFFF));
                     } else {
-                        painter.draw_text("×", del_r, 14.0, false, TextAlign::Center, t.text_muted);
+                        draw_icon_sized(painter, Icon::Close, del_r, 17.0, t.text_muted);
                     }
                 }
             }
@@ -7198,7 +7227,7 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeTabRename(tab_idx)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                 }
                 painter.draw_text(
                     "Abierto →",
@@ -7230,7 +7259,7 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeRecentRename(i)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                 }
                 let badge = if entry.kind == "pdf" { "PDF" } else { ".notebook" };
                 painter.draw_text(
@@ -7299,7 +7328,7 @@ impl UiState {
                         if self.hover == Some(HoverTarget::HomeTabRename(tab_idx)) {
                             painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                         }
-                        painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                        draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     }
                     painter.draw_text(
                         "Volver →",
@@ -7354,7 +7383,7 @@ impl UiState {
                         if self.hover == Some(HoverTarget::HomeRecentRename(i)) {
                             painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                         }
-                        painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                        draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     }
                     let badge = if entry.kind == "pdf" { "PDF" } else { ".notebook" };
                     painter.draw_text(

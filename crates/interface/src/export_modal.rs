@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use graphite_core::{ExportItem, FolderEntry, RecentEntry};
 use platform::{Color, Painter, Rect, TextAlign};
 
-use crate::{icons::draw_soft_shadow, theme::Theme};
+use crate::{
+    icons::{Icon, draw_icon_sized, draw_soft_shadow},
+    theme::Theme,
+};
 
 #[derive(Debug, Clone)]
 struct ModalNotebook {
@@ -458,11 +461,11 @@ impl ExportModal {
 fn draw_checkbox(painter: &Painter, r: Rect, checked: bool, partial: bool, t: Theme) {
     if checked {
         painter.fill_rounded_rect(r, 4.0, t.btn_active);
-        painter.draw_text("✓", r, 12.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+        draw_icon_sized(painter, Icon::Check, r, 16.0, Color::from_hex(0xFFFFFF));
     } else if partial {
         painter.fill_rounded_rect(r, 4.0, t.btn_hover);
         painter.stroke_rounded_rect(r, 4.0, t.accent, 1.4);
-        painter.draw_text("−", r, 13.0, true, TextAlign::Center, t.accent);
+        draw_icon_sized(painter, Icon::Minus, r, 15.0, t.accent);
     } else {
         painter.fill_rounded_rect(r, 4.0, t.card_bg);
         painter.stroke_rounded_rect(r, 4.0, t.border, 1.2);

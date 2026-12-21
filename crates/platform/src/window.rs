@@ -161,6 +161,26 @@ pub enum CursorKind {
     ResizeDiagonal,
 }
 
+/// Aspecto del rastro de tinta que Windows dibuja por adelantado mientras el lápiz se mueve
+/// (tinta delegada). El radio, en DIPs, se interpola linealmente según la presión.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkTrailStyle {
+    /// Color `0xRRGGBB`.
+    pub color: u32,
+    pub alpha: f32,
+    /// Radio con presión 0.
+    pub radius_min: f32,
+    /// Radio con presión 1.
+    pub radius_max: f32,
+}
+
+impl InkTrailStyle {
+    pub fn radius(&self, pressure: f32) -> f32 {
+        let p = pressure.clamp(0.0, 1.0);
+        (self.radius_min + (self.radius_max - self.radius_min) * p).max(0.5)
+    }
+}
+
 /// Contrato que implementa la app/front para dibujar sin tocar Win32 ni `unsafe`.
 pub trait WindowHandler {
     fn on_paint(&mut self, painter: &mut Painter);
@@ -175,6 +195,11 @@ pub trait WindowHandler {
     }
     fn on_pointer(&mut self, _event: PointerEvent) -> PointerResult {
         PointerResult::Ignored
+    }
+    /// Si se está dibujando un trazo a mano alzada, cómo debe verse el rastro de baja latencia.
+    /// `None` = no hay trazo (o no conviene adelantarlo, p. ej. resaltador translúcido).
+    fn ink_trail_style(&self) -> Option<InkTrailStyle> {
+        None
     }
     /// Llamado cada 80 ms solo mientras se dibuja un trazo (ej. mantener para enderezar).
     fn on_tick(&mut self) -> bool {
@@ -277,6 +302,10 @@ struct WindowState {
     height_px: u32,
     /// Rechazo de palma: mientras el lápiz esté en rango (hover o apoyado), se ignoran toques.
     pen_in_range: bool,
+    /// Rastro de tinta delegada en curso (puntero y estilo).
+    ink_trail: Option<(u32, InkTrailStyle)>,
+    /// Última generación de puntos agregada al rastro y aún no retirada.
+    ink_trail_gen: Option<u32>,
     mouse_drawing: bool,
     mouse_captured: bool,
     last_mouse: (f32, f32),
@@ -423,6 +452,10 @@ impl WindowState {
 
     /// Recrea D3D11 + Direct2D tras perder el dispositivo (driver actualizado, GPU desconectada).
     fn recover_device(&mut self, hwnd: HWND) {
+        // La ventana admite un solo árbol de composición: soltamos el anterior antes de crear otro
+        self.gpu.release_composition();
+        self.ink_trail = None;
+        self.ink_trail_gen = None;
         let Ok(gpu) = GpuContext::new(hwnd, self.width_px, self.height_px) else {
             return;
         };
@@ -443,10 +476,19 @@ impl WindowState {
 
         let handler = &mut self.handler;
         let dpi = self.dpi;
+        // Todo lo agregado al rastro hasta acá queda incluido en este cuadro
+        let drawn_gen = self.ink_trail_gen;
         let outcome = self.d2d.render(dpi, logical_w, logical_h, |painter| {
             handler.on_paint(painter);
         });
         let presented = self.gpu.present();
+        if let Some(generation) = drawn_gen {
+            // Sincronizado con el Present: el sistema deja de dibujar lo que la app ya pintó
+            self.gpu.ink_trail_remove(generation);
+            if self.ink_trail_gen == Some(generation) {
+                self.ink_trail_gen = None;
+            }
+        }
         if outcome == RenderOutcome::DeviceLost || !presented {
             self.recover_device(hwnd);
             return;
@@ -599,6 +641,37 @@ impl WindowState {
         }
     }
 
+    /// Decide si el evento del lápiz alimenta el rastro de tinta delegada y acumula sus puntos.
+    fn feed_ink_trail(&mut self, ev: &PointerEvent, px_scale: f32, out: &mut Vec<(f32, f32, f32)>) {
+        match ev.phase {
+            PointerPhase::Down => {
+                self.ink_trail = None;
+                if let Some(style) = self.handler.ink_trail_style()
+                    && self.gpu.ink_trail_start(style.color, style.alpha)
+                {
+                    self.ink_trail = Some((ev.pointer_id, style));
+                }
+            }
+            PointerPhase::Up => {
+                if self.ink_trail.is_some_and(|(id, _)| id == ev.pointer_id) {
+                    self.ink_trail = None;
+                }
+                return;
+            }
+            PointerPhase::Move => {
+                // La app pudo cortar el trazo (borrado con garabato, cambio de herramienta...)
+                if self.ink_trail.is_some() && self.handler.ink_trail_style().is_none() {
+                    self.ink_trail = None;
+                }
+            }
+        }
+        if let Some((id, style)) = self.ink_trail
+            && id == ev.pointer_id
+        {
+            out.push((ev.x * px_scale, ev.y * px_scale, style.radius(ev.pressure) * px_scale));
+        }
+    }
+
     fn handle_pointer(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM) -> PointerResult {
         let shift = current_modifiers().shift;
         let events = read_pointer_events(hwnd, msg, wparam, self.dpi, shift);
@@ -615,10 +688,18 @@ impl WindowState {
         }
 
         let mut res = PointerResult::Ignored;
-        for ev in events {
-            if self.handler.on_pointer(ev) == PointerResult::Consumed {
+        let mut trail_points: Vec<(f32, f32, f32)> = Vec::new();
+        let px_scale = self.dpi / 96.0;
+        for ev in &events {
+            if self.handler.on_pointer(*ev) == PointerResult::Consumed {
                 res = PointerResult::Consumed;
             }
+            if ev.kind == PointerKind::Pen && self.gpu.has_ink_trail() {
+                self.feed_ink_trail(ev, px_scale, &mut trail_points);
+            }
+        }
+        if let Some(generation) = self.gpu.ink_trail_add(&trail_points) {
+            self.ink_trail_gen = Some(generation);
         }
         if res == PointerResult::Consumed {
             if first.kind == PointerKind::Pen {
@@ -941,6 +1022,8 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         width_px,
         height_px,
         pen_in_range: false,
+        ink_trail: None,
+        ink_trail_gen: None,
         mouse_drawing: false,
         mouse_captured: false,
         last_mouse: (0.0, 0.0),

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use interface::UiState;
 use platform::{
-    CursorKind, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerResult, WindowHandler,
+    CursorKind, InkTrailStyle, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerResult, WindowHandler,
 };
 
 struct GraphiteApp {
@@ -58,6 +58,10 @@ impl WindowHandler for GraphiteApp {
 
     fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> bool {
         self.ui.on_files_dropped(paths)
+    }
+
+    fn ink_trail_style(&self) -> Option<InkTrailStyle> {
+        self.ui.ink_trail_style()
     }
 
     fn cursor_at(&self, x: f32, y: f32) -> CursorKind {

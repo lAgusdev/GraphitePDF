@@ -29,4 +29,6 @@ pub use text::{
     TextAlign, TextLine, TextMetrics, TextRangeRect, measure_text, text_lines, text_caret_position, text_hit_test,
     text_range_rects,
 };
-pub use window::{CursorKind, Key, Modifiers, MouseEvent, WindowHandler, run_window, wake_ui};
+pub use window::{
+    CursorKind, InkTrailStyle, Key, Modifiers, MouseEvent, WindowHandler, run_window, wake_ui,
+};
