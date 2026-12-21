@@ -3651,7 +3651,7 @@ impl UiState {
                 }
                 _ => false,
             },
-            MouseEvent::Wheel { delta, mods } => {
+            MouseEvent::Wheel { delta, mods, .. } => {
                 if self.presentation_mode {
                     return if delta < 0 {
                         self.step_page(1)
@@ -3681,6 +3681,9 @@ impl UiState {
                     false
                 }
             }
+            MouseEvent::HWheel { delta, .. } => self.scroll_horizontal(delta as f32 * 0.8),
+            MouseEvent::DoubleClick { x, y } => self.on_mouse(MouseEvent::Down { x, y }),
+            MouseEvent::Cancel => false,
         }
     }
 

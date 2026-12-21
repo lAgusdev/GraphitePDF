@@ -10,8 +10,9 @@ use windows::{
             Dxgi::{
                 Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                 DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-                IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIDevice3,
+                IDXGIFactory2, IDXGISwapChain1,
             },
         },
     },
@@ -47,6 +48,12 @@ impl GpuContext {
 
         // 2. Obtener la interfaz DXGI (similar a QueryInterface en COM/C++)
         let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| e.to_string())?;
+        // Un solo cuadro en cola: reduce la latencia percibida del lápiz
+        if let Ok(dev1) = dxgi_device.cast::<IDXGIDevice1>() {
+            unsafe {
+                let _ = dev1.SetMaximumFrameLatency(1);
+            }
+        }
         let adapter = unsafe { dxgi_device.GetAdapter() }.map_err(|e| e.to_string())?;
         let factory: IDXGIFactory2 =
             unsafe { adapter.GetParent() }.map_err(|e| e.to_string())?;
@@ -90,11 +97,10 @@ impl GpuContext {
         .map_err(|e| format!("ResizeBuffers falló: {e}"))
     }
 
-    pub fn present(&self) {
-        // 1 = sincronizado con VSync (sin tearing ni cuadros desperdiciados)
-        unsafe {
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
-        }
+    /// Presenta el cuadro sincronizado con VSync. Devuelve `false` si el dispositivo GPU se perdió.
+    pub fn present(&self) -> bool {
+        let hr = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        !(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
     }
 
     /// Devuelve memoria gráfica temporal al sistema (se llama al minimizar la ventana).

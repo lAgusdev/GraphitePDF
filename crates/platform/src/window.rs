@@ -1,12 +1,19 @@
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    sync::atomic::{AtomicIsize, Ordering},
+};
+
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-            MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+            MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            DataExchange::COPYDATASTRUCT,
             LibraryLoader::GetModuleHandleW,
         },
         UI::{
@@ -15,20 +22,28 @@ use windows::{
                 SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                GetKeyState, VK_ADD, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F11, VK_LEFT,
+                GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F11, VK_HOME, VK_LEFT,
                 VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-                VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_UP,
+                VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
             },
+            Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
-                CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-                GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
-                GetWindowRect, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostQuitMessage,
-                RegisterClassW, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER,
-                SetTimer, SetWindowLongPtrW, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE,
-                WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-                WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POINTERDOWN,
-                WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN,
-                WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+                CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+                DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageTime,
+                GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HTCLIENT, IDC_ARROW,
+                IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, KillTimer,
+                LoadCursorW, LoadIconW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+                RegisterClassW, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
+                SetWindowPlacement, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE,
+                WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA,
+                WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+                WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POINTERDOWN,
+                WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+                WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                WS_VISIBLE,
             },
         },
     },
@@ -36,15 +51,42 @@ use windows::{
 };
 
 use crate::{
-    d2d::{D2dRenderer, Painter},
+    d2d::{D2dRenderer, Painter, RenderOutcome, create_factory},
     gpu::GpuContext,
     pointer::{
         PointerEvent, PointerKind, PointerPhase, PointerResult, pointer_type_from_wparam,
-        read_pointer_event,
+        read_pointer_events, reset_device_cache,
     },
 };
+use windows::Win32::Graphics::Direct2D::ID2D1Factory1;
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-#[derive(Debug, Clone, Copy, Default)]
+/// Nombre de clase de la ventana principal (lo usa la instancia única para encontrarla).
+pub(crate) const WINDOW_CLASS: PCWSTR = w!("GraphitePDFWindow");
+/// Identificador de los mensajes `WM_COPYDATA` que envía una segunda instancia ("GPDF").
+pub(crate) const COPYDATA_OPEN_PATHS: usize = 0x4750_4446;
+/// Mensaje propio para despertar la UI desde hilos de fondo.
+const WM_APP_WAKE: u32 = WM_APP + 1;
+
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Ventana principal (dueña de los diálogos nativos para que sean modales).
+pub(crate) fn main_hwnd() -> Option<HWND> {
+    let raw = MAIN_HWND.load(Ordering::Acquire);
+    (raw != 0).then_some(HWND(raw as *mut _))
+}
+
+/// Despierta el hilo de UI desde cualquier hilo (p. ej. al terminar un guardado o una apertura en
+/// segundo plano). La ventana llamará a [`WindowHandler::on_wake`].
+pub fn wake_ui() {
+    if let Some(hwnd) = main_hwnd() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
     pub ctrl: bool,
     pub shift: bool,
@@ -59,17 +101,35 @@ pub enum Key {
     Down,
     PageUp,
     PageDown,
+    Home,
+    End,
     Plus,
     Minus,
     Zero,
+    A,
+    B,
+    C,
+    D,
+    F,
+    G,
+    N,
     O,
+    P,
     S,
-    Z,
+    V,
+    W,
+    X,
     Y,
+    Z,
     Backspace,
+    Delete,
     Enter,
     Escape,
     Space,
+    Tab,
+    F2,
+    F3,
+    F5,
     F11,
 }
 
@@ -77,10 +137,28 @@ pub enum Key {
 pub enum MouseEvent {
     Move { x: f32, y: f32 },
     Down { x: f32, y: f32 },
+    DoubleClick { x: f32, y: f32 },
     Up { x: f32, y: f32 },
     RightDown { x: f32, y: f32 },
-    /// Rueda del mouse: positivo = arriba, negativo = abajo (múltiplos de 120 en Win32).
-    Wheel { delta: i32, mods: Modifiers },
+    /// Rueda vertical: positivo = arriba (120 por "muesca"; los touchpads envían valores menores).
+    /// `x`/`y` es la posición del cursor en DIPs (para anclar el zoom).
+    Wheel { delta: i32, x: f32, y: f32, mods: Modifiers },
+    /// Rueda horizontal / desplazamiento lateral del touchpad: positivo = derecha.
+    HWheel { delta: i32, x: f32, y: f32, mods: Modifiers },
+    /// El mouse perdió la captura (Alt+Tab, diálogo) en medio de un arrastre.
+    Cancel,
+}
+
+/// Cursor que la app quiere mostrar sobre el área cliente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorKind {
+    #[default]
+    Arrow,
+    Hand,
+    IBeam,
+    Cross,
+    Move,
+    ResizeDiagonal,
 }
 
 /// Contrato que implementa la app/front para dibujar sin tocar Win32 ni `unsafe`.
@@ -91,23 +169,44 @@ pub trait WindowHandler {
     fn on_key(&mut self, _key: Key, _mods: Modifiers) -> bool {
         false
     }
-    /// Carácter Unicode ya traducido por Windows (`WM_CHAR`: tildes, ñ, letras, dígitos).
+    /// Carácter Unicode ya traducido por Windows (`WM_CHAR`: tildes, ñ, emojis, letras, dígitos).
     fn on_char(&mut self, _ch: char) -> bool {
         false
     }
     fn on_pointer(&mut self, _event: PointerEvent) -> PointerResult {
         PointerResult::Ignored
     }
-    /// Llamado brevemente solo mientras se dibuja un trazo (ej. hold-to-straighten).
+    /// Llamado cada 80 ms solo mientras se dibuja un trazo (ej. mantener para enderezar).
     fn on_tick(&mut self) -> bool {
         false
     }
-    /// Devuelve `true` mientras haya una animación UI activa (~180ms); al terminar se apaga el timer (0% CPU).
+    /// Devuelve `true` mientras haya una animación UI activa; al terminar se apaga el timer (0% CPU).
     fn tick_animation(&mut self) -> bool {
         false
     }
     fn has_active_animation(&self) -> bool {
         false
+    }
+    /// Milisegundos hasta el próximo evento programado por la app (autoguardado diferido,
+    /// parpadeo del cursor de texto, mensajes temporales). `None` = nada pendiente.
+    fn next_timer_ms(&self) -> Option<u32> {
+        None
+    }
+    /// Se dispara cuando vence el plazo pedido con [`WindowHandler::next_timer_ms`].
+    fn on_timer(&mut self) -> bool {
+        false
+    }
+    /// Un hilo de fondo llamó a [`wake_ui`] (guardado terminado, PDF abierto, etc.).
+    fn on_wake(&mut self) -> bool {
+        false
+    }
+    /// Archivos soltados sobre la ventana o enviados por una segunda instancia de la app.
+    fn on_files_dropped(&mut self, _paths: Vec<PathBuf>) -> bool {
+        false
+    }
+    /// Cursor deseado en la posición `(x, y)` (DIPs).
+    fn cursor_at(&self, _x: f32, _y: f32) -> CursorKind {
+        CursorKind::Arrow
     }
     /// Devuelve `true` cuando la app solicita pantalla completa sin bordes (Modo Presentación).
     fn wants_fullscreen(&self) -> bool {
@@ -125,6 +224,11 @@ pub trait WindowHandler {
 
 const HOLD_TIMER_ID: usize = 1;
 const ANIM_TIMER_ID: usize = 2;
+const APP_TIMER_ID: usize = 3;
+const REFINE_TIMER_ID: usize = 4;
+const REFINE_DELAY_MS: u32 = 40;
+const MIN_WINDOW_W: f32 = 760.0;
+const MIN_WINDOW_H: f32 = 520.0;
 
 fn current_modifiers() -> Modifiers {
     unsafe {
@@ -136,24 +240,78 @@ fn current_modifiers() -> Modifiers {
     }
 }
 
+/// Trabajo que llegó mientras la app estaba ocupada (p. ej. con un diálogo modal abierto):
+/// se aplica al volver, en vez de reentrar al estado (lo que sería comportamiento indefinido).
+#[derive(Default, Clone, Copy)]
+struct Deferred {
+    size: Option<(u32, u32)>,
+    minimized: bool,
+    dpi: Option<f32>,
+    paint: bool,
+    wake: bool,
+    close: bool,
+}
+
+thread_local! {
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED: Cell<Deferred> = Cell::new(Deferred::default());
+    static HIGH_SURROGATE: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+fn defer(f: impl FnOnce(&mut Deferred)) {
+    DEFERRED.with(|d| {
+        let mut v = d.get();
+        f(&mut v);
+        d.set(v);
+    });
+}
+
 /// Estado interno asociado al HWND (los campos se liberan en orden de declaración: D2D antes que GPU).
 struct WindowState {
     d2d: D2dRenderer,
     gpu: GpuContext,
+    factory: ID2D1Factory1,
+    icon: HICON,
     dpi: f32,
     width_px: u32,
     height_px: u32,
     /// Rechazo de palma: mientras el lápiz esté en rango (hover o apoyado), se ignoran toques.
     pen_in_range: bool,
     mouse_drawing: bool,
+    mouse_captured: bool,
+    last_mouse: (f32, f32),
     anim_timer_running: bool,
+    app_timer_running: bool,
+    refine_timer_running: bool,
     is_fullscreen: bool,
     saved_style: isize,
-    saved_rect: RECT,
+    saved_placement: WINDOWPLACEMENT,
     handler: Box<dyn WindowHandler>,
 }
 
 impl WindowState {
+    fn invalidate(hwnd: HWND) {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// Sincronización común después de cualquier evento entregado a la app.
+    fn after_event(&mut self, hwnd: HWND, changed: bool) {
+        if self.handler.wants_close() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+        self.sync_anim_timer(hwnd);
+        self.sync_app_timer(hwnd);
+        self.sync_fullscreen(hwnd);
+        if changed {
+            Self::invalidate(hwnd);
+        }
+    }
+
     fn sync_fullscreen(&mut self, hwnd: HWND) {
         let want = self.handler.wants_fullscreen();
         if want == self.is_fullscreen {
@@ -162,7 +320,8 @@ impl WindowState {
         unsafe {
             if want {
                 self.saved_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                let _ = GetWindowRect(hwnd, &mut self.saved_rect);
+                self.saved_placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let _ = GetWindowPlacement(hwnd, &mut self.saved_placement);
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
                 let mut mi = MONITORINFO {
                     cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -184,21 +343,28 @@ impl WindowState {
                     self.is_fullscreen = true;
                 }
             } else {
+                // Restaurar estilo y ubicación exacta (incluye el estado maximizado previo)
                 SetWindowLongPtrW(hwnd, GWL_STYLE, self.saved_style);
-                let r = self.saved_rect;
+                let _ = SetWindowPlacement(hwnd, &self.saved_placement);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOZORDER,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
                 );
                 self.is_fullscreen = false;
             }
         }
     }
+
     fn sync_anim_timer(&mut self, hwnd: HWND) {
         let want = self.handler.has_active_animation();
         if want && !self.anim_timer_running {
@@ -213,6 +379,25 @@ impl WindowState {
             self.anim_timer_running = false;
         }
     }
+
+    fn sync_app_timer(&mut self, hwnd: HWND) {
+        match self.handler.next_timer_ms() {
+            Some(ms) => {
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), APP_TIMER_ID, ms.max(10), None);
+                }
+                self.app_timer_running = true;
+            }
+            None if self.app_timer_running => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), APP_TIMER_ID);
+                }
+                self.app_timer_running = false;
+            }
+            None => {}
+        }
+    }
+
     fn resize(&mut self, width_px: u32, height_px: u32) {
         if width_px == 0 || height_px == 0 {
             return;
@@ -225,17 +410,56 @@ impl WindowState {
         }
     }
 
-    fn paint(&mut self) {
+    fn set_dpi(&mut self, dpi: f32) {
+        if (dpi - self.dpi).abs() < 0.01 {
+            return;
+        }
+        self.dpi = dpi;
+        reset_device_cache();
+        self.d2d.clear_cache();
+        self.d2d.detach_target();
+        let _ = self.d2d.attach_swap_chain(&self.gpu.swap_chain, dpi);
+    }
+
+    /// Recrea D3D11 + Direct2D tras perder el dispositivo (driver actualizado, GPU desconectada).
+    fn recover_device(&mut self, hwnd: HWND) {
+        let Ok(gpu) = GpuContext::new(hwnd, self.width_px, self.height_px) else {
+            return;
+        };
+        let Ok(d2d) = D2dRenderer::new(&self.factory, &gpu.dxgi_device, &gpu.swap_chain, self.dpi, self.icon)
+        else {
+            return;
+        };
+        // Primero D2D (depende del dispositivo viejo), después la GPU
+        self.d2d = d2d;
+        self.gpu = gpu;
+        Self::invalidate(hwnd);
+    }
+
+    fn paint(&mut self, hwnd: HWND) {
         let scale = self.dpi / 96.0;
         let logical_w = self.width_px as f32 / scale;
         let logical_h = self.height_px as f32 / scale;
 
         let handler = &mut self.handler;
         let dpi = self.dpi;
-        self.d2d.render(dpi, logical_w, logical_h, |painter| {
+        let outcome = self.d2d.render(dpi, logical_w, logical_h, |painter| {
             handler.on_paint(painter);
         });
-        self.gpu.present();
+        let presented = self.gpu.present();
+        if outcome == RenderOutcome::DeviceLost || !presented {
+            self.recover_device(hwnd);
+            return;
+        }
+        // Quedaron páginas PDF por rasterizar en alta resolución: las refinamos en breve
+        if self.d2d.take_pending() && !self.refine_timer_running {
+            unsafe {
+                let _ = SetTimer(Some(hwnd), REFINE_TIMER_ID, REFINE_DELAY_MS, None);
+            }
+            self.refine_timer_running = true;
+        }
+        self.sync_anim_timer(hwnd);
+        self.sync_app_timer(hwnd);
     }
 
     fn on_minimize(&mut self) {
@@ -243,72 +467,73 @@ impl WindowState {
         self.gpu.trim();
     }
 
-        fn handle_mouse(&mut self, hwnd: HWND, msg: u32, lparam: LPARAM) {
+    fn logical_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
         // En Win32 las coordenadas vienen empaquetadas como dos i16 con signo en lparam
         let raw_x = (lparam.0 & 0xFFFF) as i16 as f32;
         let raw_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
         let scale = self.dpi / 96.0;
-        let x = raw_x / scale;
-        let y = raw_y / scale;
+        (raw_x / scale, raw_y / scale)
+    }
+
+    fn mouse_pointer_event(&self, phase: PointerPhase, x: f32, y: f32) -> PointerEvent {
+        PointerEvent {
+            pointer_id: 0,
+            kind: PointerKind::Mouse,
+            phase,
+            x,
+            y,
+            pressure: 0.5,
+            is_eraser: false,
+            shift: current_modifiers().shift,
+            time_ms: unsafe { GetMessageTime() } as u32,
+        }
+    }
+
+    fn capture(&mut self, hwnd: HWND) {
+        if !self.mouse_captured {
+            unsafe {
+                SetCapture(hwnd);
+            }
+            self.mouse_captured = true;
+        }
+    }
+
+    fn release_capture(&mut self) {
+        if self.mouse_captured {
+            self.mouse_captured = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+    }
+
+    fn handle_mouse(&mut self, hwnd: HWND, msg: u32, lparam: LPARAM) {
+        let (x, y) = self.logical_from_lparam(lparam);
+        self.last_mouse = (x, y);
 
         // Permitir dibujar también con mouse si no estamos sobre la UI
-        let shift = current_modifiers().shift;
         match msg {
             WM_LBUTTONDOWN => {
-                let pe = PointerEvent {
-                    pointer_id: 0,
-                    kind: PointerKind::Mouse,
-                    phase: PointerPhase::Down,
-                    x,
-                    y,
-                    pressure: 0.5,
-                    is_eraser: false,
-                    shift,
-                };
+                let pe = self.mouse_pointer_event(PointerPhase::Down, x, y);
                 if self.handler.on_pointer(pe) == PointerResult::Consumed {
                     self.mouse_drawing = true;
+                    self.capture(hwnd);
                     unsafe {
                         let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    self.after_event(hwnd, true);
                     return;
                 }
             }
             WM_MOUSEMOVE if self.mouse_drawing => {
-                let pe = PointerEvent {
-                    pointer_id: 0,
-                    kind: PointerKind::Mouse,
-                    phase: PointerPhase::Move,
-                    x,
-                    y,
-                    pressure: 0.5,
-                    is_eraser: false,
-                    shift,
-                };
+                let pe = self.mouse_pointer_event(PointerPhase::Move, x, y);
                 if self.handler.on_pointer(pe) == PointerResult::Consumed {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                    return;
+                    Self::invalidate(hwnd);
                 }
+                return;
             }
             WM_LBUTTONUP if self.mouse_drawing => {
-                self.mouse_drawing = false;
-                let pe = PointerEvent {
-                    pointer_id: 0,
-                    kind: PointerKind::Mouse,
-                    phase: PointerPhase::Up,
-                    x,
-                    y,
-                    pressure: 0.5,
-                    is_eraser: false,
-                    shift,
-                };
-                let _ = self.handler.on_pointer(pe);
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+                self.finish_mouse_drawing(hwnd, x, y);
                 return;
             }
             _ => {}
@@ -316,85 +541,154 @@ impl WindowState {
 
         let event = match msg {
             WM_MOUSEMOVE => MouseEvent::Move { x, y },
-            WM_LBUTTONDOWN => MouseEvent::Down { x, y },
-            WM_LBUTTONUP => MouseEvent::Up { x, y },
+            WM_LBUTTONDOWN => {
+                self.capture(hwnd);
+                MouseEvent::Down { x, y }
+            }
+            WM_LBUTTONDBLCLK => {
+                self.capture(hwnd);
+                MouseEvent::DoubleClick { x, y }
+            }
+            WM_LBUTTONUP => {
+                self.release_capture();
+                MouseEvent::Up { x, y }
+            }
             WM_RBUTTONDOWN => MouseEvent::RightDown { x, y },
             _ => return,
         };
 
-        if self.handler.on_mouse(event) {
-            if self.handler.wants_close() {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return;
-            }
-            self.sync_anim_timer(hwnd);
-            self.sync_fullscreen(hwnd);
+        let changed = self.handler.on_mouse(event);
+        self.after_event(hwnd, changed);
+    }
+
+    fn finish_mouse_drawing(&mut self, hwnd: HWND, x: f32, y: f32) {
+        self.mouse_drawing = false;
+        self.release_capture();
+        let pe = self.mouse_pointer_event(PointerPhase::Up, x, y);
+        let _ = self.handler.on_pointer(pe);
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
+        }
+        self.after_event(hwnd, true);
+    }
+
+    fn handle_capture_lost(&mut self, hwnd: HWND) {
+        if !self.mouse_captured {
+            return;
+        }
+        self.mouse_captured = false;
+        if self.mouse_drawing {
+            // Cerramos el trazo en el último punto conocido para no dejarlo "colgado"
+            self.mouse_drawing = false;
+            let (lx, ly) = self.last_mouse;
+            let pe = self.mouse_pointer_event(PointerPhase::Up, lx, ly);
+            let _ = self.handler.on_pointer(pe);
             unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
             }
+            self.after_event(hwnd, true);
+        } else {
+            let changed = self.handler.on_mouse(MouseEvent::Cancel);
+            self.after_event(hwnd, changed);
         }
     }
 
     fn handle_pointer(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM) -> PointerResult {
         let shift = current_modifiers().shift;
-        let Some(event) = read_pointer_event(hwnd, msg, wparam, self.dpi, shift) else {
+        let events = read_pointer_events(hwnd, msg, wparam, self.dpi, shift);
+        let Some(first) = events.first().copied() else {
             return PointerResult::Ignored;
         };
 
         // Rechazo de palma: si el lápiz está cerca o apoyado, descartamos contactos táctiles
-        if event.kind == PointerKind::Touch && self.pen_in_range {
+        if first.kind == PointerKind::Touch && self.pen_in_range {
             return PointerResult::Consumed;
         }
-
-        if event.kind == PointerKind::Pen || event.kind == PointerKind::Touch {
-            let res = self.handler.on_pointer(event);
-            if res == PointerResult::Consumed {
-                unsafe {
-                    if event.kind == PointerKind::Pen {
-                        match event.phase {
-                            PointerPhase::Down => {
-                                let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
-                            }
-                            PointerPhase::Up => {
-                                let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
-                            }
-                            PointerPhase::Move => {}
-                        }
-                    }
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
-            return res;
+        if first.kind == PointerKind::Mouse {
+            return PointerResult::Ignored;
         }
 
-        PointerResult::Ignored
+        let mut res = PointerResult::Ignored;
+        for ev in events {
+            if self.handler.on_pointer(ev) == PointerResult::Consumed {
+                res = PointerResult::Consumed;
+            }
+        }
+        if res == PointerResult::Consumed {
+            if first.kind == PointerKind::Pen {
+                unsafe {
+                    match first.phase {
+                        PointerPhase::Down => {
+                            let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
+                        }
+                        PointerPhase::Up => {
+                            let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
+                        }
+                        PointerPhase::Move => {}
+                    }
+                }
+            }
+            if first.phase == PointerPhase::Move {
+                Self::invalidate(hwnd);
+            } else {
+                self.after_event(hwnd, true);
+            }
+        }
+        res
     }
 
     fn handle_timer(&mut self, hwnd: HWND, wparam: WPARAM) {
-        if wparam.0 == HOLD_TIMER_ID && self.handler.on_tick() {
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        } else if wparam.0 == ANIM_TIMER_ID {
-            if self.handler.tick_animation() {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+        match wparam.0 {
+            HOLD_TIMER_ID => {
+                if self.handler.on_tick() {
+                    Self::invalidate(hwnd);
                 }
             }
-            self.sync_anim_timer(hwnd);
+            ANIM_TIMER_ID => {
+                if self.handler.tick_animation() {
+                    Self::invalidate(hwnd);
+                }
+                self.sync_anim_timer(hwnd);
+            }
+            APP_TIMER_ID => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), APP_TIMER_ID);
+                }
+                self.app_timer_running = false;
+                let changed = self.handler.on_timer();
+                self.after_event(hwnd, changed);
+            }
+            REFINE_TIMER_ID => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), REFINE_TIMER_ID);
+                }
+                self.refine_timer_running = false;
+                Self::invalidate(hwnd);
+            }
+            _ => {}
         }
     }
 
-    fn handle_wheel(&mut self, hwnd: HWND, wparam: WPARAM) {
+    fn handle_wheel(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
         let mods = current_modifiers();
-        if self.handler.on_mouse(MouseEvent::Wheel { delta, mods }) {
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+        // Las coordenadas de la rueda vienen en pantalla: pasamos a área cliente
+        let mut pt = POINT {
+            x: (lparam.0 & 0xFFFF) as i16 as i32,
+            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut pt);
         }
+        let scale = self.dpi / 96.0;
+        let (x, y) = (pt.x as f32 / scale, pt.y as f32 / scale);
+        let event = if msg == WM_MOUSEHWHEEL {
+            MouseEvent::HWheel { delta, x, y, mods }
+        } else {
+            MouseEvent::Wheel { delta, x, y, mods }
+        };
+        let changed = self.handler.on_mouse(event);
+        self.after_event(hwnd, changed);
     }
 
     fn handle_key(&mut self, hwnd: HWND, wparam: WPARAM) {
@@ -406,48 +700,165 @@ impl WindowState {
             x if x == VK_DOWN.0 => Key::Down,
             x if x == VK_PRIOR.0 => Key::PageUp,
             x if x == VK_NEXT.0 => Key::PageDown,
+            x if x == VK_HOME.0 => Key::Home,
+            x if x == VK_END.0 => Key::End,
             x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => Key::Plus,
             x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => Key::Minus,
             0x30 | 0x60 => Key::Zero,
+            0x41 => Key::A,
+            0x42 => Key::B,
+            0x43 => Key::C,
+            0x44 => Key::D,
+            0x46 => Key::F,
+            0x47 => Key::G,
+            0x4E => Key::N,
             0x4F => Key::O,
+            0x50 => Key::P,
             0x53 => Key::S,
-            0x5A => Key::Z,
+            0x56 => Key::V,
+            0x57 => Key::W,
+            0x58 => Key::X,
             0x59 => Key::Y,
+            0x5A => Key::Z,
             x if x == VK_BACK.0 => Key::Backspace,
+            x if x == VK_DELETE.0 => Key::Delete,
             x if x == VK_RETURN.0 => Key::Enter,
             x if x == VK_ESCAPE.0 => Key::Escape,
             x if x == VK_SPACE.0 => Key::Space,
+            x if x == VK_TAB.0 => Key::Tab,
+            x if x == VK_F2.0 => Key::F2,
+            x if x == VK_F3.0 => Key::F3,
+            x if x == VK_F5.0 => Key::F5,
             x if x == VK_F11.0 => Key::F11,
             _ => return,
         };
         let mods = current_modifiers();
-        if self.handler.on_key(key, mods) {
-            if self.handler.wants_close() {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
-                return;
-            }
-            self.sync_anim_timer(hwnd);
-            self.sync_fullscreen(hwnd);
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        }
+        let changed = self.handler.on_key(key, mods);
+        self.after_event(hwnd, changed);
     }
 
     fn handle_char(&mut self, hwnd: HWND, wparam: WPARAM) {
-        let code = wparam.0 as u32;
-        // Ignorar caracteres de control (Backspace/Enter/Esc se manejan en WM_KEYDOWN)
+        let unit = wparam.0 as u32;
+        // Pares sustitutos UTF-16: emojis y caracteres fuera del plano básico llegan en dos WM_CHAR
+        let code = match unit {
+            0xD800..=0xDBFF => {
+                HIGH_SURROGATE.with(|h| h.set(Some(unit as u16)));
+                return;
+            }
+            0xDC00..=0xDFFF => {
+                let Some(high) = HIGH_SURROGATE.with(|h| h.take()) else {
+                    return;
+                };
+                0x10000 + (((high as u32) - 0xD800) << 10) + (unit - 0xDC00)
+            }
+            _ => {
+                HIGH_SURROGATE.with(|h| h.set(None));
+                unit
+            }
+        };
+        // Ignorar caracteres de control (Backspace/Enter/Esc/Tab se manejan en WM_KEYDOWN)
         if code < 0x20 || code == 0x7F {
             return;
         }
-        if let Some(ch) = char::from_u32(code)
-            && self.handler.on_char(ch)
-        {
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
+        // Ctrl+letra genera caracteres de control; Ctrl+Alt (AltGr) sí produce texto (ej. @ en teclado español)
+        if let Some(ch) = char::from_u32(code) {
+            let changed = self.handler.on_char(ch);
+            self.after_event(hwnd, changed);
+        }
+    }
+
+    fn handle_drop(&mut self, hwnd: HWND, wparam: WPARAM) {
+        let hdrop = HDROP(wparam.0 as *mut _);
+        let mut paths = Vec::new();
+        unsafe {
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                let got = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got])));
             }
+            DragFinish(hdrop);
+        }
+        if !paths.is_empty() {
+            let changed = self.handler.on_files_dropped(paths);
+            self.after_event(hwnd, changed);
+        }
+    }
+
+    fn handle_copydata(&mut self, hwnd: HWND, lparam: LPARAM) -> bool {
+        let cds = lparam.0 as *const COPYDATASTRUCT;
+        if cds.is_null() {
+            return false;
+        }
+        let cds = unsafe { &*cds };
+        if cds.dwData != COPYDATA_OPEN_PATHS || cds.lpData.is_null() {
+            return false;
+        }
+        let units = cds.cbData as usize / 2;
+        let data = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, units) };
+        let paths: Vec<PathBuf> = data
+            .split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(String::from_utf16_lossy(s)))
+            .collect();
+        let changed = self.handler.on_files_dropped(paths);
+        let _ = changed;
+        self.after_event(hwnd, true);
+        true
+    }
+
+    fn handle_setcursor(&self, hwnd: HWND) -> bool {
+        let mut pt = POINT::default();
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err() {
+                return false;
+            }
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        let scale = self.dpi / 96.0;
+        let kind = self.handler.cursor_at(pt.x as f32 / scale, pt.y as f32 / scale);
+        let id = match kind {
+            CursorKind::Arrow => IDC_ARROW,
+            CursorKind::Hand => IDC_HAND,
+            CursorKind::IBeam => IDC_IBEAM,
+            CursorKind::Cross => IDC_CROSS,
+            CursorKind::Move => IDC_SIZEALL,
+            CursorKind::ResizeDiagonal => IDC_SIZENWSE,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, id) {
+                SetCursor(Some(c));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Aplica lo que llegó mientras la app estaba ocupada.
+    fn apply_deferred(&mut self, hwnd: HWND) {
+        let d = DEFERRED.with(|d| d.replace(Deferred::default()));
+        if let Some(dpi) = d.dpi {
+            self.set_dpi(dpi);
+        }
+        if d.minimized {
+            self.on_minimize();
+        }
+        if let Some((w, h)) = d.size {
+            self.resize(w, h);
+        }
+        if d.wake {
+            let changed = self.handler.on_wake();
+            self.after_event(hwnd, changed);
+        }
+        if d.close && self.handler.on_close_request() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+        if d.paint || d.size.is_some() || d.dpi.is_some() || d.close {
+            Self::invalidate(hwnd);
         }
     }
 }
@@ -462,16 +873,16 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
     let hmodule = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
     let hinstance = HINSTANCE(hmodule.0);
 
-    let class_name = w!("GraphitePDFWindow");
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.map_err(|e| e.to_string())?;
     // Carga el ícono incrustado (ID 1 por winresource) para barra de título y barra de tareas
-    let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)) }.unwrap_or_default();
+    let icon = unsafe { LoadIconW(Some(hinstance), PCWSTR(std::ptr::without_provenance(1))) }.unwrap_or_default();
 
     let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
         hCursor: cursor,
         hIcon: icon,
         hInstance: hinstance,
-        lpszClassName: class_name,
+        lpszClassName: WINDOW_CLASS,
         lpfnWndProc: Some(wnd_proc),
         ..Default::default()
     };
@@ -485,7 +896,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            class_name,
+            WINDOW_CLASS,
             PCWSTR(title_wide.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
@@ -510,29 +921,39 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
 
     // Inicializamos GPU + Direct2D (pasando el ícono incrustado para dibujarlo en la UI)
+    let factory = create_factory()?;
     let gpu = GpuContext::new(hwnd, width_px, height_px)?;
-    let d2d = D2dRenderer::new(&gpu.dxgi_device, &gpu.swap_chain, dpi, icon)?;
+    let d2d = D2dRenderer::new(&factory, &gpu.dxgi_device, &gpu.swap_chain, dpi, icon)?;
 
     // Guardamos un puntero al estado en GWLP_USERDATA (clásico patrón de Win32 en C)
     let mut state = Box::new(WindowState {
         d2d,
         gpu,
+        factory,
+        icon,
         dpi,
         width_px,
         height_px,
         pen_in_range: false,
         mouse_drawing: false,
+        mouse_captured: false,
+        last_mouse: (0.0, 0.0),
         anim_timer_running: false,
+        app_timer_running: false,
+        refine_timer_running: false,
         is_fullscreen: false,
         saved_style: 0,
-        saved_rect: RECT::default(),
+        saved_placement: WINDOWPLACEMENT::default(),
         handler: Box::new(handler),
     });
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut WindowState) as isize);
+        MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+        DragAcceptFiles(hwnd, true);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
+    state.sync_app_timer(hwnd);
 
     // Bucle de mensajes (0% CPU en reposo)
     let mut msg = MSG::default();
@@ -542,11 +963,43 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
             DispatchMessageW(&msg);
         }
         // Desconectamos el puntero antes de que `state` se libere automáticamente al salir
+        MAIN_HWND.store(0, Ordering::Release);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    }
+    drop(state);
+    unsafe {
         CoUninitialize();
     }
 
     Ok(())
+}
+
+/// Ejecuta `f` con el estado de la ventana, salvo que ya estemos dentro de la app (reentrada desde
+/// un bucle modal, p. ej. un diálogo de archivo): en ese caso devuelve `None` sin tocar el estado.
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() || BUSY.with(|b| b.get()) {
+        return None;
+    }
+    BUSY.with(|b| b.set(true));
+    // SAFETY: el puntero vive mientras dure el bucle de mensajes y la guardia BUSY impide
+    // crear una segunda referencia mutable desde mensajes reentrantes.
+    let result = f(unsafe { &mut *ptr });
+    BUSY.with(|b| b.set(false));
+    let has_deferred = DEFERRED.with(|d| {
+        let v = d.get();
+        v.size.is_some() || v.dpi.is_some() || v.paint || v.wake || v.close || v.minimized
+    });
+    if has_deferred {
+        BUSY.with(|b| b.set(true));
+        unsafe { &mut *ptr }.apply_deferred(hwnd);
+        BUSY.with(|b| b.set(false));
+    }
+    Some(result)
+}
+
+fn is_busy() -> bool {
+    BUSY.with(|b| b.get())
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -555,127 +1008,197 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
-
     match msg {
         // Evita que Windows pinte un flash blanco antes de Direct2D
         WM_ERASEBKGND => LRESULT(1),
 
-        WM_SIZE => {
-            if !state_ptr.is_null() {
-                if wparam.0 as u32 == SIZE_MINIMIZED {
-                    unsafe {
-                        (*state_ptr).on_minimize();
-                    }
-                } else {
-                    let width = (lparam.0 & 0xFFFF) as u32;
-                    let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
-                    unsafe {
-                        (*state_ptr).resize(width, height);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
+        WM_GETMINMAXINFO => {
+            let info = lparam.0 as *mut MINMAXINFO;
+            if !info.is_null() {
+                let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0;
+                unsafe {
+                    (*info).ptMinTrackSize.x = (MIN_WINDOW_W * scale) as i32;
+                    (*info).ptMinTrackSize.y = (MIN_WINDOW_H * scale) as i32;
                 }
             }
             LRESULT(0)
+        }
+
+        WM_SIZE => {
+            let minimized = wparam.0 as u32 == SIZE_MINIMIZED;
+            let width = (lparam.0 & 0xFFFF) as u32;
+            let height = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if is_busy() {
+                defer(|d| {
+                    if minimized {
+                        d.minimized = true;
+                    } else {
+                        d.size = Some((width, height));
+                    }
+                });
+            } else {
+                with_state(hwnd, |s| {
+                    if minimized {
+                        s.on_minimize();
+                    } else {
+                        s.resize(width, height);
+                        WindowState::invalidate(hwnd);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96) as f32;
+            // Windows sugiere el rectángulo correcto para el monitor nuevo
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let r = unsafe { *suggested };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if is_busy() {
+                defer(|d| d.dpi = Some(new_dpi));
+            } else {
+                with_state(hwnd, |s| {
+                    s.set_dpi(new_dpi);
+                    WindowState::invalidate(hwnd);
+                });
+            }
+            LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE => {
+            reset_device_cache();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
-                if !state_ptr.is_null() {
-                    (*state_ptr).paint();
-                }
+            }
+            if is_busy() {
+                defer(|d| d.paint = true);
+            } else {
+                with_state(hwnd, |s| s.paint(hwnd));
+            }
+            unsafe {
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
 
-        WM_POINTERENTER => {
-            if !state_ptr.is_null() && pointer_type_from_wparam(wparam) == Some(PointerKind::Pen) {
-                unsafe {
-                    (*state_ptr).pen_in_range = true;
-                }
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            if !is_busy() && with_state(hwnd, |s| s.handle_setcursor(hwnd)) == Some(true) {
+                return LRESULT(1);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
-        WM_POINTERLEAVE => {
-            if !state_ptr.is_null() && pointer_type_from_wparam(wparam) == Some(PointerKind::Pen) {
-                unsafe {
-                    (*state_ptr).pen_in_range = false;
+        WM_POINTERENTER | WM_POINTERLEAVE => {
+            if pointer_type_from_wparam(wparam) == Some(PointerKind::Pen) {
+                let entering = msg == WM_POINTERENTER;
+                // Campo simple: lo actualizamos aunque la app esté ocupada
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+                if !ptr.is_null() && !is_busy() {
+                    unsafe {
+                        (*ptr).pen_in_range = entering;
+                    }
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
-            if !state_ptr.is_null() {
-                let res = unsafe { (*state_ptr).handle_pointer(hwnd, msg, wparam) };
-                if res == PointerResult::Consumed {
-                    return LRESULT(0);
-                }
+            if let Some(PointerResult::Consumed) = with_state(hwnd, |s| s.handle_pointer(hwnd, msg, wparam)) {
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    (*state_ptr).handle_mouse(hwnd, msg, lparam);
-                }
-            }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN => {
+            with_state(hwnd, |s| s.handle_mouse(hwnd, msg, lparam));
             LRESULT(0)
         }
 
-        WM_MOUSEWHEEL => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    (*state_ptr).handle_wheel(hwnd, wparam);
-                }
-            }
+        WM_CAPTURECHANGED => {
+            with_state(hwnd, |s| s.handle_capture_lost(hwnd));
             LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            with_state(hwnd, |s| s.handle_wheel(hwnd, msg, wparam, lparam));
+            // WM_MOUSEHWHEEL debe devolver TRUE para que el driver siga enviando eventos
+            LRESULT(if msg == WM_MOUSEHWHEEL { 1 } else { 0 })
         }
 
         WM_KEYDOWN => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    (*state_ptr).handle_key(hwnd, wparam);
-                }
-            }
+            with_state(hwnd, |s| s.handle_key(hwnd, wparam));
             LRESULT(0)
         }
 
         WM_CHAR => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    (*state_ptr).handle_char(hwnd, wparam);
-                }
-            }
+            with_state(hwnd, |s| s.handle_char(hwnd, wparam));
             LRESULT(0)
         }
 
         WM_TIMER => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    (*state_ptr).handle_timer(hwnd, wparam);
-                }
+            with_state(hwnd, |s| s.handle_timer(hwnd, wparam));
+            LRESULT(0)
+        }
+
+        WM_DROPFILES => {
+            if with_state(hwnd, |s| s.handle_drop(hwnd, wparam)).is_none() {
+                unsafe { DragFinish(HDROP(wparam.0 as *mut _)) };
+            }
+            LRESULT(0)
+        }
+
+        WM_COPYDATA => {
+            let handled = with_state(hwnd, |s| s.handle_copydata(hwnd, lparam)).unwrap_or(false);
+            LRESULT(handled as isize)
+        }
+
+        WM_APP_WAKE => {
+            if is_busy() {
+                defer(|d| d.wake = true);
+            } else {
+                with_state(hwnd, |s| {
+                    let changed = s.handler.on_wake();
+                    s.after_event(hwnd, changed);
+                });
             }
             LRESULT(0)
         }
 
         WM_CLOSE => {
-            if !state_ptr.is_null() {
-                let allow_close = unsafe { (*state_ptr).handler.on_close_request() };
-                if !allow_close {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                    return LRESULT(0);
-                }
+            if is_busy() {
+                defer(|d| d.close = true);
+                return LRESULT(0);
             }
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+            let allow_close = with_state(hwnd, |s| {
+                let allow = s.handler.on_close_request();
+                if !allow {
+                    s.after_event(hwnd, true);
+                }
+                allow
+            })
+            .unwrap_or(true);
+            if allow_close {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
