@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use platform::{Color, Painter, Rect};
 
+use crate::ink::dist_sq_point_to_segment;
+
 const SHAPE_HOLD_DELAY: Duration = Duration::from_millis(350);
 
 /// Tipos de formas geométricas disponibles en el popover de Formas.
@@ -178,6 +180,83 @@ impl ShapeLayer {
                 s.deleted_rev = None;
             }
         }
+    }
+
+    /// Busca la forma visible más reciente en `(x, y)` (para la herramienta `Selector`).
+    pub fn hit_test(&self, page_index: u32, x: f32, y: f32, rev: u64) -> Option<usize> {
+        let r_sq = 12.0 * 12.0;
+        for (i, s) in self.shapes.iter().enumerate().rev() {
+            if s.page_index != page_index
+                || !(s.created_rev <= rev && s.deleted_rev.is_none_or(|d| d > rev))
+            {
+                continue;
+            }
+            let hit = match s.kind {
+                ShapeKind::Line | ShapeKind::Arrow => {
+                    dist_sq_point_to_segment(x, y, s.x1, s.y1, s.x2, s.y2) <= r_sq
+                }
+                ShapeKind::Rect | ShapeKind::Circle => {
+                    let min_x = s.x1.min(s.x2) - 8.0;
+                    let max_x = s.x1.max(s.x2) + 8.0;
+                    let min_y = s.y1.min(s.y2) - 8.0;
+                    let max_y = s.y1.max(s.y2) + 8.0;
+                    x >= min_x && x <= max_x && y >= min_y && y <= max_y
+                }
+            };
+            if hit {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn move_by(&mut self, idx: usize, dx: f32, dy: f32) {
+        if let Some(s) = self.shapes.get_mut(idx) {
+            s.x1 += dx;
+            s.y1 += dy;
+            s.x2 += dx;
+            s.y2 += dy;
+        }
+    }
+
+    /// Redimensiona la forma arrastrando el tirador inferior derecho (o extremo final en líneas/flechas).
+    pub fn resize_to(&mut self, idx: usize, px: f32, py: f32, constrain: bool) {
+        let Some(s) = self.shapes.get_mut(idx) else {
+            return;
+        };
+        match s.kind {
+            ShapeKind::Line | ShapeKind::Arrow => {
+                if constrain {
+                    constrain_shape(s, px, py);
+                } else {
+                    s.x2 = px;
+                    s.y2 = py;
+                }
+            }
+            ShapeKind::Rect | ShapeKind::Circle => {
+                let min_x = s.x1.min(s.x2);
+                let min_y = s.y1.min(s.y2);
+                s.x1 = min_x;
+                s.y1 = min_y;
+                let nx = px.max(min_x + 12.0);
+                let ny = py.max(min_y + 12.0);
+                if constrain {
+                    constrain_shape(s, nx, ny);
+                } else {
+                    s.x2 = nx;
+                    s.y2 = ny;
+                }
+            }
+        }
+    }
+
+    pub fn bounds_of(&self, idx: usize) -> Option<Rect> {
+        let s = self.shapes.get(idx)?;
+        let min_x = s.x1.min(s.x2) - 6.0;
+        let min_y = s.y1.min(s.y2) - 6.0;
+        let w = (s.x2 - s.x1).abs() + 12.0;
+        let h = (s.y2 - s.y1).abs() + 12.0;
+        Some(Rect { x: min_x, y: min_y, w, h })
     }
 
     /// Borra cualquier forma visible en `rev` que intersecte `area` (para scribble-to-erase).

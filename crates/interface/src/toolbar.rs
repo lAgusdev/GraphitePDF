@@ -15,7 +15,7 @@ use graphite_core::{
 use pdf::Document as PdfDocument;
 use platform::{
     Color, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerKind, PointerPhase,
-    PointerResult, Rect, TextAlign,
+    PointerResult, Rect, SpellError, TextAlign,
 };
 
 use crate::{
@@ -273,7 +273,10 @@ enum HoverTarget {
     WidthSave,
     ToggleAutoStraighten,
     ToggleScribbleErase,
+    ToggleStabilizer,
+    InkToTextBtn,
     ToggleAutoShapeSnap,
+    SpellSuggestion(usize),
     PrevPage,
     NextPage,
     ZoomOut,
@@ -338,6 +341,29 @@ struct RenameDialog {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectedItem {
+    TextBox(usize),
+    Shape(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectDragMode {
+    Move,
+    Resize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectDrag {
+    page_index: u32,
+    item: SelectedItem,
+    mode: SelectDragMode,
+    was_already_selected: bool,
+    last_px: f32,
+    last_py: f32,
+    moved: bool,
+}
+
 const STRIP_H: f32 = 40.0;
 
 const ALL_PEN_STYLES: [PenStyle; 3] = [PenStyle::Pen, PenStyle::Brush, PenStyle::Highlighter];
@@ -365,7 +391,9 @@ pub struct UiState {
     pub active_stroke_width: f32,
     pub auto_straighten_enabled: bool,
     pub scribble_erase_enabled: bool,
+    pub stabilizer_enabled: bool,
     pub auto_shape_snap_enabled: bool,
+    spell_errors: Vec<SpellError>,
     pub preset_colors: Vec<u32>,
     pub active_color_hex: u32,
     pub color_picker: ColorPickerModal,
@@ -382,6 +410,8 @@ pub struct UiState {
     creating_folder: bool,
     new_folder_name: String,
     home_drag: Option<HomeDrag>,
+    selected_item: Option<(u32, SelectedItem)>,
+    select_drag: Option<SelectDrag>,
     touch_points: Vec<(u32, f32, f32)>,
     touch_tap_start: Option<Instant>,
     touch_max_fingers: usize,
@@ -474,7 +504,9 @@ impl UiState {
             active_stroke_width: 2.8,
             auto_straighten_enabled: true,
             scribble_erase_enabled: true,
+            stabilizer_enabled: true,
             auto_shape_snap_enabled: true,
+            spell_errors: Vec::new(),
             preset_colors: initial_presets,
             active_color_hex: base_ink,
             color_picker: ColorPickerModal::new(0xA855F7),
@@ -491,6 +523,8 @@ impl UiState {
             creating_folder: false,
             new_folder_name: String::new(),
             home_drag: None,
+            selected_item: None,
+            select_drag: None,
             touch_points: Vec::new(),
             touch_tap_start: None,
             touch_max_fingers: 0,
@@ -1069,7 +1103,7 @@ impl UiState {
     }
 
     fn rename_modal_rect(&self) -> Rect {
-        let w = 400.0_f32.min((self.last_width - 40.0).max(300.0));
+        let w = 436.0_f32.min((self.last_width - 40.0).max(320.0));
         let h = 168.0;
         Rect {
             x: (self.last_width - w) * 0.5,
@@ -1251,13 +1285,98 @@ impl UiState {
         if self.show_right_colors() && self.right_color_dock_rect().contains(x, y) {
             return true;
         }
+        if !self.spell_errors.is_empty() && self.spell_bar_rect().contains(x, y) {
+            return true;
+        }
         if self.color_picker.contains(self.last_width, self.last_height, x, y) {
             return true;
         }
         false
     }
 
+    fn refresh_spell_check(&mut self) {
+        self.spell_errors.clear();
+        if let Screen::Notebook(idx) = self.screen
+            && let Some(tab) = self.tabs.get(idx)
+            && let Some(text) = tab.text_boxes.active_text()
+        {
+            self.spell_errors = platform::check_spelling(text, self.lang == Lang::Es);
+        }
+    }
+
+    fn apply_spell_suggestion(&mut self, suggestion_idx: usize) -> bool {
+        let Some(first_err) = self.spell_errors.first().cloned() else {
+            return false;
+        };
+        let Some(replacement) = first_err.suggestions.get(suggestion_idx) else {
+            return false;
+        };
+        if let Screen::Notebook(idx) = self.screen
+            && let Some(tab) = self.tabs.get_mut(idx)
+            && tab
+                .text_boxes
+                .replace_active_range(first_err.start, first_err.len, replacement)
+        {
+            tab.dirty = true;
+            self.autosave_tab(idx);
+            self.refresh_spell_check();
+            return true;
+        }
+        false
+    }
+
+    fn convert_handwriting_to_text(&mut self) -> bool {
+        let Screen::Notebook(idx) = self.screen else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(idx) else {
+            return false;
+        };
+        let page = tab.current_page;
+        let (strokes, anchor) = tab.ink.handwriting_strokes_on_page(page, tab.current_rev);
+        if strokes.is_empty() {
+            self.status_hint = Some(
+                self.lang
+                    .tr(
+                        "No hay trazos manuscritos en esta página",
+                        "No handwritten strokes on this page",
+                    )
+                    .to_string(),
+            );
+            return true;
+        }
+        let Some((ax, ay)) = anchor else {
+            return false;
+        };
+
+        match platform::recognize_handwriting(&strokes, self.lang == Lang::Es) {
+            Ok(recognized) => {
+                let color_hex = self.active_color_hex();
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    let rev = tab.begin_new_revision();
+                    tab.ink.soft_delete_handwriting_on_page(page, rev);
+                    tab.text_boxes
+                        .add_box(page, ax, ay, recognized, color_hex, 16.0, rev);
+                    self.autosave_tab(idx);
+                }
+                self.status_hint = Some(
+                    self.lang
+                        .tr(
+                            "Escritura convertida a texto (Ctrl+Z para deshacer)",
+                            "Handwriting converted to text (Ctrl+Z to undo)",
+                        )
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                self.status_hint = Some(err);
+            }
+        }
+        true
+    }
+
     fn finish_active_text(&mut self) {
+        self.spell_errors.clear();
         if let Screen::Notebook(idx) = self.screen
             && let Some(tab) = self.tabs.get_mut(idx)
         {
@@ -1380,11 +1499,169 @@ impl UiState {
         }
 
         let using_eraser = event.is_eraser || self.active_tool == Tool::Eraser;
+        let using_select = !using_eraser && self.active_tool == Tool::Select;
         let using_pen = !using_eraser && self.active_tool == Tool::Pen;
         let using_shapes = !using_eraser && self.active_tool == Tool::Shapes;
         let using_text = !using_eraser && self.active_tool == Tool::Text;
-        if !using_pen && !using_eraser && !using_shapes && !using_text {
+        if !using_select && !using_pen && !using_eraser && !using_shapes && !using_text {
             return PointerResult::Ignored;
+        }
+
+        if using_select {
+            return match event.phase {
+                PointerPhase::Down => {
+                    if self.is_over_ui(tab_idx, event.x, event.y) {
+                        return PointerResult::Ignored;
+                    }
+                    let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
+                    else {
+                        let had = self.selected_item.take().is_some();
+                        self.select_drag = None;
+                        self.finish_active_text();
+                        return if had {
+                            PointerResult::Consumed
+                        } else {
+                            PointerResult::Ignored
+                        };
+                    };
+
+                    // 1. Si ya hay un objeto seleccionado en esta página, revisar primero su tirador de tamaño
+                    if let Some((sel_page, sel_item)) = self.selected_item
+                        && sel_page == page_idx
+                        && let Some(tab) = self.tabs.get(tab_idx)
+                    {
+                        let handle_pt = match sel_item {
+                            SelectedItem::TextBox(i) => {
+                                tab.text_boxes.bounds_of(i).map(|b| (b.x + b.w, b.y + b.h))
+                            }
+                            SelectedItem::Shape(i) => tab.shapes.shapes.get(i).map(|s| {
+                                if matches!(s.kind, ShapeKind::Line | ShapeKind::Arrow) {
+                                    (s.x2, s.y2)
+                                } else {
+                                    (s.x1.max(s.x2) + 6.0, s.y1.max(s.y2) + 6.0)
+                                }
+                            }),
+                        };
+                        if let Some((hx, hy)) = handle_pt
+                            && (px - hx).hypot(py - hy) <= 16.0
+                        {
+                            self.finish_active_text();
+                            self.select_drag = Some(SelectDrag {
+                                page_index: page_idx,
+                                item: sel_item,
+                                mode: SelectDragMode::Resize,
+                                was_already_selected: true,
+                                last_px: px,
+                                last_py: py,
+                                moved: false,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                    }
+
+                    // 2. Buscar si el clic cayó sobre un cuadro de texto o una forma
+                    let found = if let Some(tab) = self.tabs.get(tab_idx) {
+                        let rev = tab.current_rev;
+                        tab.text_boxes
+                            .hit_test(page_idx, px, py, rev)
+                            .map(SelectedItem::TextBox)
+                            .or_else(|| {
+                                tab.shapes
+                                    .hit_test(page_idx, px, py, rev)
+                                    .map(SelectedItem::Shape)
+                            })
+                    } else {
+                        None
+                    };
+
+                    if let Some(item) = found {
+                        let was_already = self.selected_item == Some((page_idx, item));
+                        if !was_already {
+                            self.finish_active_text();
+                        }
+                        self.selected_item = Some((page_idx, item));
+                        self.select_drag = Some(SelectDrag {
+                            page_index: page_idx,
+                            item,
+                            mode: SelectDragMode::Move,
+                            was_already_selected: was_already,
+                            last_px: px,
+                            last_py: py,
+                            moved: false,
+                        });
+                        return PointerResult::Consumed;
+                    }
+
+                    // 3. Clic fuera de cualquier objeto: deseleccionar y cerrar edición de texto
+                    let had = self.selected_item.take().is_some();
+                    self.select_drag = None;
+                    self.finish_active_text();
+                    if had {
+                        PointerResult::Consumed
+                    } else {
+                        PointerResult::Ignored
+                    }
+                }
+                PointerPhase::Move => {
+                    let Some(mut drag) = self.select_drag else {
+                        return PointerResult::Ignored;
+                    };
+                    if let Some((page_idx, px, py)) = self.screen_to_page(tab_idx, event.x, event.y)
+                        && page_idx == drag.page_index
+                        && let Some(tab) = self.tabs.get_mut(tab_idx)
+                    {
+                        let dx = px - drag.last_px;
+                        let dy = py - drag.last_py;
+                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                            match drag.mode {
+                                SelectDragMode::Move => {
+                                    tab.text_boxes.finish_editing();
+                                    match drag.item {
+                                        SelectedItem::TextBox(i) => {
+                                            tab.text_boxes.move_by(i, dx, dy)
+                                        }
+                                        SelectedItem::Shape(i) => tab.shapes.move_by(i, dx, dy),
+                                    }
+                                }
+                                SelectDragMode::Resize => match drag.item {
+                                    SelectedItem::TextBox(i) => {
+                                        tab.text_boxes.resize_font_to(i, px, py)
+                                    }
+                                    SelectedItem::Shape(i) => {
+                                        tab.shapes.resize_to(i, px, py, event.shift)
+                                    }
+                                },
+                            }
+                            drag.last_px = px;
+                            drag.last_py = py;
+                            drag.moved = true;
+                            self.select_drag = Some(drag);
+                        }
+                    }
+                    PointerResult::Consumed
+                }
+                PointerPhase::Up => {
+                    let Some(drag) = self.select_drag.take() else {
+                        return PointerResult::Ignored;
+                    };
+                    if drag.moved {
+                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                            tab.dirty = true;
+                        }
+                        self.autosave_tab(tab_idx);
+                    } else if drag.was_already_selected
+                        && drag.mode == SelectDragMode::Move
+                        && let SelectedItem::TextBox(i) = drag.item
+                    {
+                        // Tocar un cuadro de texto ya seleccionado permite editarlo directamente
+                        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                            tab.text_boxes.start_editing(i);
+                        }
+                        self.refresh_spell_check();
+                    }
+                    PointerResult::Consumed
+                }
+            };
         }
 
         match event.phase {
@@ -1418,6 +1695,7 @@ impl UiState {
                             tab.max_rev = rev;
                             tab.dirty = true;
                         }
+                        self.refresh_spell_check();
                     } else {
                         tab.text_boxes.finish_editing();
                         if using_eraser {
@@ -1483,7 +1761,13 @@ impl UiState {
                     } else if using_shapes {
                         tab.shapes.update(page_idx, px, py, event.shift);
                     } else {
-                        tab.ink.push_point(page_idx, px, py, event.pressure);
+                        tab.ink.push_point(
+                            page_idx,
+                            px,
+                            py,
+                            event.pressure,
+                            self.stabilizer_enabled,
+                        );
                     }
                     return PointerResult::Consumed;
                 }
@@ -1954,7 +2238,7 @@ impl UiState {
         let panel_tool = self.left_panel_tool();
         let mode_count = if panel_tool == Tool::Pen { 3 } else { 4 };
         let preset_count = self.stroke_widths.len();
-        let toggle_count = if panel_tool == Tool::Pen { 2 } else { 1 };
+        let toggle_count = if panel_tool == Tool::Pen { 4 } else { 1 };
         // Arriba: modos (34px c/u) + sep (12) + presets grosor (28px c/u) + stepper (+/val/-, 62px)
         // + favorito ★ (28px) + sep (12) + toggles (34px c/u) + padding (20px)
         let h = 16.0
@@ -2034,7 +2318,7 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
-            y: p.y + p.h - 76.0,
+            y: p.y + p.h - 144.0,
             w: 34.0,
             h: 30.0,
         }
@@ -2044,9 +2328,49 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
+            y: p.y + p.h - 110.0,
+            w: 34.0,
+            h: 30.0,
+        }
+    }
+
+    fn toggle_stabilizer_rect(&self) -> Rect {
+        let p = self.left_panel_rect();
+        Rect {
+            x: p.x + 7.0,
+            y: p.y + p.h - 76.0,
+            w: 34.0,
+            h: 30.0,
+        }
+    }
+
+    fn ink_to_text_rect(&self) -> Rect {
+        let p = self.left_panel_rect();
+        Rect {
+            x: p.x + 7.0,
             y: p.y + p.h - 42.0,
             w: 34.0,
             h: 30.0,
+        }
+    }
+
+    fn spell_bar_rect(&self) -> Rect {
+        let w = 420.0_f32.min((self.last_width - 32.0).max(260.0));
+        Rect {
+            x: ((self.last_width - w) * 0.5).max(16.0),
+            y: (self.last_height - 98.0).max(120.0),
+            w,
+            h: 34.0,
+        }
+    }
+
+    fn spell_suggestion_rect(&self, idx: usize) -> Rect {
+        let b = self.spell_bar_rect();
+        Rect {
+            x: b.x + 126.0 + (idx as f32) * 94.0,
+            y: b.y + 4.0,
+            w: 88.0,
+            h: 26.0,
         }
     }
 
@@ -2362,6 +2686,15 @@ impl UiState {
                 if self.color_picker.contains(self.last_width, self.last_height, x, y) {
                     return Some(HoverTarget::ColorPickerArea);
                 }
+                if !self.spell_errors.is_empty()
+                    && let Some(first) = self.spell_errors.first()
+                {
+                    for i in 0..first.suggestions.len().min(3) {
+                        if self.spell_suggestion_rect(i).contains(x, y) {
+                            return Some(HoverTarget::SpellSuggestion(i));
+                        }
+                    }
+                }
                 if self.show_left_panel() {
                     if self.active_tool == Tool::Pen {
                         for (i, &style) in ALL_PEN_STYLES.iter().enumerate() {
@@ -2374,6 +2707,12 @@ impl UiState {
                         }
                         if self.toggle_scribble_rect().contains(x, y) {
                             return Some(HoverTarget::ToggleScribbleErase);
+                        }
+                        if self.toggle_stabilizer_rect().contains(x, y) {
+                            return Some(HoverTarget::ToggleStabilizer);
+                        }
+                        if self.ink_to_text_rect().contains(x, y) {
+                            return Some(HoverTarget::InkToTextBtn);
                         }
                     } else if self.active_tool == Tool::Shapes {
                         for (i, &kind) in ALL_SHAPES.iter().enumerate() {
@@ -2555,7 +2894,7 @@ impl UiState {
         if let Some(dlg) = self.rename_dialog.clone() {
             if let MouseEvent::Down { x, y } = event {
                 let m = self.rename_modal_rect();
-                let del_r = Rect { x: m.x + 20.0, y: m.y + m.h - 48.0, w: 84.0, h: 32.0 };
+                let del_r = Rect { x: m.x + 20.0, y: m.y + m.h - 48.0, w: 126.0, h: 32.0 };
                 let cancel_r = Rect { x: m.x + m.w - 204.0, y: m.y + m.h - 48.0, w: 88.0, h: 32.0 };
                 let save_r = Rect { x: m.x + m.w - 108.0, y: m.y + m.h - 48.0, w: 88.0, h: 32.0 };
                 if !m.contains(x, y) || cancel_r.contains(x, y) {
@@ -2566,14 +2905,46 @@ impl UiState {
                     self.apply_rename_dialog();
                     return true;
                 }
-                if let RenameTarget::Folder(fid) = dlg.target
-                    && del_r.contains(x, y)
-                {
-                    if let Some(lib) = &self.library {
-                        lib.delete_folder(fid);
-                    }
-                    if self.selected_folder == Some(fid) {
-                        self.selected_folder = None;
+                if del_r.contains(x, y) {
+                    let internal_dir = graphite_core::internal_notebooks_dir();
+                    match dlg.target {
+                        RenameTarget::Folder(fid) => {
+                            if let Some(lib) = &self.library {
+                                lib.delete_folder(fid);
+                            }
+                            if self.selected_folder == Some(fid) {
+                                self.selected_folder = None;
+                            }
+                            self.expanded_folders.remove(&fid);
+                        }
+                        RenameTarget::Tab(idx) => {
+                            if let Some(tab) = self.tabs.get(idx) {
+                                if let Some(p) = tab.file_path.clone() {
+                                    if let Some(lib) = &self.library {
+                                        lib.delete_recent(&p);
+                                    }
+                                    if p.starts_with(&internal_dir) {
+                                        let _ = std::fs::remove_file(&p);
+                                    }
+                                }
+                                self.remove_tab_unchecked(idx);
+                            }
+                        }
+                        RenameTarget::Recent(path) => {
+                            if let Some(lib) = &self.library {
+                                lib.delete_recent(&path);
+                            }
+                            if path.starts_with(&internal_dir) {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            if let Some(open_idx) = self
+                                .tabs
+                                .iter()
+                                .position(|tb| tb.file_path.as_deref() == Some(path.as_path()))
+                            {
+                                self.remove_tab_unchecked(open_idx);
+                            }
+                        }
                     }
                     self.rename_dialog = None;
                     self.refresh_library();
@@ -2955,6 +3326,8 @@ impl UiState {
                 }
                 Some(HoverTarget::Tool(tool)) => {
                     self.finish_active_text();
+                    self.selected_item = None;
+                    self.select_drag = None;
                     let prev_left = self.show_left_panel();
                     let prev_right = self.show_right_colors();
                     let prev_tool = self.active_tool;
@@ -3055,6 +3428,12 @@ impl UiState {
                     self.scribble_erase_enabled = !self.scribble_erase_enabled;
                     true
                 }
+                Some(HoverTarget::ToggleStabilizer) => {
+                    self.stabilizer_enabled = !self.stabilizer_enabled;
+                    true
+                }
+                Some(HoverTarget::InkToTextBtn) => self.convert_handwriting_to_text(),
+                Some(HoverTarget::SpellSuggestion(idx)) => self.apply_spell_suggestion(idx),
                 Some(HoverTarget::ToggleAutoShapeSnap) => {
                     self.auto_shape_snap_enabled = !self.auto_shape_snap_enabled;
                     true
@@ -3444,7 +3823,10 @@ impl UiState {
                     let changed = tab.text_boxes.backspace();
                     if changed {
                         tab.dirty = true;
-                        self.autosave_tab(idx);
+                        // Si ya había errores visibles, actualizamos; evitamos grabar SQLite por cada tecla
+                        if !self.spell_errors.is_empty() {
+                            self.refresh_spell_check();
+                        }
                     }
                     changed
                 }
@@ -3452,13 +3834,14 @@ impl UiState {
                     let changed = tab.text_boxes.newline();
                     if changed {
                         tab.dirty = true;
-                        self.autosave_tab(idx);
+                        self.refresh_spell_check();
                     }
                     changed
                 }
                 Key::Escape => {
                     let finished = tab.text_boxes.finish_editing();
                     if finished {
+                        self.spell_errors.clear();
                         self.autosave_tab(idx);
                     }
                     finished
@@ -3557,7 +3940,10 @@ impl UiState {
             let changed = tab.text_boxes.push_char(ch);
             if changed {
                 tab.dirty = true;
-                self.autosave_tab(idx);
+                // Revisar ortografía al terminar cada palabra (espacio o puntuación), sin bloquear por tecla
+                if ch.is_whitespace() || matches!(ch, '.' | ',' | ';' | ':' | '!' | '?') {
+                    self.refresh_spell_check();
+                }
             }
             return changed;
         }
@@ -3758,9 +4144,10 @@ impl UiState {
         painter.fill_rounded_rect(m, 14.0, t.pill_bg);
         painter.stroke_rounded_rect(m, 14.0, t.border, 1.2);
 
+        let l = self.lang;
         let heading = match dlg.target {
-            RenameTarget::Folder(_) => "Renombrar carpeta",
-            _ => "Renombrar cuaderno",
+            RenameTarget::Folder(_) => l.tr("Renombrar carpeta", "Rename folder"),
+            _ => l.tr("Renombrar cuaderno", "Rename notebook"),
         };
         painter.draw_text(
             heading,
@@ -3784,29 +4171,38 @@ impl UiState {
             t.text_primary,
         );
 
-        if matches!(dlg.target, RenameTarget::Folder(_)) {
-            let del_r = Rect { x: m.x + 20.0, y: m.y + m.h - 48.0, w: 84.0, h: 32.0 };
-            painter.fill_rounded_rect(del_r, 8.0, t.card_bg);
-            painter.stroke_rounded_rect(del_r, 8.0, Color::from_hex_alpha(0xEF4444, 0.55), 1.0);
-            painter.draw_text(
-                "Eliminar",
-                del_r,
-                12.0,
-                false,
-                TextAlign::Center,
-                Color::from_hex(0xEF4444),
-            );
-        }
+        let del_r = Rect { x: m.x + 20.0, y: m.y + m.h - 48.0, w: 126.0, h: 32.0 };
+        let del_label = match dlg.target {
+            RenameTarget::Folder(_) => l.tr("Borrar carpeta", "Delete folder"),
+            _ => l.tr("Borrar cuaderno", "Delete notebook"),
+        };
+        painter.fill_rounded_rect(del_r, 8.0, t.card_bg);
+        painter.stroke_rounded_rect(del_r, 8.0, Color::from_hex_alpha(0xEF4444, 0.55), 1.0);
+        painter.draw_text(
+            del_label,
+            del_r,
+            12.0,
+            false,
+            TextAlign::Center,
+            Color::from_hex(0xEF4444),
+        );
 
         let cancel_r = Rect { x: m.x + m.w - 204.0, y: m.y + m.h - 48.0, w: 88.0, h: 32.0 };
         painter.fill_rounded_rect(cancel_r, 8.0, t.card_bg);
         painter.stroke_rounded_rect(cancel_r, 8.0, t.border, 1.0);
-        painter.draw_text("Cancelar", cancel_r, 12.0, false, TextAlign::Center, t.text_primary);
+        painter.draw_text(
+            l.tr("Cancelar", "Cancel"),
+            cancel_r,
+            12.0,
+            false,
+            TextAlign::Center,
+            t.text_primary,
+        );
 
         let save_r = Rect { x: m.x + m.w - 108.0, y: m.y + m.h - 48.0, w: 88.0, h: 32.0 };
         painter.fill_rounded_rect(save_r, 8.0, t.btn_active);
         painter.draw_text(
-            "Guardar",
+            l.tr("Guardar", "Save"),
             save_r,
             12.0,
             true,
@@ -4114,6 +4510,40 @@ impl UiState {
                     t.accent,
                     rev,
                 );
+                // Marco de selección persistente + tirador circular de redimensión en la esquina inferior derecha
+                if self.active_tool == Tool::Select
+                    && let Some((sel_page, sel_item)) = self.selected_item
+                    && sel_page == visible.index
+                {
+                    let sx = visible.rect.w / src_w;
+                    let sy = visible.rect.h / src_h;
+                    let bounds = match sel_item {
+                        SelectedItem::TextBox(i) => tab.text_boxes.bounds_of(i),
+                        SelectedItem::Shape(i) => tab.shapes.bounds_of(i),
+                    };
+                    if let Some(b) = bounds {
+                        let sel_r = Rect {
+                            x: visible.rect.x + b.x * sx - 3.0,
+                            y: visible.rect.y + b.y * sy - 3.0,
+                            w: b.w * sx + 6.0,
+                            h: b.h * sy + 6.0,
+                        };
+                        painter.stroke_rounded_rect(sel_r, 6.0, t.accent, 1.5);
+
+                        let (hx, hy) = match sel_item {
+                            SelectedItem::TextBox(_) => (sel_r.x + sel_r.w, sel_r.y + sel_r.h),
+                            SelectedItem::Shape(i) => tab
+                                .shapes
+                                .shapes
+                                .get(i)
+                                .filter(|s| matches!(s.kind, ShapeKind::Line | ShapeKind::Arrow))
+                                .map(|s| (visible.rect.x + s.x2 * sx, visible.rect.y + s.y2 * sy))
+                                .unwrap_or((sel_r.x + sel_r.w, sel_r.y + sel_r.h)),
+                        };
+                        painter.fill_circle(hx, hy, 6.0, Color::from_hex(0xFFFFFF));
+                        painter.stroke_circle(hx, hy, 6.0, t.accent, 2.0);
+                    }
+                }
                 painter.stroke_rounded_rect(visible.rect, 2.0, t.border, 1.0);
             }
         }
@@ -4355,7 +4785,7 @@ impl UiState {
 
             // Separador sutil antes de los íconos toggle de asistencia
             let sep2_y = if panel_tool == Tool::Pen {
-                p.y + p.h - 84.0
+                p.y + p.h - 152.0
             } else {
                 p.y + p.h - 50.0
             };
@@ -4402,6 +4832,51 @@ impl UiState {
                 if sr_hover {
                     let st = if self.scribble_erase_enabled { "ON" } else { "OFF" };
                     tooltip = Some((sr.y + sr.h * 0.5, format!("Tachar para borrar ({st})")));
+                }
+
+                // Toggle Estabilizador de escritura (One Euro Filter)
+                let mut st_r = self.toggle_stabilizer_rect();
+                st_r.x += slide_x;
+                let st_hover = self.hover == Some(HoverTarget::ToggleStabilizer);
+                if self.stabilizer_enabled {
+                    painter.fill_rounded_rect(st_r, 15.0, t.btn_active);
+                } else if st_hover {
+                    painter.fill_rounded_rect(st_r, 15.0, t.btn_hover);
+                }
+                painter.draw_text(
+                    "~",
+                    st_r,
+                    16.0,
+                    true,
+                    TextAlign::Center,
+                    if self.stabilizer_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
+                );
+                if st_hover {
+                    let st = if self.stabilizer_enabled { "ON" } else { "OFF" };
+                    tooltip = Some((
+                        st_r.y + st_r.h * 0.5,
+                        format!(
+                            "{} ({st})",
+                            self.lang.tr("Estabilizador de escritura", "Handwriting stabilizer")
+                        ),
+                    ));
+                }
+
+                // Botón Convertir escritura manuscrita a texto (Windows Ink-to-Text)
+                let mut ocr_r = self.ink_to_text_rect();
+                ocr_r.x += slide_x;
+                let ocr_hover = self.hover == Some(HoverTarget::InkToTextBtn);
+                if ocr_hover {
+                    painter.fill_rounded_rect(ocr_r, 15.0, t.btn_hover);
+                }
+                painter.draw_text("Aa", ocr_r, 12.0, true, TextAlign::Center, t.text_primary);
+                if ocr_hover {
+                    tooltip = Some((
+                        ocr_r.y + ocr_r.h * 0.5,
+                        self.lang
+                            .tr("Convertir escritura a texto", "Handwriting to text")
+                            .to_string(),
+                    ));
                 }
             } else if panel_tool == Tool::Shapes {
                 // Toggle Auto-ajuste de formas 1:1 / 45° (solo ícono)
@@ -4499,6 +4974,41 @@ impl UiState {
         // 5. Ventana flotante del selector de color HSV con animación de entrada
         let picker_slide = 22.0 * (1.0 - ease_out_cubic(self.picker_anim));
         self.color_picker.draw(painter, w, h, t, picker_slide);
+
+        // 5.5 Barra flotante discreta de sugerencias ortográficas (solo mientras editás texto con errores)
+        if let Some(first_err) = self.spell_errors.first()
+            && !first_err.suggestions.is_empty()
+        {
+            let sb = self.spell_bar_rect();
+            draw_soft_shadow(painter, sb, 17.0, t.is_dark);
+            painter.fill_rounded_rect(sb, 17.0, t.pill_bg);
+            painter.stroke_rounded_rect(sb, 17.0, t.border, 1.0);
+
+            let word_lbl = format!("{} →", truncate_ellipsis(&first_err.word, 12));
+            painter.draw_text(
+                &word_lbl,
+                Rect { x: sb.x + 12.0, y: sb.y, w: 108.0, h: sb.h },
+                11.5,
+                true,
+                TextAlign::Left,
+                Color::from_hex(0xEF4444),
+            );
+            for (i, sugg) in first_err.suggestions.iter().take(3).enumerate() {
+                let sr = self.spell_suggestion_rect(i);
+                let is_h = self.hover == Some(HoverTarget::SpellSuggestion(i));
+                painter.fill_rounded_rect(sr, 12.0, if is_h { t.btn_active } else { t.card_bg });
+                painter.stroke_rounded_rect(sr, 12.0, t.border, 1.0);
+                let s_lbl = truncate_ellipsis(sugg, 11);
+                painter.draw_text(
+                    &s_lbl,
+                    sr,
+                    11.5,
+                    is_h,
+                    TextAlign::Center,
+                    if is_h { Color::from_hex(0xFFFFFF) } else { t.text_primary },
+                );
+            }
+        }
 
         // 6. Sombra sutil en la píldora inferior de navegación
         if let Some(tab) = tab {

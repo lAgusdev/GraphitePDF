@@ -49,6 +49,110 @@ impl TextBoxLayer {
         self.editing.is_some()
     }
 
+    /// Busca el cuadro de texto visible más reciente en `(x, y)` (para la herramienta `Selector`).
+    pub fn hit_test(&self, page_index: u32, x: f32, y: f32, rev: u64) -> Option<usize> {
+        for (i, b) in self.boxes.iter().enumerate().rev() {
+            if b.page_index == page_index
+                && b.created_rev <= rev
+                && b.deleted_rev.is_none_or(|d| d > rev)
+                && b.bounds_page().contains(x, y)
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn move_by(&mut self, idx: usize, dx: f32, dy: f32) {
+        if let Some(b) = self.boxes.get_mut(idx) {
+            b.x = (b.x + dx).max(0.0);
+            b.y = (b.y + dy).max(0.0);
+        }
+    }
+
+    /// Ajusta el tamaño de fuente del cuadro de texto arrastrando su tirador inferior derecho.
+    pub fn resize_font_to(&mut self, idx: usize, px: f32, py: f32) {
+        let Some(b) = self.boxes.get_mut(idx) else {
+            return;
+        };
+        let lines = b.text.split('\n').count().max(1) as f32;
+        let max_chars = b
+            .text
+            .split('\n')
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(6) as f32;
+        let target_h = (py - b.y - 12.0).max(10.0);
+        let target_w = (px - b.x - 24.0).max(20.0);
+        let from_h = target_h / (lines * 1.4);
+        let from_w = target_w / (max_chars * 0.62);
+        b.font_size = from_h.max(from_w * 0.75).clamp(10.0, 72.0);
+    }
+
+    pub fn start_editing(&mut self, idx: usize) {
+        if idx < self.boxes.len() {
+            self.editing = Some(idx);
+        }
+    }
+
+    pub fn bounds_of(&self, idx: usize) -> Option<Rect> {
+        self.boxes.get(idx).map(|b| b.bounds_page())
+    }
+
+    pub fn active_text(&self) -> Option<&str> {
+        self.editing
+            .and_then(|idx| self.boxes.get(idx))
+            .map(|tb| tb.text.as_str())
+    }
+
+    /// Reemplaza un rango en unidades UTF-16 dentro del cuadro de texto en edición (para corrector ortográfico).
+    pub fn replace_active_range(
+        &mut self,
+        start_u16: usize,
+        len_u16: usize,
+        replacement: &str,
+    ) -> bool {
+        let Some(idx) = self.editing else {
+            return false;
+        };
+        let Some(tb) = self.boxes.get_mut(idx) else {
+            return false;
+        };
+        let mut units: Vec<u16> = tb.text.encode_utf16().collect();
+        if start_u16 + len_u16 > units.len() {
+            return false;
+        }
+        let rep_u16: Vec<u16> = replacement.encode_utf16().collect();
+        units.splice(start_u16..start_u16 + len_u16, rep_u16);
+        tb.text = String::from_utf16_lossy(&units);
+        true
+    }
+
+    /// Inserta un cuadro de texto ya escrito (ej. desde reconocimiento de escritura a mano Ink-to-Text).
+    pub fn add_box(
+        &mut self,
+        page_index: u32,
+        x: f32,
+        y: f32,
+        text: String,
+        color_hex: u32,
+        font_size: f32,
+        rev: u64,
+    ) {
+        self.finish_editing();
+        self.boxes.push(TextBox {
+            page_index,
+            x,
+            y,
+            text,
+            color_hex,
+            font_size,
+            created_rev: rev,
+            deleted_rev: None,
+        });
+    }
+
     /// Al hacer clic con la herramienta `Texto`, edita un cuadro existente o crea uno nuevo.
     /// Devuelve `true` si creó un cuadro nuevo (para avanzar la revisión).
     pub fn click_at(

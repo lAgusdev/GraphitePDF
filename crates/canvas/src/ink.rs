@@ -72,11 +72,63 @@ pub struct Stroke {
     pub deleted_rev: Option<u64>,
 }
 
+/// Filtro adaptativo *One Euro Filter* en 2D: elimina el micro-temblor al escribir lento
+/// y mantiene latencia cero al mover rápido (0 heap allocations).
+#[derive(Debug, Clone, Copy)]
+struct OneEuroFilter2D {
+    x_prev: f32,
+    y_prev: f32,
+    dx_prev: f32,
+    dy_prev: f32,
+    last_time: Instant,
+}
+
+impl OneEuroFilter2D {
+    fn new(x: f32, y: f32) -> Self {
+        Self {
+            x_prev: x,
+            y_prev: y,
+            dx_prev: 0.0,
+            dy_prev: 0.0,
+            last_time: Instant::now(),
+        }
+    }
+
+    fn alpha(dt: f32, cutoff: f32) -> f32 {
+        let tau = 1.0 / (2.0 * std::f32::consts::PI * cutoff);
+        1.0 / (1.0 + tau / dt)
+    }
+
+    fn filter(&mut self, x: f32, y: f32) -> (f32, f32) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_time).as_secs_f32().clamp(0.002, 0.1);
+        self.last_time = now;
+
+        let a_d = Self::alpha(dt, 1.0);
+        let dx = (x - self.x_prev) / dt;
+        let dy = (y - self.y_prev) / dt;
+        let dx_hat = a_d * dx + (1.0 - a_d) * self.dx_prev;
+        let dy_hat = a_d * dy + (1.0 - a_d) * self.dy_prev;
+        self.dx_prev = dx_hat;
+        self.dy_prev = dy_hat;
+
+        let speed = dx_hat.hypot(dy_hat);
+        let cutoff = 1.6 + 0.025 * speed;
+        let a = Self::alpha(dt, cutoff);
+        let x_hat = a * x + (1.0 - a) * self.x_prev;
+        let y_hat = a * y + (1.0 - a) * self.y_prev;
+        self.x_prev = x_hat;
+        self.y_prev = y_hat;
+        (x_hat, y_hat)
+    }
+}
+
 /// Capa de tinta por cuaderno/PDF (100% Rust puro, sin `unsafe`).
 #[derive(Default)]
 pub struct InkLayer {
     pub strokes: Vec<Stroke>,
     pub active_stroke: Option<Stroke>,
+    filter: Option<OneEuroFilter2D>,
     last_move_at: Option<Instant>,
     hold_anchor: Option<(f32, f32)>,
     snapped_straight: bool,
@@ -112,12 +164,20 @@ impl InkLayer {
             created_rev: 0,
             deleted_rev: None,
         });
+        self.filter = Some(OneEuroFilter2D::new(x, y));
         self.last_move_at = Some(Instant::now());
         self.hold_anchor = Some((x, y));
         self.snapped_straight = false;
     }
 
-    pub fn push_point(&mut self, page_index: u32, x: f32, y: f32, pressure: f32) -> bool {
+    pub fn push_point(
+        &mut self,
+        page_index: u32,
+        x: f32,
+        y: f32,
+        pressure: f32,
+        stabilize: bool,
+    ) -> bool {
         let Some(stroke) = &mut self.active_stroke else {
             return false;
         };
@@ -140,25 +200,79 @@ impl InkLayer {
             }
         }
 
+        let (fx, fy) = if stabilize && let Some(f) = &mut self.filter {
+            f.filter(x, y)
+        } else {
+            (x, y)
+        };
+
         if let Some((ax, ay)) = self.hold_anchor {
-            let adx = x - ax;
-            let ady = y - ay;
+            let adx = fx - ax;
+            let ady = fy - ay;
             if adx * adx + ady * ady > 8.0 * 8.0 {
                 self.last_move_at = Some(Instant::now());
-                self.hold_anchor = Some((x, y));
+                self.hold_anchor = Some((fx, fy));
             }
         }
 
         if let Some(last) = stroke.points.last() {
-            let dx = x - last.x;
-            let dy = y - last.y;
+            let dx = fx - last.x;
+            let dy = fy - last.y;
             // Filtro mínimo para evitar duplicar puntos en el mismo lugar
             if dx * dx + dy * dy < 1.2 * 1.2 {
                 return false;
             }
         }
-        stroke.points.push(InkPoint { x, y, pressure });
+        stroke.points.push(InkPoint { x: fx, y: fy, pressure });
         true
+    }
+
+    /// Extrae los trazos visibles de lápiz/pincel de una página junto con su bounding box `(min_x, min_y)`
+    /// para reconocimiento de escritura a mano (Ink-to-Text).
+    pub fn handwriting_strokes_on_page(
+        &self,
+        page_index: u32,
+        current_rev: u64,
+    ) -> (Vec<Vec<(f32, f32)>>, Option<(f32, f32)>) {
+        let mut out = Vec::new();
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        for s in &self.strokes {
+            if s.page_index != page_index
+                || s.style == PenStyle::Highlighter
+                || s.created_rev > current_rev
+                || s.deleted_rev.is_some_and(|d| d <= current_rev)
+            {
+                continue;
+            }
+            let pts: Vec<(f32, f32)> = s.points.iter().map(|p| (p.x, p.y)).collect();
+            if pts.len() >= 2 {
+                for &(px, py) in &pts {
+                    min_x = min_x.min(px);
+                    min_y = min_y.min(py);
+                }
+                out.push(pts);
+            }
+        }
+        let anchor = if min_x.is_finite() && min_y.is_finite() {
+            Some((min_x, min_y))
+        } else {
+            None
+        };
+        (out, anchor)
+    }
+
+    /// Marca como borrados (reversibles con Ctrl+Z) los trazos de lápiz/pincel visibles de una página.
+    pub fn soft_delete_handwriting_on_page(&mut self, page_index: u32, rev: u64) {
+        for s in &mut self.strokes {
+            if s.page_index == page_index
+                && s.style != PenStyle::Highlighter
+                && s.created_rev < rev
+                && s.deleted_rev.is_none()
+            {
+                s.deleted_rev = Some(rev);
+            }
+        }
     }
 
     /// Si el usuario mantuvo la punta quieta ≥450 ms al final de un trazo, lo endereza a línea recta.
@@ -459,7 +573,7 @@ impl InkLayer {
 }
 
 /// Distancia al cuadrado entre un punto `(px, py)` y el segmento `(ax, ay) -> (bx, by)`.
-fn dist_sq_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+pub(crate) fn dist_sq_point_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     let abx = bx - ax;
     let aby = by - ay;
     let len_sq = abx * abx + aby * aby;

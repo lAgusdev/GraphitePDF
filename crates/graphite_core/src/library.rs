@@ -295,6 +295,14 @@ impl LibraryStore {
             .is_ok()
     }
 
+    pub fn delete_recent(&self, path: &Path) {
+        let path_str = path.to_string_lossy().to_string();
+        let _ = self.conn.execute(
+            "DELETE FROM recent_files WHERE path = ?1",
+            params![path_str],
+        );
+    }
+
     pub fn set_recent_folder(&self, path: &Path, folder_id: Option<i64>) {
         let path_str = path.to_string_lossy().to_string();
         let _ = self.conn.execute(

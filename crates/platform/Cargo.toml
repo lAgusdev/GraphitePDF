@@ -7,9 +7,11 @@ edition.workspace = true
 windows = { version = "0.101", features = [
     "Data_Pdf",
     "Foundation",
+    "Foundation_Collections",
     "Foundation_Numerics",
     "Storage",
     "Storage_Streams",
+    "UI_Input_Inking",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",
