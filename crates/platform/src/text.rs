@@ -258,3 +258,49 @@ pub fn text_range_rects(
     })
     .unwrap_or_default()
 }
+
+/// Una línea de un texto ajustado por DirectWrite.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TextLine {
+    /// Inicio de la línea en unidades UTF-16.
+    pub start: usize,
+    /// Largo en unidades UTF-16 (incluye espacios y salto de línea finales).
+    pub len: usize,
+    /// Distancia desde el borde superior del bloque hasta la línea base.
+    pub baseline_y: f32,
+    pub height: f32,
+}
+
+/// Cortes de línea exactamente iguales a los que se ven en pantalla (para exportar a PDF).
+pub fn text_lines(text: &str, size: f32, bold: bool, max_width: f32) -> Vec<TextLine> {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS;
+    with_engine(|e| {
+        let Some(layout) = e.layout(text, size, bold, max_width) else {
+            return Vec::new();
+        };
+        let mut count = 0u32;
+        let _ = unsafe { layout.GetLineMetrics(None, &mut count) };
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut buf = vec![DWRITE_LINE_METRICS::default(); count as usize];
+        if unsafe { layout.GetLineMetrics(Some(&mut buf), &mut count) }.is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        let mut start = 0usize;
+        let mut top = 0.0f32;
+        for m in buf.iter().take(count as usize) {
+            out.push(TextLine {
+                start,
+                len: m.length as usize,
+                baseline_y: top + m.baseline,
+                height: m.height,
+            });
+            start += m.length as usize;
+            top += m.height;
+        }
+        out
+    })
+    .unwrap_or_default()
+}

@@ -28,6 +28,12 @@ impl ContinuousLayout {
         Self { page_sizes }
     }
 
+    /// Diseño a partir de los tamaños de cada página (en el orden en que se muestran).
+    pub fn from_sizes(page_sizes: Vec<(f32, f32)>) -> Self {
+        let page_sizes = if page_sizes.is_empty() { vec![(595.0, 842.0)] } else { page_sizes };
+        Self { page_sizes }
+    }
+
     /// Crea un cuaderno en blanco con páginas A4 (`595 × 842` DIPs).
     pub fn blank_notebook(pages: u32) -> Self {
         Self {
@@ -50,6 +56,38 @@ impl ContinuousLayout {
             .get(index as usize)
             .copied()
             .unwrap_or((595.0, 842.0))
+    }
+
+    /// Píxeles de pantalla por unidad de página con el zoom dado.
+    pub fn scale(&self, viewport_w: f32, viewport_h: f32, zoom: f32) -> f32 {
+        self.base_scale(viewport_w, viewport_h) * zoom
+    }
+
+    /// Rectángulo en pantalla de una página (aunque no esté visible).
+    pub fn page_rect(
+        &self,
+        page_index: u32,
+        viewport_w: f32,
+        viewport_h: f32,
+        zoom: f32,
+        scroll_x: f32,
+        scroll_y: f32,
+    ) -> Option<Rect> {
+        let scale = self.scale(viewport_w, viewport_h, zoom);
+        let mut y = TOP_MARGIN;
+        for (i, &(w, h)) in self.page_sizes.iter().enumerate() {
+            let (pw, ph) = (w * scale, h * scale);
+            if i as u32 == page_index {
+                return Some(Rect {
+                    x: (viewport_w - pw) / 2.0 - scroll_x,
+                    y: y - scroll_y,
+                    w: pw,
+                    h: ph,
+                });
+            }
+            y += ph + PAGE_GAP;
+        }
+        None
     }
 
     fn base_scale(&self, viewport_w: f32, viewport_h: f32) -> f32 {

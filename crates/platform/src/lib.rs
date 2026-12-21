@@ -26,7 +26,7 @@ pub use pointer::{PointerEvent, PointerKind, PointerPhase, PointerResult};
 pub use spell::{SpellError, check_spelling};
 pub use system::{system_prefers_dark_theme, system_prefers_spanish};
 pub use text::{
-    TextAlign, TextMetrics, TextRangeRect, measure_text, text_caret_position, text_hit_test,
+    TextAlign, TextLine, TextMetrics, TextRangeRect, measure_text, text_lines, text_caret_position, text_hit_test,
     text_range_rects,
 };
 pub use window::{CursorKind, Key, Modifiers, MouseEvent, WindowHandler, run_window, wake_ui};
