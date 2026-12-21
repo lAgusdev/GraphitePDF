@@ -256,9 +256,6 @@ impl Stroke {
     }
 }
 
-/// Trazos para reconocimiento de escritura y su esquina superior izquierda.
-pub type HandwritingStrokes = (Vec<Vec<(f32, f32)>>, Option<(f32, f32)>);
-
 /// Filtro adaptativo *One Euro Filter* en 2D: elimina el micro-temblor al escribir lento
 /// y mantiene latencia mínima al mover rápido. Usa la marca de tiempo real de cada evento.
 #[derive(Debug, Clone, Copy)]
@@ -450,41 +447,6 @@ impl InkLayer {
         }
         stroke.points.push(InkPoint { x: fx, y: fy, pressure });
         true
-    }
-
-    /// Extrae los trazos visibles de lápiz/pincel de una página junto con su esquina superior izquierda
-    /// para reconocimiento de escritura a mano (Ink-to-Text).
-    pub fn handwriting_strokes_on_page(
-        &self,
-        page_index: u32,
-        current_rev: u64,
-    ) -> HandwritingStrokes {
-        let mut out = Vec::new();
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        for s in &self.strokes {
-            if s.page_index != page_index || s.style == PenStyle::Highlighter || !s.is_visible(current_rev) {
-                continue;
-            }
-            if s.points.len() >= 2 {
-                for p in s.points.iter() {
-                    min_x = min_x.min(p.x);
-                    min_y = min_y.min(p.y);
-                }
-                out.push(s.points.iter().map(|p| (p.x, p.y)).collect());
-            }
-        }
-        let anchor = (min_x.is_finite() && min_y.is_finite()).then_some((min_x, min_y));
-        (out, anchor)
-    }
-
-    /// Marca como borrados (reversibles con Ctrl+Z) los trazos de lápiz/pincel visibles de una página.
-    pub fn soft_delete_handwriting_on_page(&mut self, page_index: u32, rev: u64) {
-        for s in &mut self.strokes {
-            if s.page_index == page_index && s.style != PenStyle::Highlighter && s.is_visible(rev.saturating_sub(1)) && s.deleted_rev.is_none() {
-                s.deleted_rev = Some(rev);
-            }
-        }
     }
 
     /// Si el usuario mantuvo la punta quieta ≥350 ms al final de un trazo, lo endereza a línea recta.

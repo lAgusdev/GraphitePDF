@@ -99,7 +99,6 @@ enum HoverTarget {
     ToggleAutoStraighten,
     ToggleScribbleErase,
     ToggleStabilizer,
-    InkToTextBtn,
     ToggleAutoShapeSnap,
     SpellSuggestion(usize),
     PrevPage,
@@ -187,9 +186,11 @@ enum SelectGesture {
     /// Dibujando el lazo (puntos en unidades de página).
     Lasso { page_id: u32, points: Vec<(f32, f32)> },
     /// Moviendo la selección; la revisión se crea con el primer movimiento real.
-    Move { last: (f32, f32), rev: Option<u64> },
+    Move { last: (f32, f32), rev: Option<u64>, tap_edit_text: Option<u64> },
     /// Escalando desde el tirador (ancla = esquina opuesta).
     Scale { anchor: (f32, f32), start_diag: f32, last_scale: f32, rev: Option<u64> },
+    /// Moviendo libremente un extremo `(x1, y1)` o `(x2, y2)` de una línea/flecha (cambia ángulo y longitud).
+    LineEndpoint { uid: u64, end_is_p2: bool, rev: Option<u64> },
 }
 
 /// Pestaña del panel lateral de páginas.
@@ -1631,45 +1632,6 @@ impl UiState {
         false
     }
 
-    fn convert_handwriting_to_text(&mut self) -> bool {
-        let Some(idx) = self.active_idx() else {
-            return false;
-        };
-        let tab = &self.tabs[idx];
-        let Some(page_id) = tab.page_id(tab.current_page) else { return false };
-        let (strokes, anchor) = tab.ink.handwriting_strokes_on_page(page_id, tab.current_rev);
-        if strokes.is_empty() {
-            self.toast(self.lang.tr(
-                "No hay trazos manuscritos en esta página",
-                "No handwritten strokes on this page",
-            ));
-            return true;
-        }
-        let Some((ax, ay)) = anchor else {
-            return false;
-        };
-
-        match platform::recognize_handwriting(&strokes, self.lang == Lang::Es) {
-            Ok(recognized) => {
-                let color_hex = self.active_color_hex();
-                let size = self.text_size;
-                let tab = &mut self.tabs[idx];
-                let rev = tab.begin_new_revision();
-                tab.ink.soft_delete_handwriting_on_page(page_id, rev);
-                let uid = tab.next_uid;
-                tab.next_uid += 1;
-                tab.text_boxes.add_box(page_id, ax, ay, recognized, color_hex, size, rev, uid);
-                self.autosave_tab(idx);
-                self.toast(self.lang.tr(
-                    "Escritura convertida a texto (Ctrl+Z para deshacer)",
-                    "Handwriting converted to text (Ctrl+Z to undo)",
-                ));
-            }
-            Err(err) => self.toast(err),
-        }
-        true
-    }
-
     fn finish_active_text(&mut self) {
         self.spell_errors.clear();
         self.text_drag_page = None;
@@ -1822,6 +1784,23 @@ impl UiState {
         changed
     }
 
+    /// Si la selección es exactamente una línea/flecha, devuelve `(uid, (x1, y1), (x2, y2))`.
+    fn single_selected_line(
+        &self,
+        tab: &NotebookTab,
+        sel: &Selection,
+    ) -> Option<(u64, (f32, f32), (f32, f32))> {
+        if !sel.strokes.is_empty() || !sel.texts.is_empty() || sel.shapes.len() != 1 {
+            return None;
+        }
+        let uid = sel.shapes[0];
+        let s = tab.shapes.get(uid)?;
+        if s.kind.is_closed() || !s.is_visible(tab.current_rev) {
+            return None;
+        }
+        Some((uid, (s.x1, s.y1), (s.x2, s.y2)))
+    }
+
     /// Tirador de escala de la selección (esquina inferior derecha), en unidades de página.
     fn selection_handle(&self, tab: &NotebookTab, sel: &Selection) -> Option<(Rect, (f32, f32))> {
         let b = tab.selection_bounds(sel)?;
@@ -1834,40 +1813,89 @@ impl UiState {
                 if self.is_over_ui(tab_idx, event.x, event.y) {
                     return PointerResult::Ignored;
                 }
-                self.finish_active_text();
+                let tab = &self.tabs[tab_idx];
+                let editing = tab.text_boxes.editing_uid();
                 let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    self.finish_active_text();
                     let had = self.selection.take().is_some();
                     return if had { PointerResult::Consumed } else { PointerResult::Ignored };
                 };
+                let Some(page_id) = self.tabs[tab_idx].page_id(index) else { return PointerResult::Ignored };
+                let hit_text = self.tabs[tab_idx].text_boxes.hit_test(page_id, px, py, self.tabs[tab_idx].current_rev);
+                if hit_text.is_some() && hit_text == editing {
+                    self.tabs[tab_idx].text_boxes.place_caret(px, py, event.shift);
+                    self.caret_epoch = Instant::now();
+                    return PointerResult::Consumed;
+                }
+                self.finish_active_text();
+
                 let tab = &self.tabs[tab_idx];
-                let Some(page_id) = tab.page_id(index) else { return PointerResult::Ignored };
                 let tol = 8.0 / self.screen_scale(tab).max(0.05);
 
-                // 1. Tirador de escala o arrastre dentro de la selección actual
+                // 1. Si hay una línea/flecha seleccionada, sus 2 puntas se arrastran libremente (ángulo + longitud)
                 if let Some(sel) = self.selection.clone()
                     && sel.page_id == page_id
-                    && let Some((b, (hx, hy))) = self.selection_handle(tab, &sel)
                 {
-                    if (px - hx).hypot(py - hy) <= tol * 1.6 {
-                        let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
-                        self.select_gesture = Some(SelectGesture::Scale {
-                            anchor: (b.x, b.y),
-                            start_diag: diag,
-                            last_scale: 1.0,
-                            rev: None,
-                        });
-                        return PointerResult::Consumed;
+                    if let Some((uid, (x1, y1), (x2, y2))) = self.single_selected_line(tab, &sel) {
+                        if (px - x2).hypot(py - y2) <= tol * 1.8 {
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: true,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (px - x1).hypot(py - y1) <= tol * 1.8 {
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: false,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
                     }
-                    if b.inflate(tol).contains(px, py) {
-                        self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
-                        return PointerResult::Consumed;
+
+                    // Tirador de escala o arrastre dentro de la selección actual
+                    if let Some((b, (hx, hy))) = self.selection_handle(tab, &sel) {
+                        if self.single_selected_line(tab, &sel).is_none()
+                            && (px - hx).hypot(py - hy) <= tol * 1.6
+                        {
+                            let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
+                            self.select_gesture = Some(SelectGesture::Scale {
+                                anchor: (b.x, b.y),
+                                start_diag: diag,
+                                last_scale: 1.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if b.inflate(tol).contains(px, py) {
+                            let tap_edit_text = if sel.strokes.is_empty()
+                                && sel.shapes.is_empty()
+                                && sel.texts.len() == 1
+                            {
+                                Some(sel.texts[0])
+                            } else {
+                                None
+                            };
+                            self.select_gesture = Some(SelectGesture::Move {
+                                last: (px, py),
+                                rev: None,
+                                tap_edit_text,
+                            });
+                            return PointerResult::Consumed;
+                        }
                     }
                 }
 
                 // 2. Clic sobre un elemento: se selecciona y se puede arrastrar enseguida
                 if let Some(sel) = tab.select_at(page_id, px, py, tol) {
                     self.selection = Some(sel);
-                    self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
+                    self.select_gesture = Some(SelectGesture::Move {
+                        last: (px, py),
+                        rev: None,
+                        tap_edit_text: None,
+                    });
                     return PointerResult::Consumed;
                 }
 
@@ -1900,15 +1928,18 @@ impl UiState {
                         }
                         SelectGesture::Lasso { page_id, points }
                     }
-                    SelectGesture::Move { last, mut rev } => {
+                    SelectGesture::Move { last, mut rev, tap_edit_text } => {
                         let (dx, dy) = (px - last.0, py - last.1);
-                        if (dx.abs() > 0.01 || dy.abs() > 0.01)
-                            && let Some(sel) = self.selection.clone() {
-                                let tab = &mut self.tabs[tab_idx];
-                                let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
-                                self.selection = Some(tab.transform_selection(&sel, &Xform::translate(dx, dy), r));
-                            }
-                        SelectGesture::Move { last: (px, py), rev }
+                        if (dx.abs() > 0.5 || dy.abs() > 0.5)
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            self.selection = Some(tab.transform_selection(&sel, &Xform::translate(dx, dy), r));
+                            SelectGesture::Move { last: (px, py), rev, tap_edit_text: None }
+                        } else {
+                            SelectGesture::Move { last, rev, tap_edit_text }
+                        }
                     }
                     SelectGesture::Scale { anchor, start_diag, last_scale, mut rev } => {
                         let diag = (px - anchor.0).max(1.0).hypot((py - anchor.1).max(1.0));
@@ -1926,6 +1957,25 @@ impl UiState {
                             SelectGesture::Scale { anchor, start_diag, last_scale, rev }
                         }
                     }
+                    SelectGesture::LineEndpoint { mut uid, end_is_p2, mut rev } => {
+                        let tab = &mut self.tabs[tab_idx];
+                        let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                        if let Some(new_uid) = tab.shapes.move_endpoint(
+                            uid,
+                            end_is_p2,
+                            px,
+                            py,
+                            event.shift,
+                            r,
+                            &mut tab.next_uid,
+                        ) {
+                            uid = new_uid;
+                            if let Some(sel) = &mut self.selection {
+                                sel.shapes = vec![new_uid];
+                            }
+                        }
+                        SelectGesture::LineEndpoint { uid, end_is_p2, rev }
+                    }
                 };
                 self.select_gesture = Some(next);
                 PointerResult::Consumed
@@ -1941,8 +1991,22 @@ impl UiState {
                             self.selection = (!sel.is_empty()).then_some(sel);
                         }
                     }
-                    SelectGesture::Move { rev: Some(_), .. } | SelectGesture::Scale { rev: Some(_), .. } => {
+                    SelectGesture::Move { rev: Some(_), .. }
+                    | SelectGesture::Scale { rev: Some(_), .. }
+                    | SelectGesture::LineEndpoint { rev: Some(_), .. } => {
                         self.autosave_tab(tab_idx);
+                    }
+                    SelectGesture::Move { rev: None, tap_edit_text: Some(uid), .. } => {
+                        // Tocar un cuadro de texto ya seleccionado entra directo en modo edición
+                        let tab = &mut self.tabs[tab_idx];
+                        let rev = tab.begin_new_revision();
+                        if !tab.text_boxes.begin_edit(uid, rev, &mut tab.next_uid, None) {
+                            tab.discard_revision(rev);
+                        } else {
+                            self.selection = None;
+                            self.caret_epoch = Instant::now();
+                            self.refresh_spell_check();
+                        }
                     }
                     _ => {}
                 }
@@ -2826,7 +2890,7 @@ impl UiState {
         let panel_tool = self.left_panel_tool();
         let mode_count = if panel_tool == Tool::Pen { 3 } else { ALL_SHAPES.len() };
         let preset_count = self.stroke_widths.len();
-        let toggle_count = if panel_tool == Tool::Pen { 4 } else { 3 };
+        let toggle_count = if panel_tool == Tool::Pen { 3 } else { 3 };
         // Arriba: modos (34px c/u) + sep (12) + presets grosor (28px c/u) + stepper (+/val/-, 62px)
         // + favorito ★ (28px) + sep (12) + toggles (34px c/u) + padding (20px)
         let h = 16.0
@@ -2906,7 +2970,7 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
-            y: p.y + p.h - 144.0,
+            y: p.y + p.h - 110.0,
             w: 34.0,
             h: 30.0,
         }
@@ -2916,23 +2980,13 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
-            y: p.y + p.h - 110.0,
-            w: 34.0,
-            h: 30.0,
-        }
-    }
-
-    fn toggle_stabilizer_rect(&self) -> Rect {
-        let p = self.left_panel_rect();
-        Rect {
-            x: p.x + 7.0,
             y: p.y + p.h - 76.0,
             w: 34.0,
             h: 30.0,
         }
     }
 
-    fn ink_to_text_rect(&self) -> Rect {
+    fn toggle_stabilizer_rect(&self) -> Rect {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
@@ -3507,9 +3561,6 @@ impl UiState {
                         }
                         if self.toggle_stabilizer_rect().contains(x, y) {
                             return Some(HoverTarget::ToggleStabilizer);
-                        }
-                        if self.ink_to_text_rect().contains(x, y) {
-                            return Some(HoverTarget::InkToTextBtn);
                         }
                     } else if self.active_tool == Tool::Shapes {
                         for (i, &kind) in ALL_SHAPES.iter().enumerate() {
@@ -4290,7 +4341,6 @@ impl UiState {
                     self.save_tool_prefs();
                     true
                 }
-                Some(HoverTarget::InkToTextBtn) => self.convert_handwriting_to_text(),
                 Some(HoverTarget::SpellSuggestion(idx)) => self.apply_spell_suggestion(idx),
                 Some(HoverTarget::ToggleAutoShapeSnap) => {
                     self.auto_shape_snap_enabled = !self.auto_shape_snap_enabled;
@@ -5711,23 +5761,32 @@ impl UiState {
         let (sx, sy) = (rect.w / src_w, rect.h / src_h);
         let to_screen = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
 
-        // Marco de la selección con su tirador de escala
+        // Marco de la selección con su tirador de escala (o 2 tiradores libres en líneas/flechas)
         if self.active_tool == Tool::Select
             && let Some(sel) = &self.selection
             && sel.page_id == info.id
-            && let Some((b, (hx, hy))) = self.selection_handle(tab, sel)
         {
-            let r = Rect {
-                x: rect.x + b.x * sx - 4.0,
-                y: rect.y + b.y * sy - 4.0,
-                w: b.w * sx + 8.0,
-                h: b.h * sy + 8.0,
-            };
-            painter.fill_rect(r, t.accent.with_alpha(0.06));
-            painter.stroke_rect_styled(r, t.accent, 1.5, true);
-            let (hx, hy) = to_screen(hx, hy);
-            painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
-            painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+            if let Some((_, (x1, y1), (x2, y2))) = self.single_selected_line(tab, sel) {
+                let (sx1, sy1) = to_screen(x1, y1);
+                let (sx2, sy2) = to_screen(x2, y2);
+                painter.draw_line_round(sx1, sy1, sx2, sy2, 1.5, t.accent.with_alpha(0.5));
+                for (px, py) in [(sx1, sy1), (sx2, sy2)] {
+                    painter.fill_circle(px, py, 6.5, Color::from_hex(0xFFFFFF));
+                    painter.stroke_circle(px, py, 6.5, t.accent, 2.0);
+                }
+            } else if let Some((b, (hx, hy))) = self.selection_handle(tab, sel) {
+                let r = Rect {
+                    x: rect.x + b.x * sx - 4.0,
+                    y: rect.y + b.y * sy - 4.0,
+                    w: b.w * sx + 8.0,
+                    h: b.h * sy + 8.0,
+                };
+                painter.fill_rect(r, t.accent.with_alpha(0.06));
+                painter.stroke_rect_styled(r, t.accent, 1.5, true);
+                let (hx, hy) = to_screen(hx, hy);
+                painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+            }
         }
 
         // Lazo en curso
@@ -5999,7 +6058,7 @@ impl UiState {
 
             // Separador sutil antes de los íconos toggle de asistencia
             let sep2_y = if panel_tool == Tool::Pen {
-                p.y + p.h - 152.0
+                p.y + p.h - 118.0
             } else {
                 p.y + p.h - 118.0
             };
@@ -6071,23 +6130,6 @@ impl UiState {
                             "{} ({st})",
                             self.lang.tr("Estabilizador de escritura", "Handwriting stabilizer")
                         ),
-                    ));
-                }
-
-                // Botón Convertir escritura manuscrita a texto (Windows Ink-to-Text)
-                let mut ocr_r = self.ink_to_text_rect();
-                ocr_r.x += slide_x;
-                let ocr_hover = self.hover == Some(HoverTarget::InkToTextBtn);
-                if ocr_hover {
-                    painter.fill_rounded_rect(ocr_r, 15.0, t.btn_hover);
-                }
-                draw_icon(painter, Icon::InkToText, ocr_r, t.text_primary);
-                if ocr_hover {
-                    tooltip = Some((
-                        ocr_r.y + ocr_r.h * 0.5,
-                        self.lang
-                            .tr("Convertir escritura a texto", "Handwriting to text")
-                            .to_string(),
                     ));
                 }
             } else if panel_tool == Tool::Shapes {
