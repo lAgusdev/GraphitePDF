@@ -466,6 +466,41 @@ impl ShapeLayer {
         Some(self.shapes.len() - 1)
     }
 
+    pub fn move_endpoint(
+        &mut self,
+        uid: u64,
+        end_is_p2: bool,
+        px: f32,
+        py: f32,
+        constrain: bool,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Option<u64> {
+        let i = self.copy_on_write(uid, rev, next_uid)?;
+        let s = &mut self.shapes[i];
+        if end_is_p2 {
+            if constrain {
+                constrain_shape(s, px, py);
+            } else {
+                s.x2 = px;
+                s.y2 = py;
+            }
+        } else if constrain {
+            // Anclar en (x2, y2) y ajustar (x1, y1) a múltiplos de 45°
+            let (ax, ay) = (s.x2, s.y2);
+            let mut tmp = *s;
+            tmp.x1 = ax;
+            tmp.y1 = ay;
+            constrain_shape(&mut tmp, px, py);
+            s.x1 = tmp.x2;
+            s.y1 = tmp.y2;
+        } else {
+            s.x1 = px;
+            s.y1 = py;
+        }
+        Some(s.uid)
+    }
+
     pub fn transform(&mut self, uids: &[u64], xf: &Xform, rev: u64, next_uid: &mut u64) -> Vec<u64> {
         let mut out = Vec::new();
         for &uid in uids {

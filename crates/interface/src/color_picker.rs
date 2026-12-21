@@ -1,6 +1,9 @@
 use platform::{Color, Painter, Rect, TextAlign};
 
-use crate::{icons::draw_soft_shadow, theme::Theme};
+use crate::{
+    icons::{Icon, draw_icon_sized, draw_soft_shadow},
+    theme::Theme,
+};
 
 /// Resultado de una interacción dentro de la ventana flotante de color HSV.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +234,7 @@ impl ColorPickerModal {
         );
         let mut cr = self.close_btn_rect(viewport_w, viewport_h);
         cr.x += slide_x;
-        painter.draw_text("×", cr, 15.0, false, TextAlign::Center, t.text_muted);
+        draw_icon_sized(painter, Icon::Close, cr, 18.0, t.text_muted);
 
         // 1. Cuadrado 2D Saturación × Brillo (renderizado por celdas en GPU, <0.15ms)
         let mut sv = self.sv_rect(viewport_w, viewport_h);

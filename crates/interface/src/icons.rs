@@ -1,5 +1,5 @@
 use canvas::{PenStyle, ShapeKind};
-use platform::{Color, Painter, Rect, TextAlign};
+use platform::{Color, Painter, Rect};
 
 use crate::toolbar::Tool;
 
@@ -25,79 +25,155 @@ pub fn draw_soft_shadow(painter: &Painter, rect: Rect, radius: f32, is_dark: boo
     }
 }
 
-/// Ícono vectorial para cada tipo de punta (`Lápiz`, `Pincel`, `Resaltador`).
+/// Íconos de la interfaz: SVG en `app/resources/icons/ui/`, incrustados en el ejecutable y
+/// dibujados con el motor SVG de Direct2D (nítidos a cualquier escala). Usan `currentColor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icon {
+    Brush,
+    Check,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    Close,
+    Copy,
+    Cut,
+    Duplicate,
+    Edit,
+    Eraser,
+    EraserPartial,
+    EraserWhole,
+    Export,
+    FitHeight,
+    FitWidth,
+    Highlighter,
+    Import,
+    Minus,
+    Moon,
+    NewNotebook,
+    Notebook,
+    OpenDocument,
+    Paste,
+    Pen,
+    Plus,
+    Redo,
+    Scribble,
+    Select,
+    ShapeArrow,
+    ShapeCircle,
+    ShapeDash,
+    ShapeDoubleArrow,
+    ShapeFill,
+    ShapeLine,
+    ShapeRect,
+    ShapeTriangle,
+    Sidebar,
+    Snap,
+    Stabilizer,
+    Star,
+    Straighten,
+    Sun,
+    Text,
+    Trash,
+    Undo,
+}
+
+impl Icon {
+    fn source(self) -> &'static str {
+        match self {
+            Icon::Brush => include_str!("../../../app/resources/icons/ui/brush.svg"),
+            Icon::Check => include_str!("../../../app/resources/icons/ui/check.svg"),
+            Icon::ChevronDown => include_str!("../../../app/resources/icons/ui/chevron-down.svg"),
+            Icon::ChevronLeft => include_str!("../../../app/resources/icons/ui/chevron-left.svg"),
+            Icon::ChevronRight => include_str!("../../../app/resources/icons/ui/chevron-right.svg"),
+            Icon::Close => include_str!("../../../app/resources/icons/ui/close.svg"),
+            Icon::Copy => include_str!("../../../app/resources/icons/ui/copy.svg"),
+            Icon::Cut => include_str!("../../../app/resources/icons/ui/cut.svg"),
+            Icon::Duplicate => include_str!("../../../app/resources/icons/ui/duplicate.svg"),
+            Icon::Edit => include_str!("../../../app/resources/icons/ui/edit.svg"),
+            Icon::Eraser => include_str!("../../../app/resources/icons/ui/eraser.svg"),
+            Icon::EraserPartial => include_str!("../../../app/resources/icons/ui/eraser-partial.svg"),
+            Icon::EraserWhole => include_str!("../../../app/resources/icons/ui/eraser-whole.svg"),
+            Icon::Export => include_str!("../../../app/resources/icons/ui/export.svg"),
+            Icon::FitHeight => include_str!("../../../app/resources/icons/ui/fit-height.svg"),
+            Icon::FitWidth => include_str!("../../../app/resources/icons/ui/fit-width.svg"),
+            Icon::Highlighter => include_str!("../../../app/resources/icons/ui/highlighter.svg"),
+            Icon::Import => include_str!("../../../app/resources/icons/ui/import.svg"),
+            Icon::Minus => include_str!("../../../app/resources/icons/ui/minus.svg"),
+            Icon::Moon => include_str!("../../../app/resources/icons/ui/moon.svg"),
+            Icon::NewNotebook => include_str!("../../../app/resources/icons/ui/new-notebook.svg"),
+            Icon::Notebook => include_str!("../../../app/resources/icons/ui/notebook.svg"),
+            Icon::OpenDocument => include_str!("../../../app/resources/icons/ui/open-document.svg"),
+            Icon::Paste => include_str!("../../../app/resources/icons/ui/paste.svg"),
+            Icon::Pen => include_str!("../../../app/resources/icons/ui/pen.svg"),
+            Icon::Plus => include_str!("../../../app/resources/icons/ui/plus.svg"),
+            Icon::Redo => include_str!("../../../app/resources/icons/ui/redo.svg"),
+            Icon::Scribble => include_str!("../../../app/resources/icons/ui/scribble.svg"),
+            Icon::Select => include_str!("../../../app/resources/icons/ui/select.svg"),
+            Icon::ShapeArrow => include_str!("../../../app/resources/icons/ui/shape-arrow.svg"),
+            Icon::ShapeCircle => include_str!("../../../app/resources/icons/ui/shape-circle.svg"),
+            Icon::ShapeDash => include_str!("../../../app/resources/icons/ui/shape-dash.svg"),
+            Icon::ShapeDoubleArrow => include_str!("../../../app/resources/icons/ui/shape-double-arrow.svg"),
+            Icon::ShapeFill => include_str!("../../../app/resources/icons/ui/shape-fill.svg"),
+            Icon::ShapeLine => include_str!("../../../app/resources/icons/ui/shape-line.svg"),
+            Icon::ShapeRect => include_str!("../../../app/resources/icons/ui/shape-rect.svg"),
+            Icon::ShapeTriangle => include_str!("../../../app/resources/icons/ui/shape-triangle.svg"),
+            Icon::Sidebar => include_str!("../../../app/resources/icons/ui/sidebar.svg"),
+            Icon::Snap => include_str!("../../../app/resources/icons/ui/snap.svg"),
+            Icon::Stabilizer => include_str!("../../../app/resources/icons/ui/stabilizer.svg"),
+            Icon::Star => include_str!("../../../app/resources/icons/ui/star.svg"),
+            Icon::Straighten => include_str!("../../../app/resources/icons/ui/straighten.svg"),
+            Icon::Sun => include_str!("../../../app/resources/icons/ui/sun.svg"),
+            Icon::Text => include_str!("../../../app/resources/icons/ui/text.svg"),
+            Icon::Trash => include_str!("../../../app/resources/icons/ui/trash.svg"),
+            Icon::Undo => include_str!("../../../app/resources/icons/ui/undo.svg"),
+        }
+    }
+}
+
+/// Lado del ícono dibujado dentro de su botón (DIPs).
+pub const ICON_SIZE: f32 = 20.0;
+
+/// Dibuja `icon` centrado en `rect` con el tamaño estándar.
+pub fn draw_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color) {
+    draw_icon_sized(painter, icon, rect, ICON_SIZE, color);
+}
+
+/// Dibuja `icon` centrado en `rect` con lado `size`.
+pub fn draw_icon_sized(painter: &Painter, icon: Icon, rect: Rect, size: f32, color: Color) {
+    let side = size.min(rect.w).min(rect.h);
+    let r = Rect {
+        x: rect.x + (rect.w - side) * 0.5,
+        y: rect.y + (rect.h - side) * 0.5,
+        w: side,
+        h: side,
+    };
+    painter.draw_svg(icon.source(), 24.0, r, color);
+}
+
+/// Ícono para cada tipo de punta (`Lápiz`, `Pincel`, `Resaltador`).
 pub fn draw_pen_style_icon(painter: &Painter, style: PenStyle, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-
-    match style {
-        PenStyle::Pen => {
-            // Lápiz fino diagonal con punta
-            painter.draw_line_round(cx - 5.5, cy + 5.5, cx + 5.5, cy - 5.5, 2.0, color);
-            painter.draw_line_round(cx - 7.0, cy + 7.0, cx - 4.0, cy + 4.0, 1.3, color);
-            painter.draw_line_round(cx + 3.0, cy - 7.0, cx + 7.0, cy - 3.0, 1.8, color);
-        }
-        PenStyle::Brush => {
-            // Pincel con mango y punta gota más gruesa
-            painter.draw_line_round(cx - 2.0, cy + 2.0, cx + 6.0, cy - 6.0, 2.2, color);
-            painter.fill_circle(cx - 4.0, cy + 4.0, 3.4, color);
-            painter.draw_line_round(cx - 7.2, cy + 7.2, cx - 4.0, cy + 4.0, 2.0, color);
-        }
-        PenStyle::Highlighter => {
-            // Resaltador biselado + subrayado translúcido debajo
-            painter.draw_line_round(cx - 3.5, cy + 2.5, cx + 5.0, cy - 6.0, 4.2, color);
-            painter.draw_line_round(
-                cx - 7.0,
-                cy + 6.5,
-                cx + 6.5,
-                cy + 6.5,
-                2.4,
-                Color { a: 0.45, ..color },
-            );
-        }
-    }
+    let icon = match style {
+        PenStyle::Pen => Icon::Pen,
+        PenStyle::Brush => Icon::Brush,
+        PenStyle::Highlighter => Icon::Highlighter,
+    };
+    draw_icon(painter, icon, rect, color);
 }
 
-/// Ícono vectorial para cada forma (`Línea`, `Flecha`, `Cuadrado`, `Círculo`).
+/// Ícono para cada figura.
 pub fn draw_shape_icon(painter: &Painter, kind: ShapeKind, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-
-    match kind {
-        ShapeKind::Line => {
-            painter.draw_line_round(cx - 6.5, cy + 5.5, cx + 6.5, cy - 5.5, 2.0, color);
-        }
-        ShapeKind::Arrow => {
-            painter.draw_line_round(cx - 6.5, cy + 5.5, cx + 6.0, cy - 5.5, 1.9, color);
-            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 0.5, cy - 5.5, 1.9, color);
-            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 6.0, cy, 1.9, color);
-        }
-        ShapeKind::Rect => {
-            painter.stroke_rounded_rect(
-                Rect { x: cx - 6.5, y: cy - 6.0, w: 13.0, h: 12.0 },
-                2.0,
-                color,
-                1.8,
-            );
-        }
-        ShapeKind::Circle => {
-            painter.stroke_circle(cx, cy, 6.5, color, 1.8);
-        }
-        ShapeKind::DoubleArrow => {
-            painter.draw_line_round(cx - 6.0, cy + 5.5, cx + 6.0, cy - 5.5, 1.9, color);
-            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 1.0, cy - 5.5, 1.9, color);
-            painter.draw_line_round(cx + 6.0, cy - 5.5, cx + 6.0, cy - 0.5, 1.9, color);
-            painter.draw_line_round(cx - 6.0, cy + 5.5, cx - 1.0, cy + 5.5, 1.9, color);
-            painter.draw_line_round(cx - 6.0, cy + 5.5, cx - 6.0, cy + 0.5, 1.9, color);
-        }
-        ShapeKind::Triangle => {
-            let pts = [(cx, cy - 6.5), (cx + 7.0, cy + 6.0), (cx - 7.0, cy + 6.0)];
-            painter.stroke_polyline(&pts, 1.8, color, true, false);
-        }
-    }
+    let icon = match kind {
+        ShapeKind::Line => Icon::ShapeLine,
+        ShapeKind::Arrow => Icon::ShapeArrow,
+        ShapeKind::DoubleArrow => Icon::ShapeDoubleArrow,
+        ShapeKind::Rect => Icon::ShapeRect,
+        ShapeKind::Circle => Icon::ShapeCircle,
+        ShapeKind::Triangle => Icon::ShapeTriangle,
+    };
+    draw_icon(painter, icon, rect, color);
 }
 
-/// Dibuja el ícono dinámico de cada herramienta de la pill superior.
+/// Ícono dinámico de cada herramienta de la pill superior.
 pub fn draw_tool_icon(
     painter: &Painter,
     tool: Tool,
@@ -106,183 +182,56 @@ pub fn draw_tool_icon(
     rect: Rect,
     color: Color,
 ) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-
     match tool {
-        Tool::Select => {
-            painter.draw_line_round(cx - 4.5, cy - 7.0, cx - 4.5, cy + 6.0, 1.8, color);
-            painter.draw_line_round(cx - 4.5, cy - 7.0, cx + 5.5, cy + 2.0, 1.8, color);
-            painter.draw_line_round(cx - 4.5, cy + 6.0, cx - 0.5, cy + 2.5, 1.8, color);
-            painter.draw_line_round(cx - 0.5, cy + 2.5, cx + 5.5, cy + 2.0, 1.8, color);
-        }
+        Tool::Select => draw_icon(painter, Icon::Select, rect, color),
         Tool::Pen => draw_pen_style_icon(painter, pen_style, rect, color),
-        Tool::Eraser => {
-            painter.stroke_rounded_rect(
-                Rect { x: cx - 7.5, y: cy - 4.5, w: 15.0, h: 9.0 },
-                2.2,
-                color,
-                1.8,
-            );
-            painter.draw_line_round(cx - 1.0, cy - 4.5, cx - 1.0, cy + 4.5, 1.6, color);
-        }
-        Tool::Text => {
-            painter.draw_text("T", rect, 16.0, true, TextAlign::Center, color);
-        }
+        Tool::Eraser => draw_icon(painter, Icon::Eraser, rect, color),
+        Tool::Text => draw_icon(painter, Icon::Text, rect, color),
         Tool::Shapes => draw_shape_icon(painter, shape_kind, rect, color),
     }
 }
 
-/// Ícono de Sol (en modo oscuro para pasar a claro) o Luna (en modo claro para pasar a oscuro).
+/// Sol (en modo oscuro, para pasar a claro) o Luna (en modo claro, para pasar a oscuro).
 pub fn draw_theme_icon(painter: &Painter, is_dark: bool, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    if is_dark {
-        // Sol
-        painter.fill_circle(cx, cy, 3.6, color);
-        for i in 0..8 {
-            let a = (i as f32) * std::f32::consts::FRAC_PI_4;
-            painter.draw_line_round(
-                cx + a.cos() * 5.6,
-                cy + a.sin() * 5.6,
-                cx + a.cos() * 7.4,
-                cy + a.sin() * 7.4,
-                1.4,
-                color,
-            );
-        }
-    } else {
-        // Luna creciente
-        painter.stroke_circle(cx, cy, 5.8, color, 1.8);
-        painter.fill_circle(cx - 2.0, cy + 1.0, 3.2, color);
-    }
+    draw_icon(painter, if is_dark { Icon::Sun } else { Icon::Moon }, rect, color);
 }
 
-/// Íconos vectoriales para las 3 tarjetas de la pantalla de Inicio.
+/// Íconos de las 3 tarjetas de la pantalla de Inicio.
 pub fn draw_home_icon(painter: &Painter, kind: u8, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    match kind {
-        0 => {
-            // Hoja nueva con '+'
-            painter.stroke_rounded_rect(
-                Rect { x: cx - 7.0, y: cy - 9.0, w: 14.0, h: 18.0 },
-                2.0,
-                color,
-                1.6,
-            );
-            painter.draw_line_round(cx - 3.5, cy, cx + 3.5, cy, 1.6, color);
-            painter.draw_line_round(cx, cy - 3.5, cx, cy + 3.5, 1.6, color);
-        }
-        1 => {
-            // Documento PDF con líneas
-            painter.stroke_rounded_rect(
-                Rect { x: cx - 7.0, y: cy - 9.0, w: 14.0, h: 18.0 },
-                2.0,
-                color,
-                1.6,
-            );
-            painter.draw_line_round(cx - 4.0, cy - 3.0, cx + 4.0, cy - 3.0, 1.4, color);
-            painter.draw_line_round(cx - 4.0, cy + 1.0, cx + 4.0, cy + 1.0, 1.4, color);
-            painter.draw_line_round(cx - 4.0, cy + 5.0, cx + 1.5, cy + 5.0, 1.4, color);
-        }
-        _ => {
-            // Cuaderno (.cuaderno) con espiral
-            painter.stroke_rounded_rect(
-                Rect { x: cx - 7.5, y: cy - 8.5, w: 15.0, h: 17.0 },
-                2.5,
-                color,
-                1.6,
-            );
-            painter.draw_line_round(cx - 3.0, cy - 8.5, cx - 3.0, cy + 8.5, 1.4, color);
-            painter.fill_circle(cx + 2.5, cy - 2.0, 2.0, color);
-        }
-    }
+    let icon = match kind {
+        0 => Icon::NewNotebook,
+        1 => Icon::OpenDocument,
+        _ => Icon::Notebook,
+    };
+    draw_icon_sized(painter, icon, rect, 22.0, color);
 }
 
-/// Ícono para el toggle Auto-recta (línea recta con dos puntos de anclaje).
 pub fn draw_straighten_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    painter.draw_line_round(cx - 6.0, cy + 5.0, cx + 6.0, cy - 5.0, 1.9, color);
-    painter.fill_circle(cx - 6.0, cy + 5.0, 2.3, color);
-    painter.fill_circle(cx + 6.0, cy - 5.0, 2.3, color);
+    draw_icon(painter, Icon::Straighten, rect, color);
 }
 
-/// Ícono para el toggle Tachar para borrar (zig-zag rápido).
 pub fn draw_scribble_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    let pts = [
-        (cx - 7.0, cy - 4.0),
-        (cx + 6.0, cy - 4.0),
-        (cx - 6.0, cy),
-        (cx + 7.0, cy),
-        (cx - 5.0, cy + 4.5),
-        (cx + 5.0, cy + 4.5),
-    ];
-    painter.draw_polyline_round(&pts, 1.7, color);
+    draw_icon(painter, Icon::Scribble, rect, color);
 }
 
-/// Ícono para el toggle Auto-ajuste de formas (escuadra / proporción 1:1).
 pub fn draw_snap_shape_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    painter.stroke_rounded_rect(
-        Rect { x: cx - 6.5, y: cy - 6.5, w: 13.0, h: 13.0 },
-        2.0,
-        color,
-        1.7,
-    );
-    painter.fill_circle(cx, cy, 2.0, color);
+    draw_icon(painter, Icon::Snap, rect, color);
 }
 
-/// Ícono vectorial de Importar (bandeja + flecha entrando hacia abajo).
 pub fn draw_import_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    // Flecha vertical hacia abajo
-    painter.draw_line_round(cx, cy - 8.5, cx, cy + 2.5, 1.9, color);
-    painter.draw_polyline_round(
-        &[(cx - 4.5, cy - 1.5), (cx, cy + 3.0), (cx + 4.5, cy - 1.5)],
-        1.9,
-        color,
-    );
-    // Bandeja inferior
-    painter.draw_polyline_round(
-        &[
-            (cx - 8.0, cy + 3.5),
-            (cx - 8.0, cy + 7.5),
-            (cx + 8.0, cy + 7.5),
-            (cx + 8.0, cy + 3.5),
-        ],
-        1.9,
-        color,
-    );
+    draw_icon(painter, Icon::Import, rect, color);
 }
 
-/// Ícono vectorial de Exportar (bandeja + flecha saliendo hacia arriba).
 pub fn draw_export_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    // Flecha vertical hacia arriba
-    painter.draw_line_round(cx, cy + 2.5, cx, cy - 8.5, 1.9, color);
-    painter.draw_polyline_round(
-        &[(cx - 4.5, cy - 4.0), (cx, cy - 8.5), (cx + 4.5, cy - 4.0)],
-        1.9,
-        color,
-    );
-    // Bandeja inferior
-    painter.draw_polyline_round(
-        &[
-            (cx - 8.0, cy + 3.5),
-            (cx - 8.0, cy + 7.5),
-            (cx + 8.0, cy + 7.5),
-            (cx + 8.0, cy + 3.5),
-        ],
-        1.9,
-        color,
-    );
+    draw_icon(painter, Icon::Export, rect, color);
+}
+
+pub fn draw_undo_icon(painter: &Painter, rect: Rect, color: Color) {
+    draw_icon(painter, Icon::Undo, rect, color);
+}
+
+pub fn draw_redo_icon(painter: &Painter, rect: Rect, color: Color) {
+    draw_icon(painter, Icon::Redo, rect, color);
 }
 
 /// Ícono vectorial dinámico de diseño de hoja: refleja Lisa / Rayada / Cuadriculada y fondo Oscuro / Blanco.
@@ -330,62 +279,3 @@ pub fn draw_page_design_icon(
         _ => {} // Lisa
     }
 }
-
-/// Ícono vectorial de Deshacer (flecha curva hacia la izquierda).
-pub fn draw_undo_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    // Punta de flecha izquierda
-    painter.draw_polyline_round(
-        &[
-            (cx - 2.5, cy - 6.0),
-            (cx - 6.5, cy - 2.5),
-            (cx - 2.5, cy + 1.0),
-        ],
-        1.8,
-        color,
-    );
-    // Arco hacia la derecha y abajo
-    painter.draw_polyline_round(
-        &[
-            (cx - 6.0, cy - 2.5),
-            (cx + 2.5, cy - 2.5),
-            (cx + 5.5, cy - 0.5),
-            (cx + 6.0, cy + 2.5),
-            (cx + 4.0, cy + 5.0),
-            (cx + 0.5, cy + 5.5),
-        ],
-        1.8,
-        color,
-    );
-}
-
-/// Ícono vectorial de Rehacer (flecha curva hacia la derecha).
-pub fn draw_redo_icon(painter: &Painter, rect: Rect, color: Color) {
-    let cx = rect.x + rect.w * 0.5;
-    let cy = rect.y + rect.h * 0.5;
-    // Punta de flecha derecha
-    painter.draw_polyline_round(
-        &[
-            (cx + 2.5, cy - 6.0),
-            (cx + 6.5, cy - 2.5),
-            (cx + 2.5, cy + 1.0),
-        ],
-        1.8,
-        color,
-    );
-    // Arco hacia la izquierda y abajo
-    painter.draw_polyline_round(
-        &[
-            (cx + 6.0, cy - 2.5),
-            (cx - 2.5, cy - 2.5),
-            (cx - 5.5, cy - 0.5),
-            (cx - 6.0, cy + 2.5),
-            (cx - 4.0, cy + 5.0),
-            (cx - 0.5, cy + 5.5),
-        ],
-        1.8,
-        color,
-    );
-}
-

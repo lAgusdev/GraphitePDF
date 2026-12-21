@@ -2,15 +2,22 @@ use windows::{
     Win32::{
         Foundation::{HMODULE, HWND},
         Graphics::{
+            Direct2D::Common::D2D1_COLOR_F,
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
                 ID3D11Device,
             },
+            DirectComposition::{
+                DCompositionCreateDevice2, DCompositionInkTrailPoint, IDCompositionDelegatedInkTrail,
+                IDCompositionDesktopDevice, IDCompositionInkTrailDevice, IDCompositionTarget,
+                IDCompositionVisual2,
+            },
             Dxgi::{
                 Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
                 DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice1, IDXGIDevice3,
                 IDXGIFactory2, IDXGISwapChain1,
             },
@@ -19,10 +26,21 @@ use windows::{
     core::Interface,
 };
 
+/// Árbol de DirectComposition: la ventana muestra el swap chain a través de un visual.
+/// Es lo que permite que Windows dibuje la punta del trazo por su cuenta (tinta delegada).
+struct Composition {
+    device: IDCompositionDesktopDevice,
+    _target: IDCompositionTarget,
+    _visual: IDCompositionVisual2,
+}
+
 pub(crate) struct GpuContext {
     pub _d3d_device: ID3D11Device,
     pub dxgi_device: IDXGIDevice,
     pub swap_chain: IDXGISwapChain1,
+    _composition: Option<Composition>,
+    /// Rastro de tinta que compone el sistema (Windows 11 con GPU compatible).
+    ink_trail: Option<IDCompositionDelegatedInkTrail>,
 }
 
 impl GpuContext {
@@ -58,22 +76,20 @@ impl GpuContext {
         let factory: IDXGIFactory2 =
             unsafe { adapter.GetParent() }.map_err(|e| e.to_string())?;
 
-        // 3. Crear el SwapChain de doble buffer (FLIP_DISCARD es el modelo moderno de Win11)
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width.max(1),
-            Height: height.max(1),
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            ..Default::default()
-        };
+        // 3. Preferimos DirectComposition (habilita la tinta delegada); si falla, swap chain clásico
+        if let Some((swap_chain, composition, ink_trail)) =
+            Self::create_composition(hwnd, &d3d_device, &dxgi_device, &factory, width, height)
+        {
+            return Ok(Self {
+                _d3d_device: d3d_device,
+                dxgi_device,
+                swap_chain,
+                _composition: Some(composition),
+                ink_trail,
+            });
+        }
 
+        let desc = Self::swap_chain_desc(width, height, DXGI_SWAP_EFFECT_FLIP_DISCARD);
         let swap_chain = unsafe { factory.CreateSwapChainForHwnd(&d3d_device, hwnd, &desc, None, None) }
             .map_err(|e| format!("CreateSwapChainForHwnd falló: {e}"))?;
 
@@ -81,7 +97,56 @@ impl GpuContext {
             _d3d_device: d3d_device,
             dxgi_device,
             swap_chain,
+            _composition: None,
+            ink_trail: None,
         })
+    }
+
+    fn swap_chain_desc(
+        width: u32,
+        height: u32,
+        effect: windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT,
+    ) -> DXGI_SWAP_CHAIN_DESC1 {
+        DXGI_SWAP_CHAIN_DESC1 {
+            Width: width.max(1),
+            Height: height.max(1),
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: effect,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            ..Default::default()
+        }
+    }
+
+    fn create_composition(
+        hwnd: HWND,
+        d3d_device: &ID3D11Device,
+        dxgi_device: &IDXGIDevice,
+        factory: &IDXGIFactory2,
+        width: u32,
+        height: u32,
+    ) -> Option<(IDXGISwapChain1, Composition, Option<IDCompositionDelegatedInkTrail>)> {
+        unsafe {
+            let desc = Self::swap_chain_desc(width, height, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+            let swap_chain = factory.CreateSwapChainForComposition(d3d_device, &desc, None).ok()?;
+            let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(dxgi_device).ok()?;
+            let target = device.CreateTargetForHwnd(hwnd, true).ok()?;
+            let visual = device.CreateVisual().ok()?;
+            visual.SetContent(&swap_chain).ok()?;
+            target.SetRoot(&visual).ok()?;
+
+            // Solo existe en Windows 11 (22H2+) con controladores compatibles
+            let ink_trail = device
+                .cast::<IDCompositionInkTrailDevice>()
+                .ok()
+                .and_then(|d| d.CreateDelegatedInkTrailForSwapChain(&swap_chain).ok());
+
+            device.Commit().ok()?;
+            Some((swap_chain, Composition { device, _target: target, _visual: visual }, ink_trail))
+        }
     }
 
     pub fn resize(&self, width: u32, height: u32) -> Result<(), String> {
@@ -94,7 +159,13 @@ impl GpuContext {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )
         }
-        .map_err(|e| format!("ResizeBuffers falló: {e}"))
+        .map_err(|e| format!("ResizeBuffers falló: {e}"))?;
+        if let Some(c) = &self._composition {
+            unsafe {
+                let _ = c.device.Commit();
+            }
+        }
+        Ok(())
     }
 
     /// Presenta el cuadro sincronizado con VSync. Devuelve `false` si el dispositivo GPU se perdió.
@@ -108,6 +179,50 @@ impl GpuContext {
         if let Ok(dev3) = self.dxgi_device.cast::<IDXGIDevice3>() {
             unsafe {
                 dev3.Trim();
+            }
+        }
+    }
+
+    /// Suelta el árbol de composición (hay que hacerlo antes de crear otro para la misma ventana).
+    pub fn release_composition(&mut self) {
+        self.ink_trail = None;
+        self._composition = None;
+    }
+
+    pub fn has_ink_trail(&self) -> bool {
+        self.ink_trail.is_some()
+    }
+
+    /// Empieza un rastro nuevo del color del trazo. `false` si el sistema no lo soporta.
+    pub fn ink_trail_start(&self, rgb: u32, alpha: f32) -> bool {
+        let Some(trail) = &self.ink_trail else { return false };
+        let color = D2D1_COLOR_F {
+            r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
+            g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
+            b: (rgb & 0xFF) as f32 / 255.0,
+            a: alpha,
+        };
+        unsafe { trail.StartNewTrail(&color).is_ok() }
+    }
+
+    /// Agrega puntos (píxeles físicos del área cliente). Devuelve la generación para retirarlos luego.
+    pub fn ink_trail_add(&self, points: &[(f32, f32, f32)]) -> Option<u32> {
+        let trail = self.ink_trail.as_ref()?;
+        if points.is_empty() {
+            return None;
+        }
+        let pts: Vec<DCompositionInkTrailPoint> = points
+            .iter()
+            .map(|&(x, y, radius)| DCompositionInkTrailPoint { x, y, radius })
+            .collect();
+        unsafe { trail.AddTrailPoints(&pts).ok() }
+    }
+
+    /// Quita del rastro los puntos hasta `generation`: la app ya los dibujó en el cuadro presentado.
+    pub fn ink_trail_remove(&self, generation: u32) {
+        if let Some(trail) = &self.ink_trail {
+            unsafe {
+                let _ = trail.RemoveTrailPoints(generation);
             }
         }
     }

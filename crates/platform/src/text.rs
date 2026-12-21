@@ -139,6 +139,9 @@ impl TextEngine {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let width = if max_width > 0.0 { max_width } else { 100_000.0 };
         let layout = unsafe { self.factory.CreateTextLayout(&utf16, &format, width, 100_000.0) }.ok()?;
+        unsafe {
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
         let mut cache = self.layouts.borrow_mut();
         if cache.len() >= MAX_CACHED_LAYOUTS {
             cache.clear();

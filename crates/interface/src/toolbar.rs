@@ -24,7 +24,7 @@ use crate::{
         draw_export_icon, draw_home_icon, draw_import_icon, draw_page_design_icon,
         draw_pen_style_icon, draw_redo_icon, draw_scribble_icon, draw_shape_icon,
         draw_snap_shape_icon, draw_soft_shadow, draw_straighten_icon, draw_theme_icon,
-        draw_tool_icon, draw_undo_icon,
+        draw_tool_icon, draw_undo_icon, draw_icon, draw_icon_sized, Icon,
     },
     notebook::{ClipboardContent, NotebookTab, Selection},
     template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_line_color},
@@ -99,7 +99,6 @@ enum HoverTarget {
     ToggleAutoStraighten,
     ToggleScribbleErase,
     ToggleStabilizer,
-    InkToTextBtn,
     ToggleAutoShapeSnap,
     SpellSuggestion(usize),
     PrevPage,
@@ -187,9 +186,11 @@ enum SelectGesture {
     /// Dibujando el lazo (puntos en unidades de página).
     Lasso { page_id: u32, points: Vec<(f32, f32)> },
     /// Moviendo la selección; la revisión se crea con el primer movimiento real.
-    Move { last: (f32, f32), rev: Option<u64> },
+    Move { last: (f32, f32), rev: Option<u64>, tap_edit_text: Option<u64> },
     /// Escalando desde el tirador (ancla = esquina opuesta).
     Scale { anchor: (f32, f32), start_diag: f32, last_scale: f32, rev: Option<u64> },
+    /// Moviendo libremente un extremo `(x1, y1)` o `(x2, y2)` de una línea/flecha (cambia ángulo y longitud).
+    LineEndpoint { uid: u64, end_is_p2: bool, rev: Option<u64> },
 }
 
 /// Pestaña del panel lateral de páginas.
@@ -1631,45 +1632,6 @@ impl UiState {
         false
     }
 
-    fn convert_handwriting_to_text(&mut self) -> bool {
-        let Some(idx) = self.active_idx() else {
-            return false;
-        };
-        let tab = &self.tabs[idx];
-        let Some(page_id) = tab.page_id(tab.current_page) else { return false };
-        let (strokes, anchor) = tab.ink.handwriting_strokes_on_page(page_id, tab.current_rev);
-        if strokes.is_empty() {
-            self.toast(self.lang.tr(
-                "No hay trazos manuscritos en esta página",
-                "No handwritten strokes on this page",
-            ));
-            return true;
-        }
-        let Some((ax, ay)) = anchor else {
-            return false;
-        };
-
-        match platform::recognize_handwriting(&strokes, self.lang == Lang::Es) {
-            Ok(recognized) => {
-                let color_hex = self.active_color_hex();
-                let size = self.text_size;
-                let tab = &mut self.tabs[idx];
-                let rev = tab.begin_new_revision();
-                tab.ink.soft_delete_handwriting_on_page(page_id, rev);
-                let uid = tab.next_uid;
-                tab.next_uid += 1;
-                tab.text_boxes.add_box(page_id, ax, ay, recognized, color_hex, size, rev, uid);
-                self.autosave_tab(idx);
-                self.toast(self.lang.tr(
-                    "Escritura convertida a texto (Ctrl+Z para deshacer)",
-                    "Handwriting converted to text (Ctrl+Z to undo)",
-                ));
-            }
-            Err(err) => self.toast(err),
-        }
-        true
-    }
-
     fn finish_active_text(&mut self) {
         self.spell_errors.clear();
         self.text_drag_page = None;
@@ -1822,6 +1784,23 @@ impl UiState {
         changed
     }
 
+    /// Si la selección es exactamente una línea/flecha, devuelve `(uid, (x1, y1), (x2, y2))`.
+    fn single_selected_line(
+        &self,
+        tab: &NotebookTab,
+        sel: &Selection,
+    ) -> Option<(u64, (f32, f32), (f32, f32))> {
+        if !sel.strokes.is_empty() || !sel.texts.is_empty() || sel.shapes.len() != 1 {
+            return None;
+        }
+        let uid = sel.shapes[0];
+        let s = tab.shapes.get(uid)?;
+        if s.kind.is_closed() || !s.is_visible(tab.current_rev) {
+            return None;
+        }
+        Some((uid, (s.x1, s.y1), (s.x2, s.y2)))
+    }
+
     /// Tirador de escala de la selección (esquina inferior derecha), en unidades de página.
     fn selection_handle(&self, tab: &NotebookTab, sel: &Selection) -> Option<(Rect, (f32, f32))> {
         let b = tab.selection_bounds(sel)?;
@@ -1834,40 +1813,89 @@ impl UiState {
                 if self.is_over_ui(tab_idx, event.x, event.y) {
                     return PointerResult::Ignored;
                 }
-                self.finish_active_text();
+                let tab = &self.tabs[tab_idx];
+                let editing = tab.text_boxes.editing_uid();
                 let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    self.finish_active_text();
                     let had = self.selection.take().is_some();
                     return if had { PointerResult::Consumed } else { PointerResult::Ignored };
                 };
+                let Some(page_id) = self.tabs[tab_idx].page_id(index) else { return PointerResult::Ignored };
+                let hit_text = self.tabs[tab_idx].text_boxes.hit_test(page_id, px, py, self.tabs[tab_idx].current_rev);
+                if hit_text.is_some() && hit_text == editing {
+                    self.tabs[tab_idx].text_boxes.place_caret(px, py, event.shift);
+                    self.caret_epoch = Instant::now();
+                    return PointerResult::Consumed;
+                }
+                self.finish_active_text();
+
                 let tab = &self.tabs[tab_idx];
-                let Some(page_id) = tab.page_id(index) else { return PointerResult::Ignored };
                 let tol = 8.0 / self.screen_scale(tab).max(0.05);
 
-                // 1. Tirador de escala o arrastre dentro de la selección actual
+                // 1. Si hay una línea/flecha seleccionada, sus 2 puntas se arrastran libremente (ángulo + longitud)
                 if let Some(sel) = self.selection.clone()
                     && sel.page_id == page_id
-                    && let Some((b, (hx, hy))) = self.selection_handle(tab, &sel)
                 {
-                    if (px - hx).hypot(py - hy) <= tol * 1.6 {
-                        let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
-                        self.select_gesture = Some(SelectGesture::Scale {
-                            anchor: (b.x, b.y),
-                            start_diag: diag,
-                            last_scale: 1.0,
-                            rev: None,
-                        });
-                        return PointerResult::Consumed;
+                    if let Some((uid, (x1, y1), (x2, y2))) = self.single_selected_line(tab, &sel) {
+                        if (px - x2).hypot(py - y2) <= tol * 1.8 {
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: true,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (px - x1).hypot(py - y1) <= tol * 1.8 {
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: false,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
                     }
-                    if b.inflate(tol).contains(px, py) {
-                        self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
-                        return PointerResult::Consumed;
+
+                    // Tirador de escala o arrastre dentro de la selección actual
+                    if let Some((b, (hx, hy))) = self.selection_handle(tab, &sel) {
+                        if self.single_selected_line(tab, &sel).is_none()
+                            && (px - hx).hypot(py - hy) <= tol * 1.6
+                        {
+                            let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
+                            self.select_gesture = Some(SelectGesture::Scale {
+                                anchor: (b.x, b.y),
+                                start_diag: diag,
+                                last_scale: 1.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if b.inflate(tol).contains(px, py) {
+                            let tap_edit_text = if sel.strokes.is_empty()
+                                && sel.shapes.is_empty()
+                                && sel.texts.len() == 1
+                            {
+                                Some(sel.texts[0])
+                            } else {
+                                None
+                            };
+                            self.select_gesture = Some(SelectGesture::Move {
+                                last: (px, py),
+                                rev: None,
+                                tap_edit_text,
+                            });
+                            return PointerResult::Consumed;
+                        }
                     }
                 }
 
                 // 2. Clic sobre un elemento: se selecciona y se puede arrastrar enseguida
                 if let Some(sel) = tab.select_at(page_id, px, py, tol) {
                     self.selection = Some(sel);
-                    self.select_gesture = Some(SelectGesture::Move { last: (px, py), rev: None });
+                    self.select_gesture = Some(SelectGesture::Move {
+                        last: (px, py),
+                        rev: None,
+                        tap_edit_text: None,
+                    });
                     return PointerResult::Consumed;
                 }
 
@@ -1900,15 +1928,18 @@ impl UiState {
                         }
                         SelectGesture::Lasso { page_id, points }
                     }
-                    SelectGesture::Move { last, mut rev } => {
+                    SelectGesture::Move { last, mut rev, tap_edit_text } => {
                         let (dx, dy) = (px - last.0, py - last.1);
-                        if (dx.abs() > 0.01 || dy.abs() > 0.01)
-                            && let Some(sel) = self.selection.clone() {
-                                let tab = &mut self.tabs[tab_idx];
-                                let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
-                                self.selection = Some(tab.transform_selection(&sel, &Xform::translate(dx, dy), r));
-                            }
-                        SelectGesture::Move { last: (px, py), rev }
+                        if (dx.abs() > 0.5 || dy.abs() > 0.5)
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            self.selection = Some(tab.transform_selection(&sel, &Xform::translate(dx, dy), r));
+                            SelectGesture::Move { last: (px, py), rev, tap_edit_text: None }
+                        } else {
+                            SelectGesture::Move { last, rev, tap_edit_text }
+                        }
                     }
                     SelectGesture::Scale { anchor, start_diag, last_scale, mut rev } => {
                         let diag = (px - anchor.0).max(1.0).hypot((py - anchor.1).max(1.0));
@@ -1926,6 +1957,25 @@ impl UiState {
                             SelectGesture::Scale { anchor, start_diag, last_scale, rev }
                         }
                     }
+                    SelectGesture::LineEndpoint { mut uid, end_is_p2, mut rev } => {
+                        let tab = &mut self.tabs[tab_idx];
+                        let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                        if let Some(new_uid) = tab.shapes.move_endpoint(
+                            uid,
+                            end_is_p2,
+                            px,
+                            py,
+                            event.shift,
+                            r,
+                            &mut tab.next_uid,
+                        ) {
+                            uid = new_uid;
+                            if let Some(sel) = &mut self.selection {
+                                sel.shapes = vec![new_uid];
+                            }
+                        }
+                        SelectGesture::LineEndpoint { uid, end_is_p2, rev }
+                    }
                 };
                 self.select_gesture = Some(next);
                 PointerResult::Consumed
@@ -1941,8 +1991,22 @@ impl UiState {
                             self.selection = (!sel.is_empty()).then_some(sel);
                         }
                     }
-                    SelectGesture::Move { rev: Some(_), .. } | SelectGesture::Scale { rev: Some(_), .. } => {
+                    SelectGesture::Move { rev: Some(_), .. }
+                    | SelectGesture::Scale { rev: Some(_), .. }
+                    | SelectGesture::LineEndpoint { rev: Some(_), .. } => {
                         self.autosave_tab(tab_idx);
+                    }
+                    SelectGesture::Move { rev: None, tap_edit_text: Some(uid), .. } => {
+                        // Tocar un cuadro de texto ya seleccionado entra directo en modo edición
+                        let tab = &mut self.tabs[tab_idx];
+                        let rev = tab.begin_new_revision();
+                        if !tab.text_boxes.begin_edit(uid, rev, &mut tab.next_uid, None) {
+                            tab.discard_revision(rev);
+                        } else {
+                            self.selection = None;
+                            self.caret_epoch = Instant::now();
+                            self.refresh_spell_check();
+                        }
                     }
                     _ => {}
                 }
@@ -2826,7 +2890,7 @@ impl UiState {
         let panel_tool = self.left_panel_tool();
         let mode_count = if panel_tool == Tool::Pen { 3 } else { ALL_SHAPES.len() };
         let preset_count = self.stroke_widths.len();
-        let toggle_count = if panel_tool == Tool::Pen { 4 } else { 3 };
+        let toggle_count = if panel_tool == Tool::Pen { 3 } else { 3 };
         // Arriba: modos (34px c/u) + sep (12) + presets grosor (28px c/u) + stepper (+/val/-, 62px)
         // + favorito ★ (28px) + sep (12) + toggles (34px c/u) + padding (20px)
         let h = 16.0
@@ -2906,7 +2970,7 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
-            y: p.y + p.h - 144.0,
+            y: p.y + p.h - 110.0,
             w: 34.0,
             h: 30.0,
         }
@@ -2916,23 +2980,13 @@ impl UiState {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
-            y: p.y + p.h - 110.0,
-            w: 34.0,
-            h: 30.0,
-        }
-    }
-
-    fn toggle_stabilizer_rect(&self) -> Rect {
-        let p = self.left_panel_rect();
-        Rect {
-            x: p.x + 7.0,
             y: p.y + p.h - 76.0,
             w: 34.0,
             h: 30.0,
         }
     }
 
-    fn ink_to_text_rect(&self) -> Rect {
+    fn toggle_stabilizer_rect(&self) -> Rect {
         let p = self.left_panel_rect();
         Rect {
             x: p.x + 7.0,
@@ -3507,9 +3561,6 @@ impl UiState {
                         }
                         if self.toggle_stabilizer_rect().contains(x, y) {
                             return Some(HoverTarget::ToggleStabilizer);
-                        }
-                        if self.ink_to_text_rect().contains(x, y) {
-                            return Some(HoverTarget::InkToTextBtn);
                         }
                     } else if self.active_tool == Tool::Shapes {
                         for (i, &kind) in ALL_SHAPES.iter().enumerate() {
@@ -4290,7 +4341,6 @@ impl UiState {
                     self.save_tool_prefs();
                     true
                 }
-                Some(HoverTarget::InkToTextBtn) => self.convert_handwriting_to_text(),
                 Some(HoverTarget::SpellSuggestion(idx)) => self.apply_spell_suggestion(idx),
                 Some(HoverTarget::ToggleAutoShapeSnap) => {
                     self.auto_shape_snap_enabled = !self.auto_shape_snap_enabled;
@@ -5152,6 +5202,23 @@ impl UiState {
         (self.caret_epoch.elapsed().as_millis() as u64 / CARET_BLINK_MS).is_multiple_of(2)
     }
 
+    /// Estilo del rastro de tinta delegada mientras se dibuja con lápiz o pluma.
+    /// El resaltador queda afuera: sus círculos translúcidos superpuestos no coincidirían con el trazo.
+    pub fn ink_trail_style(&self) -> Option<platform::InkTrailStyle> {
+        let tab = &self.tabs[self.active_idx()?];
+        let stroke = tab.ink.active_stroke.as_ref()?;
+        if stroke.style == PenStyle::Highlighter {
+            return None;
+        }
+        let half = stroke.base_width * stroke.style.width_multiplier() * 0.5 * self.screen_scale(tab);
+        Some(platform::InkTrailStyle {
+            color: stroke.color_hex,
+            alpha: stroke.style.alpha(),
+            radius_min: half * stroke.style.pressure_factor(0.0),
+            radius_max: half * stroke.style.pressure_factor(1.0),
+        })
+    }
+
     /// Cursor según lo que hay debajo del puntero.
     pub fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
         let Some(idx) = self.active_idx() else {
@@ -5465,12 +5532,11 @@ impl UiState {
             if can_left && self.hover == Some(HoverTarget::TabScrollLeft) {
                 painter.fill_rounded_rect(lr, 7.0, t.btn_hover);
             }
-            painter.draw_text(
-                "‹",
+            draw_icon_sized(
+                painter,
+                Icon::ChevronLeft,
                 lr,
                 16.0,
-                can_left,
-                TextAlign::Center,
                 if can_left { t.text_primary } else { t.separator },
             );
         }
@@ -5513,7 +5579,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::TabClose(i)) {
                 painter.fill_rounded_rect(cr, 5.0, t.btn_hover);
             }
-            painter.draw_text("×", cr, 14.0, false, TextAlign::Center, t.text_muted);
+            draw_icon_sized(painter, Icon::Close, cr, 17.0, t.text_muted);
         }
 
         if overflows {
@@ -5522,12 +5588,11 @@ impl UiState {
             if can_right && self.hover == Some(HoverTarget::TabScrollRight) {
                 painter.fill_rounded_rect(rr, 7.0, t.btn_hover);
             }
-            painter.draw_text(
-                "›",
+            draw_icon_sized(
+                painter,
+                Icon::ChevronRight,
                 rr,
                 16.0,
-                can_right,
-                TextAlign::Center,
                 if can_right { t.text_primary } else { t.separator },
             );
         }
@@ -5537,7 +5602,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::NewTabBtn) {
             painter.fill_rounded_rect(nr, 7.0, t.btn_hover);
         }
-        painter.draw_text("+", nr, 16.0, false, TextAlign::Center, t.text_muted);
+        draw_icon_sized(painter, Icon::Plus, nr, 18.0, t.text_muted);
 
         // 3.3 Botón "Exportar PDF" únicamente en cuadernos propios (no cuando ya estamos viendo un PDF)
         if self.show_export_pdf_btn() {
@@ -5696,23 +5761,32 @@ impl UiState {
         let (sx, sy) = (rect.w / src_w, rect.h / src_h);
         let to_screen = |x: f32, y: f32| (rect.x + x * sx, rect.y + y * sy);
 
-        // Marco de la selección con su tirador de escala
+        // Marco de la selección con su tirador de escala (o 2 tiradores libres en líneas/flechas)
         if self.active_tool == Tool::Select
             && let Some(sel) = &self.selection
             && sel.page_id == info.id
-            && let Some((b, (hx, hy))) = self.selection_handle(tab, sel)
         {
-            let r = Rect {
-                x: rect.x + b.x * sx - 4.0,
-                y: rect.y + b.y * sy - 4.0,
-                w: b.w * sx + 8.0,
-                h: b.h * sy + 8.0,
-            };
-            painter.fill_rect(r, t.accent.with_alpha(0.06));
-            painter.stroke_rect_styled(r, t.accent, 1.5, true);
-            let (hx, hy) = to_screen(hx, hy);
-            painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
-            painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+            if let Some((_, (x1, y1), (x2, y2))) = self.single_selected_line(tab, sel) {
+                let (sx1, sy1) = to_screen(x1, y1);
+                let (sx2, sy2) = to_screen(x2, y2);
+                painter.draw_line_round(sx1, sy1, sx2, sy2, 1.5, t.accent.with_alpha(0.5));
+                for (px, py) in [(sx1, sy1), (sx2, sy2)] {
+                    painter.fill_circle(px, py, 6.5, Color::from_hex(0xFFFFFF));
+                    painter.stroke_circle(px, py, 6.5, t.accent, 2.0);
+                }
+            } else if let Some((b, (hx, hy))) = self.selection_handle(tab, sel) {
+                let r = Rect {
+                    x: rect.x + b.x * sx - 4.0,
+                    y: rect.y + b.y * sy - 4.0,
+                    w: b.w * sx + 8.0,
+                    h: b.h * sy + 8.0,
+                };
+                painter.fill_rect(r, t.accent.with_alpha(0.06));
+                painter.stroke_rect_styled(r, t.accent, 1.5, true);
+                let (hx, hy) = to_screen(hx, hy);
+                painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+            }
         }
 
         // Lazo en curso
@@ -5942,7 +6016,7 @@ impl UiState {
 
             let inc_hover = self.hover == Some(HoverTarget::WidthInc);
             painter.fill_rounded_rect(inc_r, 8.0, if inc_hover { t.btn_hover } else { t.strip_bg });
-            painter.draw_text("+", inc_r, 12.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Plus, inc_r, 14.0, t.text_primary);
             if inc_hover {
                 tooltip = Some((inc_r.y + inc_r.h * 0.5, "Subir grosor".to_string()));
             }
@@ -5959,7 +6033,7 @@ impl UiState {
 
             let dec_hover = self.hover == Some(HoverTarget::WidthDec);
             painter.fill_rounded_rect(dec_r, 8.0, if dec_hover { t.btn_hover } else { t.strip_bg });
-            painter.draw_text("−", dec_r, 12.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Minus, dec_r, 14.0, t.text_primary);
             if dec_hover {
                 tooltip = Some((dec_r.y + dec_r.h * 0.5, "Bajar grosor".to_string()));
             }
@@ -5971,12 +6045,11 @@ impl UiState {
                 if save_hover { t.btn_active } else { t.strip_bg },
             );
             painter.stroke_rounded_rect(save_r, 9.0, t.border, 1.0);
-            painter.draw_text(
-                "★",
+            draw_icon_sized(
+                painter,
+                Icon::Star,
                 save_r,
-                10.5,
-                false,
-                TextAlign::Center,
+                15.0,
                 if save_hover { Color::from_hex(0xFFFFFF) } else { t.text_muted },
             );
             if save_hover {
@@ -5985,7 +6058,7 @@ impl UiState {
 
             // Separador sutil antes de los íconos toggle de asistencia
             let sep2_y = if panel_tool == Tool::Pen {
-                p.y + p.h - 152.0
+                p.y + p.h - 118.0
             } else {
                 p.y + p.h - 118.0
             };
@@ -6043,12 +6116,10 @@ impl UiState {
                 } else if st_hover {
                     painter.fill_rounded_rect(st_r, 15.0, t.btn_hover);
                 }
-                painter.draw_text(
-                    "~",
+                draw_icon(
+                    painter,
+                    Icon::Stabilizer,
                     st_r,
-                    16.0,
-                    true,
-                    TextAlign::Center,
                     if self.stabilizer_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
                 );
                 if st_hover {
@@ -6059,23 +6130,6 @@ impl UiState {
                             "{} ({st})",
                             self.lang.tr("Estabilizador de escritura", "Handwriting stabilizer")
                         ),
-                    ));
-                }
-
-                // Botón Convertir escritura manuscrita a texto (Windows Ink-to-Text)
-                let mut ocr_r = self.ink_to_text_rect();
-                ocr_r.x += slide_x;
-                let ocr_hover = self.hover == Some(HoverTarget::InkToTextBtn);
-                if ocr_hover {
-                    painter.fill_rounded_rect(ocr_r, 15.0, t.btn_hover);
-                }
-                painter.draw_text("Aa", ocr_r, 12.0, true, TextAlign::Center, t.text_primary);
-                if ocr_hover {
-                    tooltip = Some((
-                        ocr_r.y + ocr_r.h * 0.5,
-                        self.lang
-                            .tr("Convertir escritura a texto", "Handwriting to text")
-                            .to_string(),
                     ));
                 }
             } else if panel_tool == Tool::Shapes {
@@ -6110,12 +6164,8 @@ impl UiState {
                 } else if fill_hover {
                     painter.fill_rounded_rect(fill_r, 15.0, t.btn_hover);
                 }
-                let sq = Rect { x: fill_r.x + 9.0, y: fill_r.y + 7.0, w: 16.0, h: 16.0 };
                 let fg = if self.shape_fill { Color::from_hex(0xFFFFFF) } else { t.text_muted };
-                if self.shape_fill {
-                    painter.fill_rounded_rect(sq, 3.0, self.active_color().with_alpha(0.55));
-                }
-                painter.stroke_rounded_rect(sq, 3.0, fg, 1.5);
+                draw_icon(painter, Icon::ShapeFill, fill_r, fg);
                 if fill_hover {
                     let st = if self.shape_fill { "ON" } else { "OFF" };
                     tooltip = Some((fill_r.y + fill_r.h * 0.5, format!("{} ({st})", self.lang.tr("Relleno", "Fill"))));
@@ -6131,8 +6181,7 @@ impl UiState {
                     painter.fill_rounded_rect(dash_r, 15.0, t.btn_hover);
                 }
                 let fg = if self.shape_dashed { Color::from_hex(0xFFFFFF) } else { t.text_muted };
-                let cy = dash_r.y + dash_r.h * 0.5;
-                painter.draw_line_styled(dash_r.x + 7.0, cy, dash_r.x + dash_r.w - 7.0, cy, 2.0, fg, true);
+                draw_icon(painter, Icon::ShapeDash, dash_r, fg);
                 if dash_hover {
                     let st = if self.shape_dashed { "ON" } else { "OFF" };
                     tooltip = Some((dash_r.y + dash_r.h * 0.5, format!("{} ({st})", self.lang.tr("Punteada", "Dashed"))));
@@ -6177,20 +6226,31 @@ impl UiState {
                     painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                 }
                 let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
-                let (glyph, tip) = match item {
-                    HoverTarget::TextBold => ("B", l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
-                    HoverTarget::TextSizeUp => ("A+", l.tr("Texto más grande", "Larger text")),
-                    HoverTarget::TextSizeDown => ("A−", l.tr("Texto más chico", "Smaller text")),
-                    HoverTarget::EraserMode(false) => ("◐", l.tr("Borrar trazos completos", "Erase whole strokes")),
-                    HoverTarget::EraserMode(true) => ("✂", l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)")),
-                    HoverTarget::Sel(SelAction::Copy) => ("⧉", l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
-                    HoverTarget::Sel(SelAction::Cut) => ("✂", l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
-                    HoverTarget::Sel(SelAction::Paste) => ("📋", l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
-                    HoverTarget::Sel(SelAction::Duplicate) => ("⊕", l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)")),
-                    HoverTarget::Sel(SelAction::Delete) => ("🗑", l.tr("Borrar (Supr)", "Delete (Del)")),
-                    _ => ("", ""),
+                let (glyph, icon, tip) = match item {
+                    HoverTarget::TextBold => ("B", None, l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
+                    HoverTarget::TextSizeUp => ("A+", None, l.tr("Texto más grande", "Larger text")),
+                    HoverTarget::TextSizeDown => ("A−", None, l.tr("Texto más chico", "Smaller text")),
+                    HoverTarget::EraserMode(false) => {
+                        ("", Some(Icon::EraserWhole), l.tr("Borrar trazos completos", "Erase whole strokes"))
+                    }
+                    HoverTarget::EraserMode(true) => (
+                        "",
+                        Some(Icon::EraserPartial),
+                        l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)"),
+                    ),
+                    HoverTarget::Sel(SelAction::Copy) => ("", Some(Icon::Copy), l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
+                    HoverTarget::Sel(SelAction::Cut) => ("", Some(Icon::Cut), l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
+                    HoverTarget::Sel(SelAction::Paste) => ("", Some(Icon::Paste), l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
+                    HoverTarget::Sel(SelAction::Duplicate) => {
+                        ("", Some(Icon::Duplicate), l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)"))
+                    }
+                    HoverTarget::Sel(SelAction::Delete) => ("", Some(Icon::Trash), l.tr("Borrar (Supr)", "Delete (Del)")),
+                    _ => ("", None, ""),
                 };
-                painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg);
+                match icon {
+                    Some(icon) => draw_icon(painter, icon, r, fg),
+                    None => painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg),
+                }
                 if hover {
                     tooltip = Some((r.y + r.h * 0.5, tip.to_string()));
                 }
@@ -6249,7 +6309,7 @@ impl UiState {
                         6.5,
                         Color::from_hex(0xEF4444),
                     );
-                    painter.draw_text("×", dr, 9.5, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                    draw_icon_sized(painter, Icon::Close, dr, 12.5, Color::from_hex(0xFFFFFF));
                 }
             }
 
@@ -6324,12 +6384,11 @@ impl UiState {
             } else if self.hover == Some(HoverTarget::SidebarToggle) {
                 painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                "☰",
+            draw_icon_sized(
+                painter,
+                Icon::Sidebar,
                 sb_r,
-                13.0,
-                false,
-                TextAlign::Center,
+                18.0,
                 if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
             );
 
@@ -6337,7 +6396,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::PrevPage) {
                 painter.fill_rounded_rect(prev_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::ChevronLeft, prev_r, 16.0, t.text_primary);
 
             // Indicador de página editable (clic o Ctrl+G)
             let pl_r = self.nav_page_label_rect();
@@ -6360,7 +6419,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::NextPage) {
                 painter.fill_rounded_rect(next_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("▶", next_r, 11.0, false, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
                 Rect { x: nav.x + 204.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
@@ -6372,7 +6431,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::ZoomOut) {
                 painter.fill_rounded_rect(zout_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("−", zout_r, 14.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Minus, zout_r, 16.0, t.text_primary);
 
             let zoom_label = format!("{}%", (tab.zoom * 100.0).round() as i32);
             painter.draw_text(
@@ -6393,7 +6452,7 @@ impl UiState {
             if self.hover == Some(HoverTarget::ZoomIn) {
                 painter.fill_rounded_rect(zin_r, 14.0, t.btn_hover);
             }
-            painter.draw_text("+", zin_r, 14.0, true, TextAlign::Center, t.text_primary);
+            draw_icon_sized(painter, Icon::Plus, zin_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
                 Rect { x: nav.x + 331.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
@@ -6405,27 +6464,40 @@ impl UiState {
             if self.hover == Some(HoverTarget::FitWidth) {
                 painter.fill_rounded_rect(fw_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                self.lang.tr("Ancho", "Width"),
-                fw_r,
-                11.5,
-                false,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            draw_icon_sized(painter, Icon::FitWidth, fw_r, 19.0, t.text_primary);
 
             let fh_r = self.nav_fit_height_rect();
             if self.hover == Some(HoverTarget::FitHeight) {
                 painter.fill_rounded_rect(fh_r, 14.0, t.btn_hover);
             }
-            painter.draw_text(
-                self.lang.tr("Alto", "Height"),
-                fh_r,
-                11.5,
-                false,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            draw_icon_sized(painter, Icon::FitHeight, fh_r, 19.0, t.text_primary);
+
+            // Tooltip de los botones de la píldora de navegación
+            let l = self.lang;
+            let tip = match self.hover {
+                Some(HoverTarget::SidebarToggle) => Some((sb_r, l.tr("Panel lateral (Ctrl+B)", "Side panel (Ctrl+B)"))),
+                Some(HoverTarget::PrevPage) => Some((prev_r, l.tr("Página anterior", "Previous page"))),
+                Some(HoverTarget::NextPage) => Some((next_r, l.tr("Página siguiente", "Next page"))),
+                Some(HoverTarget::PageLabel) => Some((pl_r, l.tr("Ir a página (Ctrl+G)", "Go to page (Ctrl+G)"))),
+                Some(HoverTarget::ZoomOut) => Some((zout_r, l.tr("Alejar (Ctrl −)", "Zoom out (Ctrl −)"))),
+                Some(HoverTarget::ZoomIn) => Some((self.nav_zoom_in_rect(), l.tr("Acercar (Ctrl +)", "Zoom in (Ctrl +)"))),
+                Some(HoverTarget::FitWidth) => Some((fw_r, l.tr("Ajustar al ancho", "Fit width"))),
+                Some(HoverTarget::FitHeight) => Some((fh_r, l.tr("Ajustar al alto (Ctrl 0)", "Fit height (Ctrl 0)"))),
+                _ => None,
+            };
+            if let Some((anchor, text)) = tip {
+                let tw = (text.chars().count() as f32 * 6.8 + 22.0).clamp(70.0, 240.0);
+                let tr = Rect {
+                    x: (anchor.x + anchor.w * 0.5 - tw * 0.5).max(4.0),
+                    y: nav.y - 36.0,
+                    w: tw,
+                    h: 28.0,
+                };
+                draw_soft_shadow(painter, tr, 8.0, t.is_dark);
+                painter.fill_rounded_rect(tr, 8.0, t.pill_bg);
+                painter.stroke_rounded_rect(tr, 8.0, t.border, 1.0);
+                painter.draw_text(text, tr, 11.5, false, TextAlign::Center, t.text_primary);
+            }
         }
     }
 
@@ -6451,7 +6523,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::PrevPage) {
             painter.fill_rounded_rect(prev_r, 14.0, Color::from_hex(0x323240));
         }
-        painter.draw_text("◀", prev_r, 11.0, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        draw_icon_sized(painter, Icon::ChevronLeft, prev_r, 16.0, Color::from_hex(0xF4F4F5));
 
         let label = format!("{} / {}", tab.current_page + 1, tab.page_count());
         painter.draw_text(
@@ -6467,7 +6539,7 @@ impl UiState {
         if self.hover == Some(HoverTarget::NextPage) {
             painter.fill_rounded_rect(next_r, 14.0, Color::from_hex(0x323240));
         }
-        painter.draw_text("▶", next_r, 11.0, false, TextAlign::Center, Color::from_hex(0xF4F4F5));
+        draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, Color::from_hex(0xF4F4F5));
 
         let pen_r = self.present_pen_rect();
         let pen_on = self.active_tool == Tool::Pen;
@@ -7012,16 +7084,15 @@ impl UiState {
             };
             if *has_children {
                 let arrow = if self.expanded_folders.contains(&folder.id) {
-                    "▾"
+                    Icon::ChevronDown
                 } else {
-                    "▸"
+                    Icon::ChevronRight
                 };
-                painter.draw_text(
+                draw_icon_sized(
+                    painter,
                     arrow,
                     Rect { x: fr.x + 4.0 + indent, y: fr.y, w: 16.0, h: fr.h },
-                    11.5,
-                    false,
-                    TextAlign::Center,
+                    14.0,
                     if is_sel { Color::from_hex(0xFFFFFF) } else { t.text_muted },
                 );
             }
@@ -7051,12 +7122,12 @@ impl UiState {
                 if self.hover == Some(HoverTarget::HomeFolderRename(folder.id)) {
                     painter.fill_rounded_rect(ren_r, 5.0, t.pill_bg);
                 }
-                painter.draw_text("✎", ren_r, 11.5, false, TextAlign::Center, fg);
+                draw_icon_sized(painter, Icon::Edit, ren_r, 14.5, fg);
                 if self.hover == Some(HoverTarget::HomeFolderDelete(folder.id)) {
                     painter.fill_rounded_rect(del_r, 5.0, Color::from_hex(0xEF4444));
-                    painter.draw_text("×", del_r, 13.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                    draw_icon_sized(painter, Icon::Close, del_r, 16.0, Color::from_hex(0xFFFFFF));
                 } else {
-                    painter.draw_text("×", del_r, 13.0, false, TextAlign::Center, fg);
+                    draw_icon_sized(painter, Icon::Close, del_r, 16.0, fg);
                 }
             }
         }
@@ -7167,12 +7238,12 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeFolderRename(sub.id)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     if self.hover == Some(HoverTarget::HomeFolderDelete(sub.id)) {
                         painter.fill_rounded_rect(del_r, 6.0, Color::from_hex(0xEF4444));
-                        painter.draw_text("×", del_r, 14.0, true, TextAlign::Center, Color::from_hex(0xFFFFFF));
+                        draw_icon_sized(painter, Icon::Close, del_r, 17.0, Color::from_hex(0xFFFFFF));
                     } else {
-                        painter.draw_text("×", del_r, 14.0, false, TextAlign::Center, t.text_muted);
+                        draw_icon_sized(painter, Icon::Close, del_r, 17.0, t.text_muted);
                     }
                 }
             }
@@ -7198,7 +7269,7 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeTabRename(tab_idx)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                 }
                 painter.draw_text(
                     "Abierto →",
@@ -7230,7 +7301,7 @@ impl UiState {
                     if self.hover == Some(HoverTarget::HomeRecentRename(i)) {
                         painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                     }
-                    painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                    draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                 }
                 let badge = if entry.kind == "pdf" { "PDF" } else { ".notebook" };
                 painter.draw_text(
@@ -7299,7 +7370,7 @@ impl UiState {
                         if self.hover == Some(HoverTarget::HomeTabRename(tab_idx)) {
                             painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                         }
-                        painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                        draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     }
                     painter.draw_text(
                         "Volver →",
@@ -7354,7 +7425,7 @@ impl UiState {
                         if self.hover == Some(HoverTarget::HomeRecentRename(i)) {
                             painter.fill_rounded_rect(ren_r, 6.0, t.pill_bg);
                         }
-                        painter.draw_text("✎", ren_r, 12.5, false, TextAlign::Center, t.text_primary);
+                        draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     }
                     let badge = if entry.kind == "pdf" { "PDF" } else { ".notebook" };
                     painter.draw_text(

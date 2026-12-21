@@ -20,7 +20,8 @@ use windows::{
                 D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
                 D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
                 D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-                ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+                ID2D1DeviceContext5, ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+                ID2D1SvgDocument, Common::D2D_SIZE_F,
             },
             DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             Dxgi::{
@@ -35,8 +36,9 @@ use windows::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             WinRT::Pdf::{IPdfRendererNative, PDF_RENDER_PARAMS, PdfCreateRenderer},
         },
-        UI::WindowsAndMessaging::HICON,
+        UI::{Shell::SHCreateMemStream, WindowsAndMessaging::HICON},
     },
+    core::Interface,
 };
 
 use crate::{
@@ -95,6 +97,12 @@ impl Color {
 
     pub const fn with_alpha(self, a: f32) -> Self {
         Self { a, ..self }
+    }
+
+    /// Clave compacta `0xRRGGBBAA` (para cachés).
+    pub fn to_rgba_u32(self) -> u32 {
+        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (c(self.r) << 24) | (c(self.g) << 16) | (c(self.b) << 8) | c(self.a)
     }
 
     fn to_d2d(self) -> D2D1_COLOR_F {
@@ -555,6 +563,34 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Dibuja un ícono SVG (Direct2D nativo) escalado a `rect`. `currentColor` se reemplaza por `color`.
+    /// El SVG tiene que ser `'static` (normalmente `include_str!`): se cachea por dirección y color.
+    /// Devuelve `false` si el sistema no soporta SVG o el archivo no se pudo leer.
+    pub fn draw_svg(&self, svg: &'static str, view_size: f32, rect: Rect, color: Color) -> bool {
+        let rgba = color.to_rgba_u32();
+        let key = (svg.as_ptr() as usize, rgba);
+        let mut cache = self.renderer.svg_cache.borrow_mut();
+        let doc = cache
+            .entry(key)
+            .or_insert_with(|| self.renderer.parse_svg(svg, view_size, color))
+            .clone();
+        drop(cache);
+        let Some(doc) = doc else { return false };
+        let Ok(ctx5) = self.ctx().cast::<ID2D1DeviceContext5>() else { return false };
+        let scale = (rect.w / view_size).min(rect.h / view_size);
+        let ox = rect.x + (rect.w - view_size * scale) * 0.5;
+        let oy = rect.y + (rect.h - view_size * scale) * 0.5;
+        unsafe {
+            let mut prev = Matrix3x2::default();
+            self.ctx().GetTransform(&mut prev);
+            let local = Matrix3x2 { m11: scale, m12: 0.0, m21: 0.0, m22: scale, m31: ox, m32: oy };
+            self.ctx().SetTransform(&(local * prev));
+            ctx5.DrawSvgDocument(&doc);
+            self.ctx().SetTransform(&prev);
+        }
+        true
+    }
+
     /// Texto de una línea centrado verticalmente en `rect` (recortado al rectángulo).
     pub fn draw_text(
         &self,
@@ -803,6 +839,8 @@ pub(crate) struct D2dRenderer {
     pdf_renderer: IPdfRendererNative,
     page_cache: RefCell<Vec<CachedPage>>,
     thumb_cache: RefCell<Vec<CachedPage>>,
+    /// Documentos SVG ya parseados por (texto fuente, color RGBA). `None` = no se pudo parsear.
+    svg_cache: RefCell<std::collections::HashMap<(usize, u32), Option<ID2D1SvgDocument>>>,
     frame: Cell<u64>,
     renders_this_frame: Cell<u32>,
     thumbs_this_frame: Cell<u32>,
@@ -881,6 +919,7 @@ impl D2dRenderer {
             pdf_renderer,
             page_cache: RefCell::new(Vec::new()),
             thumb_cache: RefCell::new(Vec::new()),
+            svg_cache: RefCell::new(std::collections::HashMap::new()),
             frame: Cell::new(0),
             renders_this_frame: Cell::new(0),
             thumbs_this_frame: Cell::new(0),
@@ -900,6 +939,29 @@ impl D2dRenderer {
     pub fn clear_cache(&self) {
         self.page_cache.borrow_mut().clear();
         self.thumb_cache.borrow_mut().clear();
+        self.svg_cache.borrow_mut().clear();
+    }
+
+    fn parse_svg(&self, svg: &str, view_size: f32, color: Color) -> Option<ID2D1SvgDocument> {
+        let ctx5 = self.context.cast::<ID2D1DeviceContext5>().ok()?;
+        let hex = format!(
+            "#{:02X}{:02X}{:02X}",
+            (color.r * 255.0).round() as u8,
+            (color.g * 255.0).round() as u8,
+            (color.b * 255.0).round() as u8
+        );
+        let mut text = svg.replace("currentColor", &hex);
+        if color.a < 0.999 {
+            // La opacidad se aplica al ícono entero (no por trazo, para que los cruces no se oscurezcan)
+            if let Some(pos) = text.find("<svg") {
+                text.insert_str(pos + 4, &format!(" opacity=\"{:.3}\"", color.a));
+            }
+        }
+        let stream = unsafe { SHCreateMemStream(Some(text.as_bytes())) }?;
+        unsafe {
+            ctx5.CreateSvgDocument(&stream, D2D_SIZE_F { width: view_size, height: view_size })
+                .ok()
+        }
     }
 
     /// `true` si en el último cuadro quedaron páginas o miniaturas por refinar.
