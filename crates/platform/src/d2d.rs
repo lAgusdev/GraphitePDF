@@ -7,13 +7,18 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_COLOR_F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D_COLOR_F, D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D1_GRADIENT_STOP,
                     D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
                     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING,
                     D2D1_PIXEL_FORMAT,
                 },
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE,
+                D2D1_LAYER_PARAMETERS1, ID2D1DeviceContext1, ID2D1GeometryRealization,
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_BITMAP_OPTIONS_TARGET, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+                D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, ID2D1RenderTarget,
                 D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
                 D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
@@ -61,6 +66,17 @@ const SHARED_D2D_TEXTURE_BUDGET: u64 = 32 * 1024 * 1024;
 const SHARED_MAX_PAGE_DIM: f32 = 1800.0;
 /// Límite para la caché de íconos SVG (evita crecimiento sin tope al arrastrar el selector de color).
 const MAX_CACHED_SVGS: usize = 96;
+/// Íconos ya convertidos a bitmap (unos 7 KB cada uno con pantalla al 200 %).
+const MAX_CACHED_ICONS: usize = 128;
+/// Tope de lado (px) para guardar un ícono como bitmap; los más grandes se dibujan directo.
+const MAX_ICON_BITMAP_PX: u32 = 160;
+/// Íconos nuevos convertidos por cuadro (el resto se dibuja directo ese cuadro).
+const MAX_ICON_RASTERS_PER_FRAME: u32 = 12;
+/// Tope de trazos con teselado guardado en GPU.
+const MAX_REALIZATIONS: usize = 1500;
+/// Trazos a la vista a partir de los cuales se guarda el teselado. Con menos no compensa: el driver
+/// reserva unos 15 MB fijos y dibujarlos directo ya es barato.
+const DENSE_STROKES: u32 = 150;
 /// Máximo de rasterizaciones nuevas por cuadro cuando hay una versión vieja para mostrar mientras tanto.
 const MAX_REFINES_PER_FRAME: u32 = 1;
 /// Máximo de miniaturas nuevas por cuadro.
@@ -237,6 +253,8 @@ impl std::fmt::Debug for Geometry {
 /// "Mesa de dibujo" segura que recibe `on_paint`.
 pub struct Painter<'a> {
     renderer: &'a D2dRenderer,
+    /// Contexto donde se dibuja: la ventana o un bitmap auxiliar.
+    target: &'a ID2D1DeviceContext,
     dpi: f32,
     width: f32,
     height: f32,
@@ -249,7 +267,7 @@ impl<'a> Painter<'a> {
     }
 
     fn ctx(&self) -> &ID2D1DeviceContext {
-        &self.renderer.context
+        self.target
     }
 
     fn brush(&self, color: Color) -> &ID2D1SolidColorBrush {
@@ -296,6 +314,89 @@ impl<'a> Painter<'a> {
         unsafe {
             self.ctx().FillRoundedRectangle(&rr, self.brush(color));
         }
+    }
+
+    /// Rectángulo redondeado con degradado lineal. `stops`: (posición 0..=1, color).
+    pub fn fill_rounded_rect_gradient(
+        &self,
+        rect: Rect,
+        radius: f32,
+        stops: &[(f32, Color)],
+        vertical: bool,
+    ) {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color: color.to_d2d() })
+            .collect();
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { x: rect.x, y: rect.y },
+            endPoint: if vertical {
+                Vector2 { x: rect.x, y: rect.y + rect.h }
+            } else {
+                Vector2 { x: rect.x + rect.w, y: rect.y }
+            },
+        };
+        let rr = D2D1_ROUNDED_RECT { rect: rect.to_d2d(), radiusX: radius, radiusY: radius };
+        let rt: &ID2D1RenderTarget = self.ctx();
+        unsafe {
+            let Ok(collection) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            else {
+                return;
+            };
+            if let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &collection) {
+                self.ctx().FillRoundedRectangle(&rr, &brush);
+            }
+        }
+    }
+
+    /// Lee un cuadrado de `side`×`side` píxeles físicos centrado en `(cx, cy)` (DIPs) de lo ya
+    /// dibujado en este cuadro, por filas. Los píxeles fuera de la ventana quedan en `None`.
+    pub fn read_pixels(&self, cx: f32, cy: f32, side: u32) -> Option<Vec<Option<u32>>> {
+        let k = self.dpi / 96.0;
+        let half = (side / 2) as i32;
+        let (left, top) = ((cx * k).floor() as i32 - half, (cy * k).floor() as i32 - half);
+        let mut out = vec![None; (side * side) as usize];
+        unsafe {
+            // Lo dibujado hasta acá tiene que estar en el bitmap antes de copiarlo
+            self.ctx().Flush(None, None).ok()?;
+            let source: ID2D1Bitmap1 = self.ctx().GetTarget().ok()?.cast().ok()?;
+            let size = source.GetPixelSize();
+            let x0 = left.clamp(0, size.width as i32);
+            let y0 = top.clamp(0, size.height as i32);
+            let x1 = (left + side as i32).clamp(0, size.width as i32);
+            let y1 = (top + side as i32).clamp(0, size.height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                return Some(out);
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: source.GetPixelFormat(),
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let cpu =
+                self.ctx().CreateBitmap(D2D_SIZE_U { width: side, height: side }, None, 0, &props).ok()?;
+            let area = D2D_RECT_U {
+                left: x0 as u32,
+                top: y0 as u32,
+                right: x1 as u32,
+                bottom: y1 as u32,
+            };
+            cpu.CopyFromBitmap(None, &source, Some(&area)).ok()?;
+            let map = cpu.Map(D2D1_MAP_OPTIONS_READ).ok()?;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    // Dentro de `area`, que entra entera en el bitmap mapeado (BGRA de 32 bits)
+                    let p = map.bits.add((y - y0) as usize * map.pitch as usize + (x - x0) as usize * 4);
+                    let (b, g, r) = (*p as u32, *p.add(1) as u32, *p.add(2) as u32);
+                    out[((y - top) * side as i32 + (x - left)) as usize] = Some(r << 16 | g << 8 | b);
+                }
+            }
+            let _ = cpu.Unmap();
+        }
+        Some(out)
     }
 
     pub fn stroke_rounded_rect(&self, rect: Rect, radius: f32, color: Color, stroke_width: f32) {
@@ -553,6 +654,13 @@ impl<'a> Painter<'a> {
 
     /// Rellena una geometría cacheada aplicando la transformación página → pantalla.
     pub fn fill_geometry(&self, geometry: &Geometry, xf: Transform2D, color: Color) {
+        if !self.draw_realized(geometry, xf, None, color) {
+            self.fill_geometry_once(geometry, xf, color);
+        }
+    }
+
+    /// Igual que [`Painter::fill_geometry`] para geometrías que se descartan después de este cuadro.
+    pub fn fill_geometry_once(&self, geometry: &Geometry, xf: Transform2D, color: Color) {
         let m = xf.to_matrix();
         let identity = Matrix3x2::identity();
         unsafe {
@@ -564,6 +672,13 @@ impl<'a> Painter<'a> {
 
     /// Traza una geometría cacheada; `screen_width` es el grosor final en pantalla (DIPs).
     pub fn stroke_geometry(&self, geometry: &Geometry, xf: Transform2D, screen_width: f32, color: Color) {
+        if !self.draw_realized(geometry, xf, Some(screen_width), color) {
+            self.stroke_geometry_once(geometry, xf, screen_width, color);
+        }
+    }
+
+    /// Igual que [`Painter::stroke_geometry`] para geometrías que se descartan después de este cuadro.
+    pub fn stroke_geometry_once(&self, geometry: &Geometry, xf: Transform2D, screen_width: f32, color: Color) {
         let avg = ((xf.sx.abs() + xf.sy.abs()) * 0.5).max(1e-4);
         let m = xf.to_matrix();
         let identity = Matrix3x2::identity();
@@ -579,10 +694,170 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Dibuja con el teselado guardado en GPU. `false` = todavía no hay: dibujar directo.
+    fn draw_realized(&self, geometry: &Geometry, xf: Transform2D, screen_width: Option<f32>, color: Color) -> bool {
+        let r = self.renderer;
+        r.strokes_this_frame.set(r.strokes_this_frame.get() + 1);
+        if !r.dense.get() {
+            return false;
+        }
+        let px = self.dpi / 96.0;
+        // El grosor de un trazado solo se puede hornear si la escala es pareja en ambos ejes
+        if screen_width.is_some() && (xf.sx - xf.sy).abs() > 1e-3 * xf.sx.abs() {
+            return false;
+        }
+        let Some((ctx1, ready)) = self.renderer.realization(
+            self.ctx(),
+            geometry,
+            (xf.sx * px, xf.sy * px),
+            screen_width.map(|w| w * px),
+        ) else {
+            return false;
+        };
+        // El teselado ya está en píxeles: solo falta ubicarlo
+        let place = Matrix3x2 { m11: 1.0 / px, m12: 0.0, m21: 0.0, m22: 1.0 / px, m31: xf.tx, m32: xf.ty };
+        unsafe {
+            self.ctx().SetTransform(&place);
+            ctx1.DrawGeometryRealization(&ready, self.brush(color));
+            self.ctx().SetTransform(&Matrix3x2::identity());
+        }
+        true
+    }
+
+    /// Dibuja `draw` como un solo grupo translúcido: lo que se superpone adentro no se oscurece.
+    pub fn with_opacity(&self, bounds: Rect, opacity: f32, draw: impl FnOnce()) {
+        if opacity >= 0.999 {
+            draw();
+            return;
+        }
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: bounds.to_d2d(),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            ..Default::default()
+        };
+        unsafe {
+            self.ctx().PushLayer(&params, None);
+            draw();
+            self.ctx().PopLayer();
+        }
+    }
+
+    /// Muestra una capa del tamaño de la ventana que solo se vuelve a dibujar cuando cambia `key`.
+    /// Llamar sin recortes activos. Devuelve `false` si no se pudo crear: hay que dibujar directo.
+    pub fn draw_static_layer(&self, key: &[u64], draw: impl FnOnce(&Painter)) -> bool {
+        let r = self.renderer;
+        let frame = r.frame.get();
+        let size = (
+            (self.width * self.dpi / 96.0).round().max(1.0) as u32,
+            (self.height * self.dpi / 96.0).round().max(1.0) as u32,
+        );
+        let mut slot = r.static_layer.borrow_mut().take();
+        if slot.as_ref().is_some_and(|l| l.size != size || l.dpi != self.dpi) {
+            slot = None;
+        }
+        let Some(mut layer) = slot.or_else(|| r.create_static_layer(size, self.dpi)) else {
+            return false;
+        };
+        if layer.key.as_deref() != Some(key) {
+            let pending_before = r.pending.replace(false);
+            let sub = Painter {
+                renderer: r,
+                target: &layer.context,
+                dpi: self.dpi,
+                width: self.width,
+                height: self.height,
+            };
+            let done = unsafe {
+                layer.context.SetTransform(&Matrix3x2::identity());
+                layer.context.BeginDraw();
+                draw(&sub);
+                layer.context.EndDraw(None, None)
+            };
+            // Con páginas PDF todavía por refinar, la capa se rehace en el próximo cuadro
+            let still_pending = r.pending.get();
+            r.pending.set(pending_before || still_pending);
+            if done.is_err() {
+                return false;
+            }
+            layer.key = (!still_pending).then(|| key.to_vec());
+        }
+        layer.last_frame = frame;
+        unsafe {
+            self.ctx().DrawBitmap(
+                &layer.bitmap,
+                None,
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+        *r.static_layer.borrow_mut() = Some(layer);
+        true
+    }
+
     /// Dibuja un ícono SVG (Direct2D nativo) escalado a `rect`. `currentColor` se reemplaza por `color`.
     /// El SVG tiene que ser `'static` (normalmente `include_str!`): se cachea por dirección y color.
     /// Devuelve `false` si el sistema no soporta SVG o el archivo no se pudo leer.
     pub fn draw_svg(&self, svg: &'static str, view_size: f32, rect: Rect, color: Color) -> bool {
+        if self.draw_icon_bitmap(svg, view_size, rect, color) {
+            return true;
+        }
+        self.draw_svg_direct(svg, view_size, rect, color)
+    }
+
+    /// Dibuja el ícono desde su bitmap (lo crea la primera vez). `false` = dibujarlo directo.
+    fn draw_icon_bitmap(&self, svg: &'static str, view_size: f32, rect: Rect, color: Color) -> bool {
+        let r = self.renderer;
+        let px = self.dpi / 96.0;
+        let side = rect.w.min(rect.h);
+        let side_px = (side * px).round();
+        if side_px < 1.0 || side_px > MAX_ICON_BITMAP_PX as f32 {
+            return false;
+        }
+        // Con rotaciones o escalas activas el bitmap no quedaría nítido
+        let mut m = Matrix3x2::default();
+        unsafe { self.ctx().GetTransform(&mut m) };
+        if m != Matrix3x2::identity() {
+            return false;
+        }
+        // La opacidad se aplica al copiar: así las animaciones no crean un bitmap por cuadro
+        let solid = color.with_alpha(1.0);
+        let key = (svg.as_ptr() as usize, solid.to_rgba_u32(), side_px as u32, self.dpi.to_bits());
+        let cached = r.icon_cache.borrow().get(&key).cloned();
+        let bitmap = match cached {
+            Some(b) => b,
+            None => {
+                if r.icons_this_frame.get() >= MAX_ICON_RASTERS_PER_FRAME {
+                    return false;
+                }
+                r.icons_this_frame.set(r.icons_this_frame.get() + 1);
+                let Some(b) = r.rasterize_icon(svg, view_size, side_px as u32, self.dpi, solid) else {
+                    return false;
+                };
+                let mut cache = r.icon_cache.borrow_mut();
+                if cache.len() >= MAX_CACHED_ICONS {
+                    cache.clear();
+                }
+                cache.insert(key, b.clone());
+                b
+            }
+        };
+        // Alineado al píxel para que se vea nítido
+        let x = ((rect.x + (rect.w - side) * 0.5) * px).round() / px;
+        let y = ((rect.y + (rect.h - side) * 0.5) * px).round() / px;
+        let dest = Rect { x, y, w: side_px / px, h: side_px / px }.to_d2d();
+        unsafe {
+            self.ctx()
+                .DrawBitmap(&bitmap, Some(&dest), color.a, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+        true
+    }
+
+    fn draw_svg_direct(&self, svg: &'static str, view_size: f32, rect: Rect, color: Color) -> bool {
         let rgba = color.to_rgba_u32();
         let key = (svg.as_ptr() as usize, rgba);
         let mut cache = self.renderer.svg_cache.borrow_mut();
@@ -620,6 +895,19 @@ impl<'a> Painter<'a> {
         align: TextAlign,
         color: Color,
     ) {
+        if let Some(layout) =
+            with_engine(|e| e.label_layout(text, size, bold, align, rect.w, rect.h)).flatten()
+        {
+            unsafe {
+                self.ctx().DrawTextLayout(
+                    Vector2 { x: rect.x, y: rect.y },
+                    &layout,
+                    self.brush(color),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+            return;
+        }
         let Some(format) = with_engine(|e| e.format(size, bold, align, false)).flatten() else {
             return;
         };
@@ -978,6 +1266,28 @@ struct PdfPipe {
     renderer: IPdfRendererNative,
 }
 
+/// Bitmap del tamaño de la ventana con lo que no cambia mientras se escribe.
+struct StaticLayer {
+    context: ID2D1DeviceContext,
+    bitmap: ID2D1Bitmap1,
+    size: (u32, u32),
+    dpi: f32,
+    /// `None` = el contenido no sirve para el próximo cuadro.
+    key: Option<Vec<u64>>,
+    last_frame: u64,
+}
+
+/// Teselado de una geometría guardado en GPU para una escala y un grosor dados.
+struct Realization {
+    /// Mantiene viva la geometría: su dirección es parte de la clave y no se puede reutilizar.
+    _geom: ID2D1PathGeometry,
+    ready: Option<ID2D1GeometryRealization>,
+    last_frame: u64,
+}
+
+/// Dirección de la geometría, escala en X e Y y grosor (`u32::MAX` = relleno).
+type RealizationKey = (usize, u32, u32, u32);
+
 pub(crate) struct D2dRenderer {
     factory: ID2D1Factory1,
     device: ID2D1Device,
@@ -999,6 +1309,17 @@ pub(crate) struct D2dRenderer {
     max_page_dim: f32,
     /// Documentos SVG ya parseados por (texto fuente, color RGBA). `None` = no se pudo parsear.
     svg_cache: RefCell<std::collections::HashMap<(usize, u32), Option<ID2D1SvgDocument>>>,
+    /// Íconos en bitmap por (texto fuente, color sin alfa, lado en px, DPI).
+    icon_cache: RefCell<std::collections::HashMap<(usize, u32, u32, u32), ID2D1Bitmap1>>,
+    icon_context: RefCell<Option<ID2D1DeviceContext>>,
+    icons_this_frame: Cell<u32>,
+    static_layer: RefCell<Option<StaticLayer>>,
+    realizations: RefCell<std::collections::HashMap<RealizationKey, Realization>>,
+    /// Último cuadro en que se purgaron teselados por llegar al tope.
+    realizations_pruned: Cell<u64>,
+    /// Trazos dibujados en el cuadro actual y si la vista se considera densa.
+    strokes_this_frame: Cell<u32>,
+    dense: Cell<bool>,
     frame: Cell<u64>,
     renders_this_frame: Cell<u32>,
     thumbs_this_frame: Cell<u32>,
@@ -1107,6 +1428,14 @@ impl D2dRenderer {
             image_cache_budget,
             max_page_dim,
             svg_cache: RefCell::new(std::collections::HashMap::new()),
+            icon_cache: RefCell::new(std::collections::HashMap::new()),
+            icon_context: RefCell::new(None),
+            icons_this_frame: Cell::new(0),
+            static_layer: RefCell::new(None),
+            realizations: RefCell::new(std::collections::HashMap::new()),
+            realizations_pruned: Cell::new(0),
+            strokes_this_frame: Cell::new(0),
+            dense: Cell::new(false),
             frame: Cell::new(0),
             renders_this_frame: Cell::new(0),
             thumbs_this_frame: Cell::new(0),
@@ -1129,6 +1458,10 @@ impl D2dRenderer {
         self.thumb_cache.borrow_mut().clear();
         self.image_cache.borrow_mut().clear();
         self.svg_cache.borrow_mut().clear();
+        self.icon_cache.borrow_mut().clear();
+        self.icon_context.borrow_mut().take();
+        self.static_layer.borrow_mut().take();
+        self.realizations.borrow_mut().clear();
         self.pdf_pipe.borrow_mut().take();
         self.clear_device_resources();
     }
@@ -1144,6 +1477,18 @@ impl D2dRenderer {
     /// imágenes fuera de pantalla (sin tocar las visibles) y libera buffers temporales de Direct2D.
     pub fn trim_idle(&self) {
         let last = self.frame.get();
+        // Lápiz apoyado y quieto: la capa tapa a las páginas, que siguen en uso aunque no se redibujen
+        if self
+            .static_layer
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| l.last_frame == last)
+        {
+            return;
+        }
+        self.static_layer.borrow_mut().take();
+        self.realizations.borrow_mut().retain(|_, e| e.last_frame == last);
+        self.icon_context.borrow_mut().take();
         if self.shared_memory_gpu {
             self.page_cache.borrow_mut().retain(|e| e.last_frame == last);
             self.image_cache.borrow_mut().retain(|e| e.last_frame == last);
@@ -1220,22 +1565,152 @@ impl D2dRenderer {
         self.frame.set(self.frame.get() + 1);
         self.renders_this_frame.set(0);
         self.thumbs_this_frame.set(0);
+        self.icons_this_frame.set(0);
+        self.strokes_this_frame.set(0);
         self.defer.set(false);
         unsafe {
             self.context.BeginDraw();
         }
         let mut painter = Painter {
             renderer: self,
+            target: &self.context,
             dpi,
             width: logical_w,
             height: logical_h,
         };
         draw(&mut painter);
         let res = unsafe { self.context.EndDraw(None, None) };
+        self.update_density();
         match res {
             Err(e) if e.code() == D2DERR_RECREATE_TARGET => RenderOutcome::DeviceLost,
             _ => RenderOutcome::Ok,
         }
+    }
+
+    /// Bitmap vacío donde se puede dibujar y que después se copia a la ventana.
+    fn target_bitmap(&self, ctx: &ID2D1DeviceContext, w: u32, h: u32, dpi: f32) -> Option<ID2D1Bitmap1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        unsafe { ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props) }.ok()
+    }
+
+    /// Decide si vale la pena guardar teselados en los próximos cuadros.
+    fn update_density(&self) {
+        let frame = self.frame.get();
+        // Con la capa estática casi no se dibujan trazos: ese cuadro no dice nada de la página
+        if self.static_layer.borrow().as_ref().is_some_and(|l| l.last_frame == frame) {
+            return;
+        }
+        let count = self.strokes_this_frame.get();
+        if count >= DENSE_STROKES {
+            self.dense.set(true);
+        } else if count < DENSE_STROKES / 2 && self.dense.replace(false) {
+            self.realizations.borrow_mut().clear();
+        }
+    }
+
+    fn create_static_layer(&self, size: (u32, u32), dpi: f32) -> Option<StaticLayer> {
+        let context =
+            unsafe { self.device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }.ok()?;
+        let bitmap = self.target_bitmap(&context, size.0, size.1, dpi)?;
+        unsafe {
+            context.SetTarget(&bitmap);
+            context.SetDpi(dpi, dpi);
+        }
+        Some(StaticLayer { context, bitmap, size, dpi, key: None, last_frame: 0 })
+    }
+
+    fn rasterize_icon(
+        &self,
+        svg: &'static str,
+        view_size: f32,
+        side_px: u32,
+        dpi: f32,
+        color: Color,
+    ) -> Option<ID2D1Bitmap1> {
+        let mut slot = self.icon_context.borrow_mut();
+        if slot.is_none() {
+            *slot = unsafe { self.device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }.ok();
+        }
+        let ctx = slot.as_ref()?;
+        let bitmap = self.target_bitmap(ctx, side_px, side_px, dpi)?;
+        let side = side_px as f32 * 96.0 / dpi;
+        let sub = Painter { renderer: self, target: ctx, dpi, width: side, height: side };
+        unsafe {
+            ctx.SetTarget(&bitmap);
+            ctx.SetDpi(dpi, dpi);
+            ctx.SetTransform(&Matrix3x2::identity());
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F::default()));
+            let drawn =
+                sub.draw_svg_direct(svg, view_size, Rect { x: 0.0, y: 0.0, w: side, h: side }, color);
+            let ended = ctx.EndDraw(None, None);
+            ctx.SetTarget(None);
+            (drawn && ended.is_ok()).then_some(bitmap)
+        }
+    }
+
+    /// Teselado guardado de `geometry`, o `None` si conviene dibujarla directo. Se crea recién la
+    /// segunda vez que aparece con la misma escala: durante un gesto de zoom no se guarda nada.
+    fn realization(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        geometry: &Geometry,
+        (sx, sy): (f32, f32),
+        stroke_width: Option<f32>,
+    ) -> Option<(ID2D1DeviceContext1, ID2D1GeometryRealization)> {
+        let frame = self.frame.get();
+        let key = (
+            geometry.geom.as_raw() as usize,
+            sx.to_bits(),
+            sy.to_bits(),
+            stroke_width.map_or(u32::MAX, f32::to_bits),
+        );
+        let mut cache = self.realizations.borrow_mut();
+        if let Some(e) = cache.get_mut(&key) {
+            let seen_before = e.last_frame != frame;
+            e.last_frame = frame;
+            let ctx1 = ctx.cast::<ID2D1DeviceContext1>().ok()?;
+            if e.ready.is_none() && seen_before {
+                // Se escala antes de teselar: el suavizado de bordes tiene que medirse en píxeles
+                let m = Matrix3x2 { m11: sx, m12: 0.0, m21: 0.0, m22: sy, m31: 0.0, m32: 0.0 };
+                const TOLERANCE_PX: f32 = 0.25;
+                e.ready = unsafe {
+                    self.factory
+                        .CreateTransformedGeometry(&geometry.geom, &m)
+                        .and_then(|g| match stroke_width {
+                            None => ctx1.CreateFilledGeometryRealization(&g, TOLERANCE_PX),
+                            Some(w) => ctx1.CreateStrokedGeometryRealization(
+                                &g,
+                                TOLERANCE_PX,
+                                w,
+                                &self.round_stroke,
+                            ),
+                        })
+                }
+                .ok();
+            }
+            return e.ready.clone().map(|r| (ctx1, r));
+        }
+        if cache.len() >= MAX_REALIZATIONS {
+            if self.realizations_pruned.replace(frame) == frame {
+                return None;
+            }
+            cache.retain(|_, e| e.last_frame + 1 >= frame);
+            if cache.len() >= MAX_REALIZATIONS {
+                return None;
+            }
+        }
+        cache.insert(key, Realization { _geom: geometry.geom.clone(), ready: None, last_frame: frame });
+        None
     }
 
     fn rasterize_pdf_page(
@@ -1345,5 +1820,293 @@ fn load_logo_bitmap(context: &ID2D1DeviceContext, icon: HICON) -> Option<ID2D1Bi
             )
             .ok()?;
         context.CreateBitmapFromWicBitmap(&converter, None).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::{
+        Foundation::HMODULE,
+        Graphics::{
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+            Dxgi::{
+                Common::DXGI_SAMPLE_DESC, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2,
+            },
+        },
+    };
+
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z" fill="currentColor"/></svg>"#;
+    const W: u32 = 1200;
+    const H: u32 = 900;
+
+    /// Renderizador real sin ventana (swap chain de composición), con GPU o por software.
+    fn renderer(warp: bool) -> D2dRenderer {
+        unsafe {
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                if warp { D3D_DRIVER_TYPE_WARP } else { D3D_DRIVER_TYPE_HARDWARE },
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .unwrap();
+            let dxgi: IDXGIDevice = dev.as_ref().unwrap().cast().unwrap();
+            let factory: IDXGIFactory2 = dxgi.GetAdapter().unwrap().GetParent().unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: W,
+                Height: H,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                ..Default::default()
+            };
+            let sc = factory.CreateSwapChainForComposition(&dxgi, &desc, None).unwrap();
+            D2dRenderer::new(&create_factory().unwrap(), &dxgi, &sc, 96.0, HICON::default(), true).unwrap()
+        }
+    }
+
+    fn frame(r: &D2dRenderer, draw: impl FnOnce(&Painter)) -> Vec<u8> {
+        assert!(matches!(r.render(96.0, W as f32, H as f32, |p| draw(p)), RenderOutcome::Ok));
+        read(r)
+    }
+
+    fn read(r: &D2dRenderer) -> Vec<u8> {
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let cpu = r
+                .context
+                .CreateBitmap(D2D_SIZE_U { width: W, height: H }, None, 0, &props)
+                .unwrap();
+            cpu.CopyFromBitmap(None, &r.context.GetTarget().unwrap().cast::<ID2D1Bitmap1>().unwrap(), None)
+                .unwrap();
+            let map = cpu.Map(D2D1_MAP_OPTIONS_READ).unwrap();
+            let mut out = Vec::with_capacity((W * H * 4) as usize);
+            for y in 0..H as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    map.bits.add(y * map.pitch as usize),
+                    W as usize * 4,
+                ));
+            }
+            cpu.Unmap().unwrap();
+            out
+        }
+    }
+
+    /// (mayor diferencia de un canal, cantidad de canales que difieren en más de 40)
+    fn diff(a: &[u8], b: &[u8]) -> (u8, usize) {
+        let d = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y));
+        (d.clone().max().unwrap(), d.filter(|&v| v > 40).count())
+    }
+
+    #[test]
+    fn eyedropper_reads_the_exact_pixel() {
+        let r = renderer(true);
+        r.render(96.0, W as f32, H as f32, |p| {
+            p.clear(Color::from_hex(0xFFFFFF));
+            p.fill_rect(Rect { x: 100.0, y: 50.0, w: 1.0, h: 1.0 }, Color::from_hex(0x12AB9F));
+            let px = p.read_pixels(100.5, 50.5, 5).unwrap();
+            assert_eq!(px[12], Some(0x12AB9F));
+            assert!(px.iter().enumerate().all(|(i, c)| i == 12 || *c == Some(0xFFFFFF)));
+            // En la esquina de la ventana, lo de afuera no tiene color
+            let corner = p.read_pixels(0.5, 0.5, 5).unwrap();
+            assert_eq!(corner[12], Some(0xFFFFFF));
+            assert_eq!((corner[0], corner[11]), (None, None));
+            assert!(p.read_pixels(-50.0, -50.0, 5).unwrap().iter().all(|c| c.is_none()));
+        });
+    }
+
+    fn wave(k: usize) -> Vec<(f32, f32)> {
+        (0..60)
+            .map(|i| {
+                let t = i as f32;
+                (20.0 + t * 6.0, 30.0 + (k % 40) as f32 * 14.0 + (t * 0.5 + k as f32).sin() * 9.0)
+            })
+            .collect()
+    }
+
+    fn ribbon(k: usize) -> Vec<(f32, f32)> {
+        let w = wave(k);
+        let mut out: Vec<_> = w.iter().map(|p| (p.0, p.1 - 1.3)).collect();
+        out.extend(w.iter().rev().map(|p| (p.0, p.1 + 1.3)));
+        out
+    }
+
+    #[test]
+    fn realized_strokes_look_like_direct_ones() {
+        for warp in [true, false] {
+            let r = renderer(warp);
+            let (mut fill, mut path) = (None, None);
+            r.render(96.0, W as f32, H as f32, |p| {
+                fill = p.build_fill_geometry(&[ribbon(3)]);
+                path = p.build_stroke_path(&wave(12), true);
+            });
+            let (fill, path) = (fill.unwrap(), path.unwrap());
+            for (s, a) in [(0.37, 1.0), (0.7, 1.0), (1.0, 1.0), (1.5, 1.0), (1.0, 0.35), (2.6, 0.92)] {
+                let xf = Transform2D { sx: s, sy: s, tx: 3.3, ty: 7.7 };
+                let draw = |p: &Painter| {
+                    p.clear(Color::from_hex(0xFFFFFF));
+                    p.renderer.strokes_this_frame.set(DENSE_STROKES);
+                    p.fill_geometry(&fill, xf, Color::from_hex_alpha(0x102030, a));
+                    p.stroke_geometry(&path, xf, 3.0 * s, Color::from_hex_alpha(0x102030, a));
+                };
+                r.dense.set(false);
+                let direct = frame(&r, draw);
+                assert!(r.dense.get());
+                assert!(direct.iter().any(|&v| v < 200));
+                let _ = frame(&r, draw);
+                let _ = frame(&r, draw);
+                let ready = r.realizations.borrow().values().filter(|e| e.ready.is_some()).count();
+                assert!(ready >= 2);
+                let got = frame(&r, draw);
+                let ink = |px: &[u8]| px.iter().map(|&v| 255 - v as u64).sum::<u64>() as f64;
+                let ratio = ink(&got) / ink(&direct);
+                println!("warp={warp} escala={s} alfa={a}: {:?} tinta={ratio:.3}", diff(&direct, &got));
+                // Muy alejado, un trazo de ~1 px sale apenas más oscuro; a tamaño de lectura es igual
+                let limit = if s < 0.5 { 0.35 } else { 0.05 };
+                assert!((ratio - 1.0).abs() < limit, "escala {s}: tinta {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn static_layer_matches_direct_and_is_reused() {
+        let r = renderer(true);
+        let scene = |p: &Painter| {
+            p.clear(Color::from_hex(0xF0F0F0));
+            p.push_clip(Rect { x: 10.0, y: 10.0, w: 700.0, h: 500.0 });
+            p.draw_polyline_round(&wave(5), 2.0, Color::from_hex(0x3040A0));
+            p.draw_text("Hola", Rect { x: 50.0, y: 300.0, w: 90.0, h: 30.0 }, 14.0, true, TextAlign::Center, Color::from_hex(0));
+            p.pop_clip();
+        };
+        let direct = frame(&r, scene);
+        let calls = Cell::new(0);
+        for key in [1u64, 1, 1, 2] {
+            let got = frame(&r, |p| {
+                assert!(p.draw_static_layer(&[key], |p| {
+                    calls.set(calls.get() + 1);
+                    scene(p);
+                }));
+            });
+            assert_eq!(diff(&direct, &got).0, 0);
+        }
+        assert_eq!(calls.get(), 2);
+        // En uso: el reposo no la suelta. Un cuadro sin capa: sí.
+        r.trim_idle();
+        assert!(r.static_layer.borrow().is_some());
+        frame(&r, scene);
+        r.trim_idle();
+        assert!(r.static_layer.borrow().is_none());
+    }
+
+    #[test]
+    fn sparse_views_do_not_keep_realizations() {
+        let r = renderer(true);
+        let xf = Transform2D { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 };
+        let strokes = |n: usize| {
+            frame(&r, |p| {
+                let g = p.build_fill_geometry(&[ribbon(1)]).unwrap();
+                (0..n).for_each(|_| p.fill_geometry(&g, xf, Color::from_hex(0)));
+            });
+        };
+        strokes(100);
+        strokes(100);
+        assert!(r.realizations.borrow().is_empty());
+        strokes(200);
+        strokes(200);
+        assert!(!r.realizations.borrow().is_empty());
+        strokes(10);
+        assert!(r.realizations.borrow().is_empty());
+    }
+
+    #[test]
+    fn icon_bitmap_matches_direct_svg() {
+        let r = renderer(true);
+        let rect = Rect { x: 40.0, y: 50.0, w: 24.0, h: 24.0 };
+        let c = Color::from_hex_alpha(0xCC3311, 0.6);
+        let direct = frame(&r, |p| {
+            p.clear(Color::from_hex(0xFFFFFF));
+            assert!(p.draw_svg_direct(SVG, 24.0, rect, c));
+        });
+        for _ in 0..2 {
+            let got = frame(&r, |p| {
+                p.clear(Color::from_hex(0xFFFFFF));
+                assert!(p.draw_icon_bitmap(SVG, 24.0, rect, c));
+            });
+            assert!(diff(&direct, &got).0 <= 2);
+        }
+        assert_eq!(r.icon_cache.borrow().len(), 1);
+    }
+
+    #[test]
+    fn opacity_group_does_not_darken_overlaps() {
+        let r = renderer(true);
+        let px = frame(&r, |p| {
+            p.clear(Color::from_hex(0xFFFFFF));
+            p.with_opacity(Rect { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, 0.5, || {
+                p.fill_rect(Rect { x: 10.0, y: 10.0, w: 60.0, h: 60.0 }, Color::from_hex(0));
+                p.fill_rect(Rect { x: 40.0, y: 10.0, w: 60.0, h: 60.0 }, Color::from_hex(0));
+            });
+        });
+        let at = |x: usize| px[(30 * W as usize + x) * 4];
+        assert_eq!(at(20), at(50));
+        assert!((at(20) as i32 - 128).abs() <= 1);
+    }
+
+    /// Medición manual: `cargo test --release -p platform -- --ignored --nocapture bench`
+    #[test]
+    #[ignore]
+    fn bench_static_layer_and_realizations() {
+        for warp in [false, true] {
+            let r = renderer(warp);
+            let mut geoms = Vec::new();
+            r.render(96.0, W as f32, H as f32, |p| {
+                geoms = (0..800).filter_map(|k| p.build_fill_geometry(&[ribbon(k)])).collect();
+            });
+            let xf = Transform2D { sx: 1.5, sy: 1.5, tx: 0.0, ty: 0.0 };
+            let scene = |p: &Painter| {
+                p.clear(Color::from_hex(0xFFFFFF));
+                for g in &geoms {
+                    p.fill_geometry(g, xf, Color::from_hex(0x102030));
+                }
+            };
+            let time = |label: &str, f: &mut dyn FnMut(&Painter)| {
+                let mut ms = Vec::new();
+                for _ in 0..30 {
+                    let t = std::time::Instant::now();
+                    r.render(96.0, W as f32, H as f32, |p| f(p));
+                    ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    read(&r); // espera a la GPU entre cuadros
+                }
+                ms.sort_by(f64::total_cmp);
+                println!("warp={warp} {label}: {:.2} ms de CPU por cuadro (mediana)", ms[15]);
+            };
+            time("directo", &mut |p| {
+                p.renderer.realizations.borrow_mut().clear();
+                scene(p)
+            });
+            time("teselado guardado", &mut |p| scene(p));
+            time("capa estática", &mut |p| {
+                p.draw_static_layer(&[1], scene);
+            });
+        }
     }
 }

@@ -17,12 +17,12 @@ use platform::{
 };
 
 use crate::{
-    color_picker::{ColorPickerAction, ColorPickerModal},
+    color_picker::{ColorPickerAction, ColorPickerModal, MAX_PRESETS, PickerPart},
     export_modal::{ExportModal, ExportModalAction},
     i18n::Lang,
     icons::{
         draw_export_icon, draw_home_icon, draw_import_icon, draw_page_design_icon,
-        draw_pen_style_icon, draw_redo_icon, draw_scribble_icon, draw_shape_icon,
+        draw_page_shadow, draw_pen_style_icon, draw_redo_icon, draw_scribble_icon, draw_shape_icon,
         draw_snap_shape_icon, draw_soft_shadow, draw_straighten_icon, draw_theme_icon,
         draw_tool_icon, draw_undo_icon, draw_icon, draw_icon_sized, Icon,
     },
@@ -94,7 +94,7 @@ enum HoverTarget {
     Color(usize),
     ColorDelete(usize),
     CustomColorBtn,
-    ColorPickerArea,
+    Picker(PickerPart),
     PenStyleOption(PenStyle),
     ShapeOption(ShapeKind),
     WidthPreset(usize),
@@ -138,6 +138,10 @@ enum HoverTarget {
     SidebarSearchBox,
     SidebarSearchHit(usize),
     PageAct(PageAction),
+    PagesToggle,
+    PagesPanel,
+    PagesThumb(u32),
+    PagesAdd,
     PageLabel,
     TextBold,
     TextUnderline,
@@ -166,6 +170,35 @@ struct HomeDrag {
     curr_x: f32,
     curr_y: f32,
     dragging: bool,
+}
+
+/// Qué está haciendo el arrastre dentro del gestor de páginas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageDragMode {
+    /// Todavía puede ser un clic.
+    Pending,
+    /// El dedo desplaza la grilla.
+    Scroll,
+    Reorder,
+}
+
+/// Puntero apoyado en el gestor de páginas (`from` = miniatura de origen, si hay).
+#[derive(Debug, Clone, Copy)]
+struct PageDrag {
+    from: Option<u32>,
+    start: (f32, f32),
+    cur: (f32, f32),
+    since: Instant,
+    mode: PageDragMode,
+}
+
+/// Gotero activo: el color se lee de lo dibujado en la ventana.
+#[derive(Debug, Clone, Copy, Default)]
+struct Eyedropper {
+    pos: Option<(f32, f32)>,
+    pressed: bool,
+    /// Se soltó el puntero: el próximo cuadro toma el color.
+    pick: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,9 +318,40 @@ enum BgResult {
 }
 
 /// Altura de la barra de título moderna superior (logo + nombre + minimizar/maximizar/cerrar).
+/// Tinta base sobre hojas oscuras y sobre PDFs u hojas claras.
+const INK_ON_DARK: u32 = 0xF4F4F5;
+const INK_ON_LIGHT: u32 = 0x18181B;
+
+fn base_ink_for(on_pdf: bool, paper: PagePaper) -> u32 {
+    if on_pdf || paper == PagePaper::Light { INK_ON_LIGHT } else { INK_ON_DARK }
+}
+
 const TITLE_H: f32 = 34.0;
 /// Ancho de cada botón de control de ventana (estilo Windows 11).
 const CAPTION_BTN_W: f32 = 46.0;
+/// Margen alrededor de un control en el que un toque con el dedo todavía lo activa.
+const TOUCH_MARGIN: f32 = 10.0;
+/// Ancho de la zona para cerrar una pestaña con el dedo.
+const TOUCH_CLOSE_W: f32 = 40.0;
+
+/// Muestra de color; si se confunde con el fondo de la isla lleva un borde fino.
+fn draw_swatch(painter: &Painter, cx: f32, cy: f32, radius: f32, color: Color, t: Theme) {
+    painter.fill_circle(cx, cy, radius, color);
+    let luma = |c: Color| 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    if (luma(color) - luma(t.pill_bg)).abs() < 0.12 {
+        painter.stroke_circle(cx, cy, radius, t.text_muted, 1.0);
+    }
+}
+
+/// Puntos alrededor de `(x, y)`, de más cerca a más lejos.
+fn touch_probes(x: f32, y: f32) -> impl Iterator<Item = (f32, f32)> {
+    [0.35_f32, 0.7, 1.0].into_iter().flat_map(move |k| {
+        (0..8).map(move |i| {
+            let a = i as f32 * std::f32::consts::FRAC_PI_4;
+            (x + a.cos() * TOUCH_MARGIN * k, y + a.sin() * TOUCH_MARGIN * k)
+        })
+    })
+}
 /// Altura de la tira de pestañas debajo de la barra de título.
 const STRIP_H: f32 = 40.0;
 /// Altura total del encabezado superior (`TITLE_H + STRIP_H`).
@@ -301,6 +365,17 @@ const SIDEBAR_W: f32 = 236.0;
 /// Demora del guardado automático después del último cambio.
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 const CARET_BLINK_MS: u64 = 530;
+/// Gestor de páginas de los cuadernos: columnas, celda, margen, encabezado y pie.
+const PAGES_COLS: u32 = 4;
+const PAGES_CELL_W: f32 = 118.0;
+const PAGES_CELL_H: f32 = 160.0;
+const PAGES_PAD: f32 = 14.0;
+const PAGES_HEAD_H: f32 = 52.0;
+const PAGES_FOOT_H: f32 = 54.0;
+/// Con el dedo, mantener apoyado este tiempo antes de mover sirve para reordenar.
+const PAGES_HOLD: Duration = Duration::from_millis(280);
+/// Píxeles por lado que amplía la lupa del gotero.
+const LOUPE_CELLS: u32 = 13;
 const TOAST_DURATION: Duration = Duration::from_millis(4200);
 /// Cantidad de recientes en la vista raíz del Inicio.
 const HOME_RECENTS_ROOT: usize = 6;
@@ -328,6 +403,10 @@ pub struct UiState {
     spell_errors: Vec<SpellError>,
     pub preset_colors: Vec<u32>,
     pub active_color_hex: u32,
+    /// Hay un dedo apoyado: las zonas de toque se agrandan (el dibujo no cambia).
+    touching: bool,
+    /// Ya se explicó en esta sesión el borrado por tachado.
+    scribble_hint_shown: bool,
     pub color_picker: ColorPickerModal,
     export_modal: ExportModal,
     template_modal: TemplateModal,
@@ -389,6 +468,12 @@ pub struct UiState {
     aux_anim: f32,
     right_anim: f32,
     picker_anim: f32,
+    eyedropper: Option<Eyedropper>,
+    /// Gestor de páginas (solo cuadernos).
+    pages_open: bool,
+    pages_anim: f32,
+    pages_scroll: f32,
+    page_drag: Option<PageDrag>,
     next_notebook_num: usize,
     tab_scroll_start: usize,
     pending_open_paths: Vec<PathBuf>,
@@ -423,7 +508,13 @@ impl UiState {
             .map(|v| v != "light")
             .unwrap_or_else(platform::system_prefers_dark_theme);
         let theme = if prefer_dark { Theme::dark() } else { Theme::light() };
-        let base_ink = if prefer_dark { 0xF4F4F5 } else { 0x18181B };
+        let base_ink = base_ink_for(
+            false,
+            pref("default_page_paper")
+                .and_then(|v| v.parse::<u8>().ok())
+                .map(PagePaper::from_u8)
+                .unwrap_or_default(),
+        );
 
         // Preferencias de herramientas guardadas
         let preset_colors = pref("tool_colors")
@@ -527,6 +618,8 @@ impl UiState {
             spell_errors: Vec::new(),
             preset_colors,
             active_color_hex,
+            touching: false,
+            scribble_hint_shown: false,
             color_picker: ColorPickerModal::new(0xA855F7),
             export_modal: ExportModal::new(),
             template_modal: TemplateModal::new(default_template, default_paper),
@@ -569,7 +662,7 @@ impl UiState {
             home_scroll: 0.0,
             caret_epoch: Instant::now(),
             status_until: None,
-            saver: SaveWorker::new(platform::wake_ui),
+            saver: SaveWorker::with_thread_setup(platform::set_current_thread_background, platform::wake_ui),
             bg_tx,
             bg_rx,
             touch_points: Vec::new(),
@@ -583,6 +676,11 @@ impl UiState {
             aux_anim: 0.0,
             right_anim: 1.0,
             picker_anim: 0.0,
+            eyedropper: None,
+            pages_open: false,
+            pages_anim: 0.0,
+            pages_scroll: 0.0,
+            page_drag: None,
             next_notebook_num: 2,
             tab_scroll_start: 0,
             pending_open_paths: Vec::new(),
@@ -605,6 +703,16 @@ impl UiState {
     fn toast(&mut self, text: impl Into<String>) {
         self.status_hint = Some(text.into());
         self.status_until = Some(Instant::now() + TOAST_DURATION);
+    }
+
+    /// Dice qué hace una asistencia al cambiarla (con el dedo no hay texto emergente).
+    fn toast_assist(&mut self, on: bool, name: &str, what: &str) {
+        let text = if on {
+            format!("{name}: {} · {what}", self.lang.tr("activado", "on"))
+        } else {
+            format!("{name}: {}", self.lang.tr("desactivado", "off"))
+        };
+        self.toast(text);
     }
 
     /// Guarda las preferencias de herramientas (se llama al cambiarlas).
@@ -638,10 +746,12 @@ impl UiState {
         let aux_target = if self.show_aux_panel() { 1.0 } else { 0.0 };
         let right_target = if self.show_right_colors() { 1.0 } else { 0.0 };
         let picker_target = if self.color_picker.open { 1.0 } else { 0.0 };
+        let pages_target = if self.pages_visible() { 1.0 } else { 0.0 };
         (self.left_anim - left_target).abs() > 0.01
             || (self.aux_anim - aux_target).abs() > 0.01
             || (self.right_anim - right_target).abs() > 0.01
             || (self.picker_anim - picker_target).abs() > 0.01
+            || (self.pages_anim - pages_target).abs() > 0.01
     }
 
     pub fn tick_animation(&mut self) -> bool {
@@ -670,11 +780,28 @@ impl UiState {
         let aux_target = if aux_visible { 1.0 } else { 0.0 };
         let right_target = if self.show_right_colors() { 1.0 } else { 0.0 };
         let picker_target = if self.color_picker.open { 1.0 } else { 0.0 };
+        let pages_target = if self.pages_visible() { 1.0 } else { 0.0 };
         advance(&mut self.left_anim, left_target);
         advance(&mut self.aux_anim, aux_target);
         advance(&mut self.right_anim, right_target);
         advance(&mut self.picker_anim, picker_target);
+        advance(&mut self.pages_anim, pages_target);
         changed
+    }
+
+    /// El primer color es la tinta base: oscura sobre PDFs y hojas claras, clara sobre hojas oscuras.
+    fn sync_base_ink(&mut self) {
+        let Some(tab) = self.active_idx().and_then(|i| self.tabs.get(i)) else { return };
+        let on_pdf = tab.pdf.is_some()
+            && tab.page_info(tab.current_page).is_none_or(|p| p.source.is_some());
+        let ink = base_ink_for(on_pdf, tab.page_paper);
+        let Some(first) = self.preset_colors.first_mut() else { return };
+        if *first != ink && matches!(*first, INK_ON_DARK | INK_ON_LIGHT) {
+            if self.active_color_hex == *first {
+                self.active_color_hex = ink;
+            }
+            *first = ink;
+        }
     }
 
     fn delete_preset_color(&mut self, idx: usize) -> bool {
@@ -1004,6 +1131,9 @@ impl UiState {
         self.search_hits.clear();
         self.screen = Screen::Notebook(idx);
         self.color_picker.open = false;
+        self.eyedropper = None;
+        self.pages_open = false;
+        self.page_drag = None;
         self.hover = None;
         if self.sidebar_visible() && self.side_tab != SideTab::Pages {
             self.ensure_pdf_info(idx);
@@ -1068,6 +1198,7 @@ impl UiState {
     fn spawn_pdf_hash(&self, tab_key: u64, path: PathBuf) {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
+            platform::set_current_thread_background();
             let hash = graphite_core::hash_file_blake3(&path).ok();
             let _ = tx.send(BgResult::PdfHash { tab_key, hash });
             platform::wake_ui();
@@ -1085,6 +1216,7 @@ impl UiState {
         let tab_key = tab.key;
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
+            platform::set_current_thread_background();
             let info = pdf::read_pdf_info(&path);
             let _ = tx.send(BgResult::PdfInfo { tab_key, info });
             platform::wake_ui();
@@ -1273,6 +1405,7 @@ impl UiState {
         self.exporting = true;
         self.toast(self.lang.tr("Exportando PDF…", "Exporting PDF…"));
         std::thread::spawn(move || {
+            platform::set_current_thread_background();
             let result = pdf::export_notebook_to_pdf(&out_path, &snap, &options).map(|_| out_path);
             let _ = tx.send(BgResult::Exported(result));
             platform::wake_ui();
@@ -1359,8 +1492,10 @@ impl UiState {
                     if tab.edit_gen == out.generation {
                         tab.dirty = false;
                     }
+                    tab.save_failed = false;
                 }
                 Err(err) => {
+                    tab.save_failed = true;
                     let msg = format!("{}: {err}", self.lang.tr("Error al guardar", "Save error"));
                     self.status_hint = Some(msg);
                     self.status_until = Some(Instant::now() + TOAST_DURATION);
@@ -1751,8 +1886,13 @@ impl UiState {
         {
             return true;
         }
+        // Gotero y gestor de páginas: el primer toque sobre la hoja es para ellos, no dibuja
+        if self.eyedropper.is_some() || self.pages_visible() {
+            return true;
+        }
         if self.presentation_mode {
-            return self.present_bar_rect().contains(x, y);
+            let margin = if self.touching { TOUCH_MARGIN } else { 0.0 };
+            return self.present_bar_rect().inflate(margin).contains(x, y);
         }
         if y <= HEADER_H || self.pill_rect().contains(x, y) || self.nav_pill_rect().contains(x, y) {
             return true;
@@ -1820,6 +1960,7 @@ impl UiState {
 
     /// Procesa entrada de lápiz Windows Ink (con presión), gestos táctiles (1 dedo pan/tocar / 2 dedos pinch-zoom) o mouse.
     pub fn on_pointer(&mut self, event: PointerEvent) -> PointerResult {
+        self.touching = event.kind == PointerKind::Touch && event.phase != PointerPhase::Up;
         let Some(tab_idx) = self.active_idx() else {
             self.touch_points.clear();
             self.touch_forwarded_pointer = None;
@@ -2762,6 +2903,12 @@ impl UiState {
                         tab.discard_revision(rev);
                     } else {
                         self.autosave_tab(tab_idx);
+                        if !std::mem::replace(&mut self.scribble_hint_shown, true) {
+                            self.toast(self.lang.tr(
+                                "Borraste tachando · Ctrl+Z para deshacer",
+                                "Erased by scribbling · Ctrl+Z to undo",
+                            ));
+                        }
                     }
                     return PointerResult::Consumed;
                 }
@@ -2818,6 +2965,7 @@ impl UiState {
         let index = index.min(total - 1);
         tab.current_page = index;
         tab.scroll_y = tab.layout.scroll_y_for_page(index, w, h, tab.zoom);
+        self.reveal_page_thumb(index);
         true
     }
 
@@ -3065,6 +3213,148 @@ impl UiState {
             self.sidebar_scroll = (self.search_index as f32 * Self::HIT_ROW_H).min(self.sidebar_max_scroll());
         }
         self.go_to_search_hit()
+    }
+
+    // --- Gestor de páginas de los cuadernos ---
+
+    fn pages_visible(&self) -> bool {
+        self.pages_open && !self.presentation_mode && self.active_idx().is_some() && !self.active_tab_is_pdf()
+    }
+
+    fn toggle_pages(&mut self) -> bool {
+        if self.active_idx().is_none() || self.active_tab_is_pdf() || self.presentation_mode {
+            return false;
+        }
+        self.finish_active_text();
+        self.color_picker.open = false;
+        self.page_drag = None;
+        self.pages_open = !self.pages_open;
+        if self.pages_open {
+            let current = self.active_idx().map_or(0, |i| self.tabs[i].current_page);
+            self.reveal_page_thumb(current);
+        }
+        true
+    }
+
+    /// Desplaza la grilla lo justo para que la miniatura `index` quede entera a la vista.
+    fn reveal_page_thumb(&mut self, index: u32) {
+        let top = (index / PAGES_COLS) as f32 * PAGES_CELL_H;
+        let grid_h = self.pages_grid_rect().h;
+        self.pages_scroll = self
+            .pages_scroll
+            .min(top)
+            .max(top + PAGES_CELL_H - grid_h)
+            .clamp(0.0, self.pages_max_scroll());
+    }
+
+    fn scroll_pages(&mut self, dy: f32) -> bool {
+        let next = (self.pages_scroll + dy).clamp(0.0, self.pages_max_scroll());
+        let changed = (next - self.pages_scroll).abs() > 0.1;
+        self.pages_scroll = next;
+        changed
+    }
+
+    /// Sigue al puntero apoyado en el gestor. Devuelve `true` si hay que repintar.
+    fn drag_pages(&mut self, x: f32, y: f32) -> bool {
+        let Some(mut drag) = self.page_drag else { return false };
+        // Aviso de "el puntero salió de la ventana", no una posición real
+        if (x, y) == (-1.0, -1.0) {
+            return false;
+        }
+        let dy = y - drag.cur.1;
+        drag.cur = (x, y);
+        if drag.mode == PageDragMode::Pending
+            && (x - drag.start.0).hypot(y - drag.start.1) > if self.touching { 9.0 } else { 6.0 }
+        {
+            let finger_scroll = self.touching && drag.since.elapsed() < PAGES_HOLD;
+            drag.mode = if drag.from.is_none() || finger_scroll {
+                PageDragMode::Scroll
+            } else {
+                PageDragMode::Reorder
+            };
+        }
+        self.page_drag = Some(drag);
+        match drag.mode {
+            PageDragMode::Pending => false,
+            PageDragMode::Scroll => self.scroll_pages(-dy),
+            PageDragMode::Reorder => {
+                // Cerca del borde, la grilla acompaña
+                let grid = self.pages_grid_rect();
+                if y < grid.y + 24.0 {
+                    self.scroll_pages(-10.0);
+                } else if y > grid.y + grid.h - 24.0 {
+                    self.scroll_pages(10.0);
+                }
+                true
+            }
+        }
+    }
+
+    fn end_pages_drag(&mut self, drag: PageDrag) -> bool {
+        let Some(from) = drag.from else { return true };
+        match drag.mode {
+            PageDragMode::Pending => self.go_to_page(from),
+            PageDragMode::Scroll => true,
+            PageDragMode::Reorder => {
+                let Some(idx) = self.active_idx() else { return true };
+                let count = self.tabs[idx].page_count();
+                let slot = self.pages_drop_slot(drag.cur.0, drag.cur.1, count);
+                let target = drop_target(from, slot);
+                if from < count && target != from {
+                    self.selection = None;
+                    if let Some(at) = self.tabs[idx].move_page(from, target as i32 - from as i32) {
+                        self.clamp_tab_scroll(idx);
+                        self.go_to_page(at);
+                        self.autosave_tab(idx);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Lugar entre hojas (0..=count) donde caería la que se arrastra.
+    fn pages_drop_slot(&self, x: f32, y: f32, count: u32) -> u32 {
+        let grid = self.pages_grid_rect();
+        let row = ((y - grid.y + self.pages_scroll) / PAGES_CELL_H).floor().max(0.0) as u32;
+        let col = ((x - grid.x) / PAGES_CELL_W).round().clamp(0.0, PAGES_COLS as f32) as u32;
+        (row * PAGES_COLS + col).min(count)
+    }
+
+    fn eyedropper_mouse(&mut self, event: MouseEvent) -> bool {
+        let Some(ed) = &mut self.eyedropper else { return false };
+        match event {
+            // Al levantar el dedo llega un movimiento fuera de la ventana: se conserva el punto
+            MouseEvent::Move { x, .. } if ed.pick || x < 0.0 => false,
+            MouseEvent::Move { x, y } => {
+                ed.pos = Some((x, y));
+                true
+            }
+            MouseEvent::Down { x, y } => {
+                ed.pos = Some((x, y));
+                ed.pressed = true;
+                true
+            }
+            MouseEvent::Up { x, y } => {
+                if ed.pressed {
+                    ed.pos = Some((x, y));
+                    ed.pick = true;
+                }
+                true
+            }
+            MouseEvent::RightDown { .. } => self.cancel_eyedropper(),
+            _ => {
+                ed.pressed = false;
+                false
+            }
+        }
+    }
+
+    /// Sale del gotero sin cambiar el color y vuelve al selector.
+    fn cancel_eyedropper(&mut self) -> bool {
+        self.eyedropper = None;
+        self.color_picker.open = true;
+        true
     }
 
     fn page_action(&mut self, action: PageAction) -> bool {
@@ -3374,32 +3664,32 @@ impl UiState {
     fn export_pdf_btn_rect(&self) -> Rect {
         let save_r = self.save_btn_rect();
         Rect {
-            x: (save_r.x - 120.0).max(200.0),
+            x: (save_r.x - 128.0).max(200.0),
             y: TITLE_H + 6.0,
-            w: 112.0,
+            w: 120.0,
             h: 28.0,
         }
     }
 
     fn save_btn_rect(&self) -> Rect {
         let right_offset = if self.active_tab_is_pdf() {
-            204.0
+            226.0
         } else {
-            110.0
+            120.0
         };
         Rect {
             x: (self.last_width - right_offset).max(200.0),
             y: TITLE_H + 6.0,
-            w: 100.0,
+            w: 110.0,
             h: 28.0,
         }
     }
 
     fn present_btn_rect(&self) -> Rect {
         Rect {
-            x: (self.last_width - 96.0).max(200.0),
+            x: (self.last_width - 108.0).max(200.0),
             y: TITLE_H + 6.0,
-            w: 86.0,
+            w: 98.0,
             h: 28.0,
         }
     }
@@ -3708,7 +3998,7 @@ impl UiState {
     // --- Layout de la píldora inferior de navegación ---
 
     fn nav_pill_rect(&self) -> Rect {
-        let w = if self.active_tab_is_pdf() { 458.0 } else { 422.0 };
+        let w = 458.0;
         Rect {
             x: (self.doc_x() + (self.doc_w() - w) / 2.0).max(16.0),
             y: (self.last_height - 54.0).max(140.0),
@@ -3717,11 +4007,7 @@ impl UiState {
         }
     }
 
-    fn nav_x_shift(&self) -> f32 {
-        if self.active_tab_is_pdf() { 0.0 } else { -36.0 }
-    }
-
-    /// Botón que abre/cierra el panel de páginas, índice y búsqueda (solo en PDFs).
+    /// Primer botón de la isla: panel lateral en los PDFs, gestor de páginas en los cuadernos.
     fn nav_sidebar_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
         Rect { x: n.x + 6.0, y: n.y + 5.0, w: 30.0, h: 28.0 }
@@ -3729,38 +4015,130 @@ impl UiState {
 
     fn nav_prev_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 44.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 44.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     /// Indicador de página: clic para escribir a qué página ir (también `Ctrl+G`).
     fn nav_page_label_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 74.0 + self.nav_x_shift(), y: n.y + 5.0, w: 92.0, h: 28.0 }
+        Rect { x: n.x + 74.0, y: n.y + 5.0, w: 92.0, h: 28.0 }
     }
 
     fn nav_next_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 168.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 168.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_out_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 214.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 214.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_in_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 296.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 296.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_fit_width_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 340.0 + self.nav_x_shift(), y: n.y + 5.0, w: 54.0, h: 28.0 }
+        Rect { x: n.x + 340.0, y: n.y + 5.0, w: 54.0, h: 28.0 }
     }
 
     fn nav_fit_height_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 398.0 + self.nav_x_shift(), y: n.y + 5.0, w: 52.0, h: 28.0 }
+        Rect { x: n.x + 398.0, y: n.y + 5.0, w: 52.0, h: 28.0 }
+    }
+
+    // --- Layout del gestor de páginas ---
+
+    fn pages_content_h(&self) -> f32 {
+        let count = self.active_idx().map_or(0, |i| self.tabs[i].page_count());
+        // La última celda es "agregar hoja"
+        (count + 1).div_ceil(PAGES_COLS) as f32 * PAGES_CELL_H
+    }
+
+    fn pages_panel_rect(&self) -> Rect {
+        let nav = self.nav_pill_rect();
+        let bottom = nav.y - 10.0;
+        let room = bottom - (HEADER_H + 76.0) - PAGES_HEAD_H - PAGES_FOOT_H;
+        // Dos filas y media: la mitad cortada avisa que hay más
+        let grid_h = self.pages_content_h().min(PAGES_CELL_H * 2.5).min(room.max(PAGES_CELL_H));
+        let (w, h) = (PAGES_CELL_W * PAGES_COLS as f32 + PAGES_PAD * 2.0, grid_h + PAGES_HEAD_H + PAGES_FOOT_H);
+        Rect { x: (nav.x + (nav.w - w) * 0.5).max(8.0), y: bottom - h, w, h }
+    }
+
+    fn pages_grid_rect(&self) -> Rect {
+        let p = self.pages_panel_rect();
+        Rect {
+            x: p.x + PAGES_PAD,
+            y: p.y + PAGES_HEAD_H,
+            w: p.w - PAGES_PAD * 2.0,
+            h: p.h - PAGES_HEAD_H - PAGES_FOOT_H,
+        }
+    }
+
+    fn pages_max_scroll(&self) -> f32 {
+        (self.pages_content_h() - self.pages_grid_rect().h).max(0.0)
+    }
+
+    /// Celda `i` de la grilla (con el desplazamiento aplicado).
+    fn pages_cell_rect(&self, i: u32) -> Rect {
+        let g = self.pages_grid_rect();
+        Rect {
+            x: g.x + (i % PAGES_COLS) as f32 * PAGES_CELL_W,
+            y: g.y + (i / PAGES_COLS) as f32 * PAGES_CELL_H - self.pages_scroll,
+            w: PAGES_CELL_W,
+            h: PAGES_CELL_H,
+        }
+    }
+
+    fn pages_insert_rect(&self) -> Rect {
+        let p = self.pages_panel_rect();
+        Rect { x: p.x + p.w - PAGES_PAD - 116.0, y: p.y + 11.0, w: 116.0, h: 32.0 }
+    }
+
+    /// Acciones del pie, sobre la hoja actual.
+    fn pages_footer(&self) -> [(PageAction, Rect); 5] {
+        let p = self.pages_panel_rect();
+        let y = p.y + p.h - PAGES_FOOT_H + 11.0;
+        let mut x = p.x + PAGES_PAD;
+        [
+            (PageAction::Duplicate, 112.0),
+            (PageAction::Template, 100.0),
+            (PageAction::MoveUp, 44.0),
+            (PageAction::MoveDown, 44.0),
+            (PageAction::Delete, 100.0),
+        ]
+        .map(|(action, w)| {
+            // "Borrar" va contra el borde derecho, lejos del resto
+            let bx = if action == PageAction::Delete { p.x + p.w - PAGES_PAD - w } else { x };
+            x += w + 6.0;
+            (action, Rect { x: bx, y, w, h: 32.0 })
+        })
+    }
+
+    fn pages_hit(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        if !self.pages_visible() || !self.pages_panel_rect().contains(x, y) {
+            return None;
+        }
+        if self.pages_insert_rect().contains(x, y) {
+            return Some(HoverTarget::PageAct(PageAction::Insert));
+        }
+        if let Some((action, _)) = self.pages_footer().into_iter().find(|(_, r)| r.contains(x, y)) {
+            return Some(HoverTarget::PageAct(action));
+        }
+        let grid = self.pages_grid_rect();
+        if grid.contains(x, y) {
+            let count = self.active_idx().map_or(0, |i| self.tabs[i].page_count());
+            let col = ((x - grid.x) / PAGES_CELL_W).floor().clamp(0.0, (PAGES_COLS - 1) as f32) as u32;
+            let row = ((y - grid.y + self.pages_scroll) / PAGES_CELL_H).floor().max(0.0) as u32;
+            match row * PAGES_COLS + col {
+                i if i < count => return Some(HoverTarget::PagesThumb(i)),
+                i if i == count => return Some(HoverTarget::PagesAdd),
+                _ => {}
+            }
+        }
+        Some(HoverTarget::PagesPanel)
     }
 
     // --- Panel lateral de páginas / índice / búsqueda ---
@@ -4040,6 +4418,36 @@ impl UiState {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        let exact = self.hit_exact(x, y);
+        if !self.touching {
+            return exact;
+        }
+        match exact {
+            // Con el dedo no se ve la "×": tocar un color siempre lo elige
+            Some(HoverTarget::ColorDelete(i)) => return Some(HoverTarget::Color(i)),
+            Some(HoverTarget::Tab(i)) => {
+                let near_close = self.visible_tab_slots().1.into_iter().any(|(t, r)| {
+                    t == i && x >= r.x + r.w - TOUCH_CLOSE_W.min(r.w * 0.4)
+                });
+                return Some(if near_close { HoverTarget::TabClose(i) } else { HoverTarget::Tab(i) });
+            }
+            Some(h) => return Some(h),
+            None => {}
+        }
+        // Toque entre botones o en el borde de una isla: vale el control más cercano
+        let on_ui = self.active_idx().is_some_and(|i| self.is_over_ui(i, x, y));
+        if !on_ui || self.color_picker.open {
+            return None;
+        }
+        touch_probes(x, y).find_map(|(px, py)| match self.hit_exact(px, py) {
+            Some(HoverTarget::ColorDelete(i)) => Some(HoverTarget::Color(i)),
+            // Cerrar algo por aproximación sería peor que no responder
+            Some(HoverTarget::TabClose(_) | HoverTarget::WinClose) => None,
+            hit => hit,
+        })
+    }
+
+    fn hit_exact(&self, x: f32, y: f32) -> Option<HoverTarget> {
         if self.presentation_mode {
             if self.present_prev_rect().contains(x, y) {
                 return Some(HoverTarget::PrevPage);
@@ -4115,14 +4523,21 @@ impl UiState {
         // 2. Controles según la pantalla activa
         match self.screen {
             Screen::Notebook(_) => {
-                if self.color_picker.contains(self.last_width, self.last_height, x, y) {
-                    return Some(HoverTarget::ColorPickerArea);
+                if let Some(part) = self.color_picker.part_at(self.last_width, self.last_height, x, y) {
+                    return Some(HoverTarget::Picker(part));
+                }
+                if let Some(hit) = self.pages_hit(x, y) {
+                    return Some(hit);
                 }
                 if self.sidebar_visible() && x < SIDEBAR_W {
                     return self.sidebar_hit(x, y);
                 }
-                if self.active_tab_is_pdf() && self.nav_sidebar_rect().contains(x, y) {
-                    return Some(HoverTarget::SidebarToggle);
+                if self.nav_sidebar_rect().contains(x, y) {
+                    return Some(if self.active_tab_is_pdf() {
+                        HoverTarget::SidebarToggle
+                    } else {
+                        HoverTarget::PagesToggle
+                    });
                 }
                 if self.nav_page_label_rect().contains(x, y) {
                     return Some(HoverTarget::PageLabel);
@@ -4340,6 +4755,21 @@ impl UiState {
 
     /// Procesa eventos del mouse. Devuelve `true` solo si hace falta repintar.
     pub fn on_mouse(&mut self, event: MouseEvent) -> bool {
+        let changed = self.handle_mouse(event);
+        // Al levantar el dedo de la interfaz, la ventana manda un movimiento fuera del área
+        if matches!(event, MouseEvent::Cancel) || matches!(event, MouseEvent::Move { x, .. } if x < 0.0) {
+            self.touching = false;
+        }
+        changed
+    }
+
+    fn handle_mouse(&mut self, event: MouseEvent) -> bool {
+        // Con el gotero se puede seguir desplazando la hoja; todo lo demás es para elegir el color
+        if self.eyedropper.is_some()
+            && !matches!(event, MouseEvent::Wheel { .. } | MouseEvent::HWheel { .. })
+        {
+            return self.eyedropper_mouse(event);
+        }
         if let Some(pending) = self.pending_close {
             if let MouseEvent::Down { x, y } = event {
                 let m = self.close_modal_rect();
@@ -4526,6 +4956,9 @@ impl UiState {
                     self.hover = next;
                     return is_dragging || hover_changed;
                 }
+                if self.page_drag.is_some() {
+                    return self.drag_pages(x, y);
+                }
                 if self.color_picker.is_dragging()
                     && let ColorPickerAction::Changed(hex) =
                         self.color_picker
@@ -4542,7 +4975,7 @@ impl UiState {
                 false
             }
             MouseEvent::Down { x, y } => match self.hit_test(x, y) {
-                Some(HoverTarget::ColorPickerArea) => {
+                Some(HoverTarget::Picker(_)) => {
                     match self
                         .color_picker
                         .on_down(self.last_width, self.last_height, x, y)
@@ -4552,14 +4985,25 @@ impl UiState {
                             true
                         }
                         ColorPickerAction::AddPreset(hex) => {
-                            if !self.preset_colors.contains(&hex) && self.preset_colors.len() < 12 {
+                            if !self.preset_colors.contains(&hex) && self.preset_colors.len() < MAX_PRESETS {
                                 self.preset_colors.push(hex);
                             }
                             self.apply_color(hex);
                             self.save_tool_prefs();
                             true
                         }
-                        ColorPickerAction::Close => true,
+                        ColorPickerAction::Pick(hex) => {
+                            self.apply_color(hex);
+                            true
+                        }
+                        ColorPickerAction::Eyedropper => {
+                            self.color_picker.open = false;
+                            self.capture_mode = false;
+                            self.capture_drag = None;
+                            self.hover = None;
+                            self.eyedropper = Some(Eyedropper::default());
+                            true
+                        }
                         ColorPickerAction::None => false,
                     }
                 }
@@ -4608,6 +5052,25 @@ impl UiState {
                     self.go_to_search_hit()
                 }
                 Some(HoverTarget::PageAct(a)) => self.page_action(a),
+                Some(HoverTarget::PagesToggle) => self.toggle_pages(),
+                Some(HoverTarget::PagesAdd) => {
+                    let Some(idx) = self.active_idx() else { return false };
+                    self.selection = None;
+                    let at = self.tabs[idx].append_page();
+                    self.autosave_tab(idx);
+                    self.go_to_page(at)
+                }
+                Some(target @ (HoverTarget::PagesThumb(_) | HoverTarget::PagesPanel)) => {
+                    let from = if let HoverTarget::PagesThumb(i) = target { Some(i) } else { None };
+                    self.page_drag = Some(PageDrag {
+                        from,
+                        start: (x, y),
+                        cur: (x, y),
+                        since: Instant::now(),
+                        mode: PageDragMode::Pending,
+                    });
+                    false
+                }
                 Some(HoverTarget::PageLabel) => {
                     self.text_focus = Some(TextFocus::GoToPage);
                     self.goto_text.clear();
@@ -4889,20 +5352,6 @@ impl UiState {
                     if let Some(lib) = &self.library {
                         lib.set_pref("ui_theme", if self.theme.is_dark { "dark" } else { "light" });
                     }
-                    // Ajusta el primer color predeterminado (tinta base) según el tema
-                    if let Some(first) = self.preset_colors.first_mut() {
-                        if was_dark && *first == 0xF4F4F5 {
-                            *first = 0x18181B;
-                            if self.active_color_hex == 0xF4F4F5 {
-                                self.active_color_hex = 0x18181B;
-                            }
-                        } else if !was_dark && *first == 0x18181B {
-                            *first = 0xF4F4F5;
-                            if self.active_color_hex == 0x18181B {
-                                self.active_color_hex = 0xF4F4F5;
-                            }
-                        }
-                    }
                     true
                 }
                 Some(HoverTarget::Tool(tool)) => {
@@ -4923,6 +5372,7 @@ impl UiState {
                     }
                     self.active_tool = tool;
                     self.color_picker.open = false;
+                    self.pages_open = false;
                     // Dispara animación de entrada suave al aparecer o cambiar el panel izquierdo/auxiliar
                     if self.show_left_panel() {
                         if !prev_left || prev_tool != tool {
@@ -5030,22 +5480,42 @@ impl UiState {
                 Some(HoverTarget::ToggleAutoStraighten) => {
                     self.auto_straighten_enabled = !self.auto_straighten_enabled;
                     self.save_tool_prefs();
+                    self.toast_assist(
+                        self.auto_straighten_enabled,
+                        self.lang.tr("Auto-recta", "Auto-straighten"),
+                        self.lang.tr("mantené quieto el lápiz al final para enderezar", "hold the pen still at the end to straighten"),
+                    );
                     true
                 }
                 Some(HoverTarget::ToggleScribbleErase) => {
                     self.scribble_erase_enabled = !self.scribble_erase_enabled;
                     self.save_tool_prefs();
+                    self.toast_assist(
+                        self.scribble_erase_enabled,
+                        self.lang.tr("Tachar para borrar", "Scribble to erase"),
+                        self.lang.tr("garabateá encima de algo para borrarlo", "scribble over something to erase it"),
+                    );
                     true
                 }
                 Some(HoverTarget::ToggleStabilizer) => {
                     self.stabilizer_enabled = !self.stabilizer_enabled;
                     self.save_tool_prefs();
+                    self.toast_assist(
+                        self.stabilizer_enabled,
+                        self.lang.tr("Estabilizador", "Stabilizer"),
+                        self.lang.tr("suaviza el temblor de la mano", "smooths out hand tremor"),
+                    );
                     true
                 }
                 Some(HoverTarget::SpellSuggestion(idx)) => self.apply_spell_suggestion(idx),
                 Some(HoverTarget::ToggleAutoShapeSnap) => {
                     self.auto_shape_snap_enabled = !self.auto_shape_snap_enabled;
                     self.save_tool_prefs();
+                    self.toast_assist(
+                        self.auto_shape_snap_enabled,
+                        self.lang.tr("Auto-forma", "Shape snap"),
+                        self.lang.tr("mantené quieto para ajustar la forma", "hold still to snap the shape"),
+                    );
                     true
                 }
                 Some(HoverTarget::PrevPage) => self.step_page(-1),
@@ -5056,6 +5526,10 @@ impl UiState {
                 Some(HoverTarget::FitHeight) => self.fit_height(),
                 None => {
                     let mut changed = self.text_focus.take().is_some();
+                    if self.pages_open {
+                        self.pages_open = false;
+                        changed = true;
+                    }
                     if self.color_picker.open {
                         self.color_picker.open = false;
                         changed = true;
@@ -5065,6 +5539,11 @@ impl UiState {
             },
             MouseEvent::Up { x, y } => {
                 self.color_picker.on_up();
+                if let Some(drag) = self.page_drag.take() {
+                    let changed = self.end_pages_drag(drag);
+                    self.hover = self.hit_test(x, y);
+                    return changed;
+                }
                 if let Some(drag) = self.home_drag.take() {
                     if !drag.dragging {
                         // Fue un clic normal sin arrastrar: abrimos el cuaderno o archivo
@@ -5284,6 +5763,11 @@ impl UiState {
                     self.sidebar_scroll = next;
                     return changed;
                 }
+                if self.pages_visible() && self.pages_panel_rect().contains(x, y) {
+                    let changed = self.scroll_pages(-steps * 80.0);
+                    self.hover = self.hit_test(x, y);
+                    return changed;
+                }
                 if mods.ctrl {
                     // Zoom anclado al puntero
                     let Some(idx) = self.active_idx() else { return false };
@@ -5307,7 +5791,7 @@ impl UiState {
                 }
                 false
             }
-            MouseEvent::Cancel => false,
+            MouseEvent::Cancel => self.page_drag.take().is_some(),
         }
     }
 
@@ -5475,6 +5959,10 @@ impl UiState {
             };
         }
 
+        if self.eyedropper.is_some() && key == Key::Escape {
+            return self.cancel_eyedropper();
+        }
+
         // 1. Si el selector HSV de color está abierto, maneja edición del #HEX
         if self.color_picker.open {
             match key {
@@ -5547,6 +6035,7 @@ impl UiState {
                         false
                     }
                 }
+                Key::B if self.active_idx().is_some() && !self.active_tab_is_pdf() => self.toggle_pages(),
                 Key::B => {
                     if self.active_tab_is_pdf()
                         && let Some(idx) = self.active_idx()
@@ -5602,6 +6091,10 @@ impl UiState {
                     true
                 } else if self.color_picker.open {
                     self.color_picker.open = false;
+                    true
+                } else if self.pages_visible() {
+                    self.pages_open = false;
+                    self.page_drag = None;
                     true
                 } else if self.selection.is_some() {
                     self.selection = None;
@@ -5984,6 +6477,9 @@ impl UiState {
 
     /// Cursor según lo que hay debajo del puntero.
     pub fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
+        if self.eyedropper.is_some() {
+            return CursorKind::Cross;
+        }
         let Some(idx) = self.active_idx() else {
             return match self.hit_test(x, y) {
                 Some(HoverTarget::WinMinimize | HoverTarget::WinMaximize | HoverTarget::WinClose)
@@ -5999,6 +6495,7 @@ impl UiState {
             }
             return match self.hit_test(x, y) {
                 Some(HoverTarget::WinMinimize | HoverTarget::WinMaximize | HoverTarget::WinClose)
+                | Some(HoverTarget::PagesPanel | HoverTarget::Picker(PickerPart::Body))
                 | None => CursorKind::Arrow,
                 Some(_) => CursorKind::Hand,
             };
@@ -6045,6 +6542,7 @@ impl UiState {
 
     pub fn draw(&mut self, painter: &Painter) {
         self.process_pending_opens();
+        self.sync_base_ink();
         let (w, h) = painter.size();
         self.last_width = w;
         self.last_height = h;
@@ -6125,6 +6623,24 @@ impl UiState {
             self.draw_close_confirm_modal(painter, w, h, t);
         }
         self.draw_toast(painter, w, h, t);
+        if let Some(ed) = self.eyedropper
+            && let Some((x, y)) = ed.pos
+        {
+            let pixels = painter.read_pixels(x, y, LOUPE_CELLS).unwrap_or_default();
+            let center = pixels.get(pixels.len() / 2).copied().flatten();
+            if ed.pick {
+                self.eyedropper = None;
+                if let Some(hex) = center {
+                    self.apply_color(hex);
+                }
+                self.color_picker.resume_with(self.active_color_hex);
+                self.picker_anim = 1.0;
+                // El cuadro ya dibujado muestra el estado anterior: se rehace completo
+                self.draw(painter);
+            } else if let Some(hex) = center {
+                draw_loupe(painter, x, y, w, &pixels, hex, t);
+            }
+        }
     }
 
     fn draw_close_confirm_modal(&self, painter: &Painter, w: f32, h: f32, t: Theme) {
@@ -6173,14 +6689,14 @@ impl UiState {
 
         let no_save_r = Rect { x: m.x + 20.0, y: m.y + m.h - 48.0, w: 102.0, h: 32.0 };
         painter.fill_rounded_rect(no_save_r, 8.0, t.card_bg);
-        painter.stroke_rounded_rect(no_save_r, 8.0, Color::from_hex_alpha(0xEF4444, 0.55), 1.0);
+        painter.stroke_rounded_rect(no_save_r, 8.0, t.danger.with_alpha(0.55), 1.0);
         painter.draw_text(
             "No guardar",
             no_save_r,
             12.0,
             false,
             TextAlign::Center,
-            Color::from_hex(0xEF4444),
+            t.danger,
         );
 
         let cancel_r = Rect { x: m.x + m.w - 208.0, y: m.y + m.h - 48.0, w: 90.0, h: 32.0 };
@@ -6246,14 +6762,14 @@ impl UiState {
             _ => l.tr("Borrar cuaderno", "Delete notebook"),
         };
         painter.fill_rounded_rect(del_r, 8.0, t.card_bg);
-        painter.stroke_rounded_rect(del_r, 8.0, Color::from_hex_alpha(0xEF4444, 0.55), 1.0);
+        painter.stroke_rounded_rect(del_r, 8.0, t.danger.with_alpha(0.55), 1.0);
         painter.draw_text(
             del_label,
             del_r,
             12.0,
             false,
             TextAlign::Center,
-            Color::from_hex(0xEF4444),
+            t.danger,
         );
 
         let cancel_r = Rect { x: m.x + m.w - 204.0, y: m.y + m.h - 48.0, w: 88.0, h: 32.0 };
@@ -6370,7 +6886,8 @@ impl UiState {
         let logo = self.logo_rect();
         let is_home = self.screen == Screen::Home;
         let logo_bg = if is_home {
-            t.btn_active
+            // Neutro: el logo ya es rojo
+            t.tab_active_bg
         } else if self.hover == Some(HoverTarget::Logo) {
             t.btn_hover
         } else {
@@ -6384,11 +6901,7 @@ impl UiState {
             w: 18.0,
             h: 18.0,
         };
-        let logo_fg = if is_home {
-            Color::from_hex(0xFFFFFF)
-        } else {
-            t.text_primary
-        };
+        let logo_fg = t.text_primary;
         if !painter.draw_app_logo(logo_icon_rect) {
             painter.draw_text("G", logo_icon_rect, 13.0, true, TextAlign::Center, logo_fg);
         }
@@ -6505,7 +7018,7 @@ impl UiState {
             painter.draw_text(
                 l.tr("Exportar PDF", "Export PDF"),
                 Rect { x: er.x + 28.0, y: er.y, w: er.w - 34.0, h: er.h },
-                11.5,
+                12.5,
                 false,
                 TextAlign::Left,
                 t.text_primary,
@@ -6522,19 +7035,22 @@ impl UiState {
             } else {
                 t.pill_bg
             };
-            let sr_border = if tab.dirty { t.accent } else { t.border };
-            let (sr_label, sr_fg) = if tab.dirty {
-                (l.tr("• Guardar", "• Save"), t.text_primary)
-            } else if tab.file_path.is_some() {
-                (l.tr("Guardado", "Saved"), t.text_muted)
+            // Se guarda solo: el botón informa sin llamar la atención, salvo que algo falle
+            let danger = t.danger;
+            let (sr_label, sr_fg, sr_border, sr_icon) = if tab.save_failed {
+                (l.tr("Reintentar", "Retry"), danger, danger, Icon::Save)
+            } else if tab.dirty && (tab.autosave_due.is_some() || !self.saver.is_idle()) {
+                (l.tr("Guardando…", "Saving…"), t.text_muted, t.border, Icon::Save)
+            } else if !tab.dirty && tab.file_path.is_some() {
+                (l.tr("Guardado", "Saved"), t.text_muted, t.border, Icon::Check)
             } else {
-                (l.tr("Guardar", "Save"), t.text_primary)
+                (l.tr("Guardar", "Save"), t.text_primary, t.border, Icon::Save)
             };
             painter.fill_rounded_rect(sr, 8.0, sr_bg);
             painter.stroke_rounded_rect(sr, 8.0, sr_border, 1.0);
             draw_icon_sized(
                 painter,
-                Icon::Save,
+                sr_icon,
                 Rect { x: sr.x + 8.0, y: sr.y + 5.0, w: 18.0, h: 18.0 },
                 15.0,
                 sr_fg,
@@ -6542,8 +7058,8 @@ impl UiState {
             painter.draw_text(
                 sr_label,
                 Rect { x: sr.x + 28.0, y: sr.y, w: sr.w - 34.0, h: sr.h },
-                11.5,
-                tab.dirty,
+                12.5,
+                tab.save_failed,
                 TextAlign::Left,
                 sr_fg,
             );
@@ -6559,12 +7075,19 @@ impl UiState {
             };
             painter.fill_rounded_rect(pr, 8.0, pr_bg);
             painter.stroke_rounded_rect(pr, 8.0, t.border, 1.0);
+            draw_icon_sized(
+                painter,
+                Icon::Present,
+                Rect { x: pr.x + 8.0, y: pr.y + 5.0, w: 18.0, h: 18.0 },
+                15.0,
+                t.text_primary,
+            );
             painter.draw_text(
-                l.tr("▶ Presentar", "▶ Present"),
-                pr,
-                11.5,
+                l.tr("Presentar", "Present"),
+                Rect { x: pr.x + 29.0, y: pr.y, w: pr.w - 33.0, h: pr.h },
+                12.5,
                 false,
-                TextAlign::Center,
+                TextAlign::Left,
                 t.text_primary,
             );
         }
@@ -6579,7 +7102,7 @@ impl UiState {
             };
             painter.fill_rounded_rect(lr, 8.0, lr_bg);
             painter.stroke_rounded_rect(lr, 8.0, t.border, 1.0);
-            painter.draw_text(l.badge(), lr, 11.5, true, TextAlign::Center, t.text_primary);
+            painter.draw_text(l.badge(), lr, 12.5, true, TextAlign::Center, t.text_primary);
 
             let dtr = self.default_template_rect();
             let dtr_bg = if self.hover == Some(HoverTarget::DefaultTemplateBtn) {
@@ -6599,7 +7122,7 @@ impl UiState {
             painter.draw_text(
                 l.tr("Editar diseño", "Page design"),
                 Rect { x: dtr.x + 28.0, y: dtr.y, w: dtr.w - 34.0, h: dtr.h },
-                11.5,
+                12.5,
                 false,
                 TextAlign::Left,
                 t.text_primary,
@@ -6627,7 +7150,7 @@ impl UiState {
             painter.draw_text(
                 theme_label,
                 Rect { x: tr.x + 26.0, y: tr.y, w: tr.w - 30.0, h: tr.h },
-                11.5,
+                12.5,
                 false,
                 TextAlign::Center,
                 t.text_primary,
@@ -6635,17 +7158,90 @@ impl UiState {
         }
     }
 
-    /// Dibuja una página: fondo (PDF u hoja con su diseño), anotaciones, selección y lazo.
-    fn draw_page_content(
+    /// Dibuja las páginas visibles. Mientras se escribe, lo que no cambia (fondo, PDF, imágenes y trazos
+    /// terminados) sale de una capa ya dibujada, y en cada cuadro solo se rehace lo que va encima.
+    fn draw_pages(
+        &self,
+        painter: &Painter,
+        tab: &NotebookTab,
+        pages: &[(graphite_core::PageInfo, Rect)],
+        view: Rect,
+        backdrop: Color,
+        caret_on: bool,
+        shadow: bool,
+    ) {
+        // Todas las sombras van antes que las hojas: ninguna cae sobre la hoja vecina
+        let shadows = |p: &Painter| {
+            if shadow {
+                for (_, rect) in pages {
+                    draw_page_shadow(p, *rect, self.theme.is_dark);
+                }
+                // Hoja oscura sobre fondo oscuro: la sombra no alcanza, un filo tenue marca el borde
+                if self.theme.is_dark && tab.pdf.is_none() && tab.page_paper == PagePaper::Dark {
+                    for (_, rect) in pages {
+                        p.fill_rounded_rect(rect.inflate(1.0), 7.0, self.theme.border);
+                    }
+                }
+            }
+        };
+        let layered = tab.ink.is_drawing()
+            && painter.draw_static_layer(&self.static_layer_key(tab, pages, view, backdrop), |p| {
+                p.clear(backdrop);
+                p.push_clip(view);
+                shadows(p);
+                for (info, rect) in pages {
+                    self.draw_page_base(p, tab, info, *rect, view);
+                }
+                p.pop_clip();
+            });
+        painter.push_clip(view);
+        if !layered {
+            shadows(painter);
+        }
+        for (info, rect) in pages {
+            if !layered {
+                self.draw_page_base(painter, tab, info, *rect, view);
+            }
+            self.draw_page_overlay(painter, tab, info, *rect, caret_on);
+        }
+        painter.pop_clip();
+    }
+
+    /// Todo lo que define el contenido de la capa estática: si algo cambia, se vuelve a dibujar.
+    fn static_layer_key(
+        &self,
+        tab: &NotebookTab,
+        pages: &[(graphite_core::PageInfo, Rect)],
+        view: Rect,
+        backdrop: Color,
+    ) -> Vec<u64> {
+        let rect_bits = |r: &Rect| [r.x, r.y, r.w, r.h].map(|v| v.to_bits() as u64);
+        let mut key = vec![
+            tab.key,
+            tab.ink.stroke_serial(),
+            tab.ink.strokes.len() as u64,
+            tab.current_rev,
+            tab.pdf.as_ref().map_or(0, |d| d.native().id()),
+            backdrop.to_rgba_u32() as u64,
+            tab.page_paper as u64,
+        ];
+        key.extend(rect_bits(&view));
+        for (info, rect) in pages {
+            key.push(info.id as u64);
+            key.extend(rect_bits(rect));
+        }
+        key
+    }
+
+    /// Fondo de la página, imágenes y trazos terminados.
+    fn draw_page_base(
         &self,
         painter: &Painter,
         tab: &NotebookTab,
         info: &graphite_core::PageInfo,
         rect: Rect,
         view: Rect,
-        caret_on: bool,
     ) {
-        let t = self.theme;
         let (src_w, src_h) = (info.width.max(1.0), info.height.max(1.0));
         match (info.source, &tab.pdf) {
             (Some(src), Some(doc)) => painter.draw_pdf_page(doc.native(), src, rect),
@@ -6656,7 +7252,22 @@ impl UiState {
         }
         let rev = tab.current_rev;
         tab.images.draw_page(painter, info.id, rect, src_w, src_h, rev);
-        tab.ink.draw_page(painter, info.id, rect, src_w, src_h, rev, view);
+        tab.ink.draw_committed(painter, info.id, rect, src_w, src_h, rev, view);
+    }
+
+    /// Lo que va encima: trazo en curso, formas, textos, selección y recorte.
+    fn draw_page_overlay(
+        &self,
+        painter: &Painter,
+        tab: &NotebookTab,
+        info: &graphite_core::PageInfo,
+        rect: Rect,
+        caret_on: bool,
+    ) {
+        let t = self.theme;
+        let (src_w, src_h) = (info.width.max(1.0), info.height.max(1.0));
+        let rev = tab.current_rev;
+        tab.ink.draw_active(painter, info.id, rect, src_w, src_h);
         tab.shapes.draw_page(painter, info.id, rect, src_w, src_h, rev);
         tab.text_boxes
             .draw_page(painter, info.id, rect, src_w, src_h, t.accent, rev, caret_on);
@@ -6714,7 +7325,7 @@ impl UiState {
                     painter.draw_text(
                         &format!("{deg}°"),
                         badge,
-                        10.5,
+                        12.0,
                         true,
                         TextAlign::Center,
                         t.text_primary,
@@ -6772,13 +7383,12 @@ impl UiState {
         if let Some(tab) = tab {
             let view = Rect { x: self.doc_x(), y: 0.0, w: self.doc_w(), h };
             let caret_on = self.caret_visible();
-            painter.push_clip(view);
-            for visible in self.visible_pages(tab) {
-                let Some(info) = tab.page_info(visible.index) else { continue };
-                self.draw_page_content(painter, tab, &info, visible.rect, view, caret_on);
-                painter.stroke_rounded_rect(visible.rect, 2.0, t.border, 1.0);
-            }
-            painter.pop_clip();
+            let pages: Vec<_> = self
+                .visible_pages(tab)
+                .into_iter()
+                .filter_map(|v| tab.page_info(v.index).map(|info| (info, v.rect)))
+                .collect();
+            self.draw_pages(painter, tab, &pages, view, t.bg_canvas, caret_on, true);
             if self.sidebar_visible() {
                 self.draw_sidebar(painter, tab);
             }
@@ -6899,7 +7509,7 @@ impl UiState {
             _ => None,
         };
         if let Some((btn, text)) = pill_tip {
-            let tw = (text.chars().count() as f32 * 6.4 + 20.0).clamp(80.0, 220.0);
+            let tw = (text.chars().count() as f32 * 7.0 + 20.0).clamp(80.0, 250.0);
             let tr = Rect {
                 x: (btn.x + (btn.w - tw) * 0.5).clamp(8.0, (w - tw - 8.0).max(8.0)),
                 y: pill.y + pill.h + 8.0,
@@ -6909,7 +7519,7 @@ impl UiState {
             draw_soft_shadow(painter, tr, 8.0, t.is_dark);
             painter.fill_rounded_rect(tr, 8.0, t.pill_bg);
             painter.stroke_rounded_rect(tr, 8.0, t.border, 1.0);
-            painter.draw_text(text, tr, 11.0, false, TextAlign::Center, t.text_primary);
+            painter.draw_text(text, tr, 12.0, false, TextAlign::Center, t.text_primary);
         }
 
         // 3. Panel lateral IZQUIERDO ultra-compacto solo íconos con animación simétrica de entrada y salida
@@ -6932,12 +7542,12 @@ impl UiState {
                     let is_active = self.active_pen_style == style;
                     let is_hover = self.hover == Some(HoverTarget::PenStyleOption(style));
                     if is_active {
-                        painter.fill_rounded_rect(r, 15.0, t.btn_active);
+                        painter.fill_rounded_rect(r, 15.0, t.accent_soft());
                     } else if is_hover {
                         painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                     }
                     let fg = if is_active {
-                        Color::from_hex(0xFFFFFF)
+                        t.accent
                     } else {
                         t.text_primary
                     };
@@ -6953,12 +7563,12 @@ impl UiState {
                     let is_active = self.active_shape == kind;
                     let is_hover = self.hover == Some(HoverTarget::ShapeOption(kind));
                     if is_active {
-                        painter.fill_rounded_rect(r, 15.0, t.btn_active);
+                        painter.fill_rounded_rect(r, 15.0, t.accent_soft());
                     } else if is_hover {
                         painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                     }
                     let fg = if is_active {
-                        Color::from_hex(0xFFFFFF)
+                        t.accent
                     } else {
                         t.text_primary
                     };
@@ -6996,7 +7606,7 @@ impl UiState {
                 } else if is_hover {
                     painter.stroke_circle(cx, cy, 11.0, t.separator, 1.2);
                 }
-                painter.fill_circle(cx, cy, (w_val * 0.92).clamp(2.0, 8.2), active_col);
+                draw_swatch(painter, cx, cy, (w_val * 0.92).clamp(2.0, 8.2), active_col, t);
                 if is_hover {
                     tooltip = Some((cy, format!("Grosor {w_val:.1} (clic der. borra)")));
                 }
@@ -7021,7 +7631,7 @@ impl UiState {
             painter.draw_text(
                 &val_label,
                 Rect { x: p.x + 4.0, y: inc_r.y + 20.0, w: p.w - 8.0, h: 18.0 },
-                10.5,
+                12.0,
                 true,
                 TextAlign::Center,
                 t.text_muted,
@@ -7070,14 +7680,14 @@ impl UiState {
                 ar.x += slide_x;
                 let ar_hover = self.hover == Some(HoverTarget::ToggleAutoStraighten);
                 if self.auto_straighten_enabled {
-                    painter.fill_rounded_rect(ar, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(ar, 15.0, t.accent_soft());
                 } else if ar_hover {
                     painter.fill_rounded_rect(ar, 15.0, t.btn_hover);
                 }
                 draw_straighten_icon(
                     painter,
                     ar,
-                    if self.auto_straighten_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
+                    if self.auto_straighten_enabled { t.accent } else { t.text_muted },
                 );
                 if ar_hover {
                     let st = if self.auto_straighten_enabled { "ON" } else { "OFF" };
@@ -7089,14 +7699,14 @@ impl UiState {
                 sr.x += slide_x;
                 let sr_hover = self.hover == Some(HoverTarget::ToggleScribbleErase);
                 if self.scribble_erase_enabled {
-                    painter.fill_rounded_rect(sr, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(sr, 15.0, t.accent_soft());
                 } else if sr_hover {
                     painter.fill_rounded_rect(sr, 15.0, t.btn_hover);
                 }
                 draw_scribble_icon(
                     painter,
                     sr,
-                    if self.scribble_erase_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
+                    if self.scribble_erase_enabled { t.accent } else { t.text_muted },
                 );
                 if sr_hover {
                     let st = if self.scribble_erase_enabled { "ON" } else { "OFF" };
@@ -7108,7 +7718,7 @@ impl UiState {
                 st_r.x += slide_x;
                 let st_hover = self.hover == Some(HoverTarget::ToggleStabilizer);
                 if self.stabilizer_enabled {
-                    painter.fill_rounded_rect(st_r, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(st_r, 15.0, t.accent_soft());
                 } else if st_hover {
                     painter.fill_rounded_rect(st_r, 15.0, t.btn_hover);
                 }
@@ -7116,7 +7726,7 @@ impl UiState {
                     painter,
                     Icon::Stabilizer,
                     st_r,
-                    if self.stabilizer_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
+                    if self.stabilizer_enabled { t.accent } else { t.text_muted },
                 );
                 if st_hover {
                     let st = if self.stabilizer_enabled { "ON" } else { "OFF" };
@@ -7134,14 +7744,14 @@ impl UiState {
                 fr.x += slide_x;
                 let fr_hover = self.hover == Some(HoverTarget::ToggleAutoShapeSnap);
                 if self.auto_shape_snap_enabled {
-                    painter.fill_rounded_rect(fr, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(fr, 15.0, t.accent_soft());
                 } else if fr_hover {
                     painter.fill_rounded_rect(fr, 15.0, t.btn_hover);
                 }
                 draw_snap_shape_icon(
                     painter,
                     fr,
-                    if self.auto_shape_snap_enabled { Color::from_hex(0xFFFFFF) } else { t.text_muted },
+                    if self.auto_shape_snap_enabled { t.accent } else { t.text_muted },
                 );
                 if fr_hover {
                     let st = if self.auto_shape_snap_enabled { "ON" } else { "OFF" };
@@ -7156,11 +7766,11 @@ impl UiState {
                 fill_r.x += slide_x;
                 let fill_hover = self.hover == Some(HoverTarget::ShapeFillToggle);
                 if self.shape_fill {
-                    painter.fill_rounded_rect(fill_r, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(fill_r, 15.0, t.accent_soft());
                 } else if fill_hover {
                     painter.fill_rounded_rect(fill_r, 15.0, t.btn_hover);
                 }
-                let fg = if self.shape_fill { Color::from_hex(0xFFFFFF) } else { t.text_muted };
+                let fg = if self.shape_fill { t.accent } else { t.text_muted };
                 draw_icon(painter, Icon::ShapeFill, fill_r, fg);
                 if fill_hover {
                     let st = if self.shape_fill { "ON" } else { "OFF" };
@@ -7172,11 +7782,11 @@ impl UiState {
                 dash_r.x += slide_x;
                 let dash_hover = self.hover == Some(HoverTarget::ShapeDashToggle);
                 if self.shape_dashed {
-                    painter.fill_rounded_rect(dash_r, 15.0, t.btn_active);
+                    painter.fill_rounded_rect(dash_r, 15.0, t.accent_soft());
                 } else if dash_hover {
                     painter.fill_rounded_rect(dash_r, 15.0, t.btn_hover);
                 }
-                let fg = if self.shape_dashed { Color::from_hex(0xFFFFFF) } else { t.text_muted };
+                let fg = if self.shape_dashed { t.accent } else { t.text_muted };
                 draw_icon(painter, Icon::ShapeDash, dash_r, fg);
                 if dash_hover {
                     let st = if self.shape_dashed { "ON" } else { "OFF" };
@@ -7186,7 +7796,7 @@ impl UiState {
 
             // Tooltip flotante al hacer hover sobre cualquier ícono del panel izquierdo
             if let Some((ty, text)) = tooltip {
-                let tip_w = (text.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, 230.0);
+                let tip_w = (text.chars().count() as f32 * 7.3 + 22.0).clamp(76.0, 270.0);
                 let tip_rect = Rect {
                     x: p.x + p.w + 10.0,
                     y: ty - 14.0,
@@ -7196,7 +7806,7 @@ impl UiState {
                 draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
                 painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
                 painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
-                painter.draw_text(&text, tip_rect, 11.5, false, TextAlign::Center, t.text_primary);
+                painter.draw_text(&text, tip_rect, 12.5, false, TextAlign::Center, t.text_primary);
             }
         }
 
@@ -7226,11 +7836,11 @@ impl UiState {
                     };
                     let hover = self.hover == Some(item);
                     if active {
-                        painter.fill_rounded_rect(r, 15.0, t.btn_active);
+                        painter.fill_rounded_rect(r, 15.0, t.accent_soft());
                     } else if hover {
                         painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                     }
-                    let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+                    let fg = if active { t.accent } else { t.text_primary };
                     let (glyph, icon, tip) = match item {
                         HoverTarget::TextBold => ("B", None, l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
                         HoverTarget::TextUnderline => ("U", None, l.tr("Subrayado (Ctrl+U)", "Underline (Ctrl+U)")),
@@ -7276,19 +7886,19 @@ impl UiState {
                     painter.draw_text(
                         &format!("{:.0}", self.text_size),
                         Rect { x: p.x, y: r3.y + r3.h + 1.0, w: p.w, h: 20.0 },
-                        10.5,
+                        12.0,
                         true,
                         TextAlign::Center,
                         t.text_muted,
                     );
                 }
                 if let Some((ty, text)) = tooltip {
-                    let tip_w = (text.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, 260.0);
+                    let tip_w = (text.chars().count() as f32 * 7.3 + 22.0).clamp(76.0, 290.0);
                     let tip_rect = Rect { x: p.x + p.w + 10.0, y: ty - 14.0, w: tip_w, h: 28.0 };
                     draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
                     painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
                     painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
-                    painter.draw_text(&text, tip_rect, 11.5, false, TextAlign::Center, t.text_primary);
+                    painter.draw_text(&text, tip_rect, 12.5, false, TextAlign::Center, t.text_primary);
                 }
             }
         }
@@ -7314,7 +7924,7 @@ impl UiState {
                 } else if is_hover {
                     painter.stroke_circle(cx, cy, 13.0, t.separator, 1.5);
                 }
-                painter.fill_circle(cx, cy, 9.5, Color::from_hex(hex));
+                draw_swatch(painter, cx, cy, 9.5, Color::from_hex(hex), t);
 
                 // Mini botón '×' en hover (o clic derecho) para eliminar colores (excepto el 1.° base)
                 if i > 0 && is_hover {
@@ -7324,7 +7934,7 @@ impl UiState {
                         dr.x + dr.w * 0.5,
                         dr.y + dr.h * 0.5,
                         6.5,
-                        Color::from_hex(0xEF4444),
+                        Color::from_hex(0x52525B),
                     );
                     draw_icon_sized(painter, Icon::Close, dr, 12.5, Color::from_hex(0xFFFFFF));
                 }
@@ -7338,20 +7948,14 @@ impl UiState {
             } else if self.hover == Some(HoverTarget::CustomColorBtn) {
                 painter.stroke_circle(ccx, ccy, 13.0, t.separator, 1.5);
             }
-            painter.fill_circle(ccx, ccy, 9.5, t.btn_hover);
-            painter.draw_text(
-                "+",
-                Rect { x: ccx - 9.0, y: ccy - 10.0, w: 18.0, h: 19.0 },
-                14.0,
-                true,
-                TextAlign::Center,
-                t.text_primary,
-            );
+            let r = Rect { x: ccx - 10.0, y: ccy - 10.0, w: 20.0, h: 20.0 };
+            draw_icon_sized(painter, Icon::ColorAdd, r, 20.0, t.text_primary);
         }
 
         // 5. Ventana flotante del selector de color HSV con animación de entrada
         let picker_slide = 22.0 * (1.0 - ease_out_cubic(self.picker_anim));
-        self.color_picker.draw(painter, w, h, t, picker_slide);
+        let part = if let Some(HoverTarget::Picker(part)) = self.hover { Some(part) } else { None };
+        self.color_picker.draw(painter, w, h, t, self.lang, &self.preset_colors, part, picker_slide);
 
         // 5.5 Barra flotante discreta de sugerencias ortográficas (solo mientras editás texto con errores)
         if let Some(first_err) = self.spell_errors.first()
@@ -7366,10 +7970,10 @@ impl UiState {
             painter.draw_text(
                 &word_lbl,
                 Rect { x: sb.x + 12.0, y: sb.y, w: 108.0, h: sb.h },
-                11.5,
+                12.5,
                 true,
                 TextAlign::Left,
-                Color::from_hex(0xEF4444),
+                t.danger,
             );
             for (i, sugg) in first_err.suggestions.iter().take(3).enumerate() {
                 let sr = self.spell_suggestion_rect(i);
@@ -7380,7 +7984,7 @@ impl UiState {
                 painter.draw_text(
                     &s_lbl,
                     sr,
-                    11.5,
+                    12.5,
                     is_h,
                     TextAlign::Center,
                     if is_h { Color::from_hex(0xFFFFFF) } else { t.text_primary },
@@ -7388,10 +7992,17 @@ impl UiState {
             }
         }
 
+        // Gestor de páginas (debajo de la isla para que sus tooltips queden encima)
+        if let Some(tab) = tab
+            && tab.pdf.is_none()
+            && self.pages_anim > 0.01
+        {
+            self.draw_pages_panel(painter, tab);
+        }
+
         // 6. Sombra sutil en la píldora inferior de navegación
         if let Some(tab) = tab {
             let nav = self.nav_pill_rect();
-            let shift = self.nav_x_shift();
             draw_soft_shadow(painter, nav, 19.0, t.is_dark);
             painter.fill_rounded_rect(nav, 19.0, t.pill_bg);
             painter.stroke_rounded_rect(nav, 19.0, t.border, 1.0);
@@ -7410,6 +8021,14 @@ impl UiState {
                     18.0,
                     if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
                 );
+            } else {
+                if self.pages_open {
+                    painter.fill_rounded_rect(sb_r, 14.0, t.btn_active);
+                } else if self.hover == Some(HoverTarget::PagesToggle) {
+                    painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
+                }
+                let fg = if self.pages_open { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+                draw_icon_sized(painter, Icon::Pages, sb_r, 18.0, fg);
             }
 
             let prev_r = self.nav_prev_rect();
@@ -7442,7 +8061,7 @@ impl UiState {
             draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 204.0 + shift, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 204.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );
@@ -7457,7 +8076,7 @@ impl UiState {
             painter.draw_text(
                 &zoom_label,
                 Rect {
-                    x: nav.x + 242.0 + shift,
+                    x: nav.x + 242.0,
                     y: nav.y,
                     w: 54.0,
                     h: nav.h,
@@ -7475,7 +8094,7 @@ impl UiState {
             draw_icon_sized(painter, Icon::Plus, zin_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 331.0 + shift, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 331.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );
@@ -7494,7 +8113,15 @@ impl UiState {
 
             // Tooltip de los botones de la píldora de navegación
             let l = self.lang;
+            let footer_rect = |a| self.pages_footer().into_iter().find(|(b, _)| *b == a).map(|(_, r)| r);
             let tip = match self.hover {
+                Some(HoverTarget::PagesToggle) => Some((sb_r, l.tr("Páginas (Ctrl+B)", "Pages (Ctrl+B)"))),
+                Some(HoverTarget::PageAct(PageAction::MoveUp)) if self.pages_visible() => {
+                    footer_rect(PageAction::MoveUp).map(|r| (r, l.tr("Mover antes", "Move earlier")))
+                }
+                Some(HoverTarget::PageAct(PageAction::MoveDown)) if self.pages_visible() => {
+                    footer_rect(PageAction::MoveDown).map(|r| (r, l.tr("Mover después", "Move later")))
+                }
                 Some(HoverTarget::SidebarToggle) => Some((sb_r, l.tr("Panel lateral (Ctrl+B)", "Side panel (Ctrl+B)"))),
                 Some(HoverTarget::PrevPage) => Some((prev_r, l.tr("Página anterior", "Previous page"))),
                 Some(HoverTarget::NextPage) => Some((next_r, l.tr("Página siguiente", "Next page"))),
@@ -7506,19 +8133,188 @@ impl UiState {
                 _ => None,
             };
             if let Some((anchor, text)) = tip {
-                let tw = (text.chars().count() as f32 * 6.8 + 22.0).clamp(70.0, 240.0);
+                let tw = (text.chars().count() as f32 * 7.3 + 22.0).clamp(70.0, 260.0);
                 let tr = Rect {
                     x: (anchor.x + anchor.w * 0.5 - tw * 0.5).max(4.0),
-                    y: nav.y - 36.0,
+                    y: anchor.y.min(nav.y) - 36.0,
                     w: tw,
                     h: 28.0,
                 };
                 draw_soft_shadow(painter, tr, 8.0, t.is_dark);
                 painter.fill_rounded_rect(tr, 8.0, t.pill_bg);
                 painter.stroke_rounded_rect(tr, 8.0, t.border, 1.0);
-                painter.draw_text(text, tr, 11.5, false, TextAlign::Center, t.text_primary);
+                painter.draw_text(text, tr, 12.5, false, TextAlign::Center, t.text_primary);
             }
         }
+    }
+
+    /// Gestor de páginas de un cuaderno: grilla de miniaturas y acciones sobre la hoja actual.
+    fn draw_pages_panel(&self, painter: &Painter, tab: &NotebookTab) {
+        let ease = ease_out_cubic(self.pages_anim);
+        let bounds = Rect { x: 0.0, y: 0.0, w: self.last_width, h: self.last_height };
+        painter.with_opacity(bounds, ease, || self.draw_pages_panel_content(painter, tab));
+    }
+
+    fn draw_pages_panel_content(&self, painter: &Painter, tab: &NotebookTab) {
+        let t = self.theme;
+        let l = self.lang;
+        let white = Color::from_hex(0xFFFFFF);
+        let p = self.pages_panel_rect();
+        let count = tab.page_count();
+        draw_soft_shadow(painter, p, 20.0, t.is_dark);
+        painter.fill_rounded_rect(p, 20.0, t.pill_bg);
+        painter.stroke_rounded_rect(p, 20.0, t.border, 1.0);
+
+        // Encabezado
+        painter.draw_text(
+            l.tr("Páginas", "Pages"),
+            Rect { x: p.x + PAGES_PAD + 6.0, y: p.y + 11.0, w: 80.0, h: 32.0 },
+            15.0,
+            true,
+            TextAlign::Left,
+            t.text_primary,
+        );
+        painter.draw_text(
+            &count.to_string(),
+            Rect { x: p.x + PAGES_PAD + if l == Lang::Es { 74.0 } else { 60.0 }, y: p.y + 12.0, w: 60.0, h: 32.0 },
+            13.0,
+            false,
+            TextAlign::Left,
+            t.text_muted,
+        );
+        let button = |r: Rect, action: PageAction, icon: Icon, label: &str, enabled: bool| {
+            let hover = enabled && self.hover == Some(HoverTarget::PageAct(action));
+            painter.fill_rounded_rect(r, 12.0, if hover { t.btn_hover } else { t.strip_bg });
+            let fg = match (enabled, hover, action) {
+                (false, ..) => t.separator,
+                (_, true, PageAction::Delete) => t.danger,
+                _ => t.text_primary,
+            };
+            if label.is_empty() {
+                draw_icon_sized(painter, icon, r, 17.0, fg);
+                return;
+            }
+            draw_icon_sized(painter, icon, Rect { x: r.x + 10.0, y: r.y, w: 18.0, h: r.h }, 17.0, fg);
+            painter.draw_text(
+                label,
+                Rect { x: r.x + 34.0, y: r.y, w: r.w - 38.0, h: r.h },
+                12.5,
+                false,
+                TextAlign::Left,
+                fg,
+            );
+        };
+        button(self.pages_insert_rect(), PageAction::Insert, Icon::Plus, l.tr("Hoja nueva", "New page"), true);
+
+        // Grilla
+        let grid = self.pages_grid_rect();
+        let clip = Rect { x: p.x + 1.0, w: p.w - 2.0, ..grid };
+        painter.push_clip(clip);
+        let drag = self.page_drag.filter(|d| d.mode == PageDragMode::Reorder);
+        let first = (self.pages_scroll / PAGES_CELL_H).floor().max(0.0) as u32 * PAGES_COLS;
+        let last = ((self.pages_scroll + grid.h) / PAGES_CELL_H).ceil() as u32 * PAGES_COLS;
+        for i in first..last.min(count) {
+            let Some(info) = tab.page_info(i) else { continue };
+            let r = thumb_in_cell(self.pages_cell_rect(i), info.width, info.height);
+            if drag.is_some_and(|d| d.from == Some(i)) {
+                // Queda el hueco: la hoja va con el puntero
+                painter.stroke_rounded_rect(r, 7.0, t.separator, 1.2);
+                continue;
+            }
+            let current = i == tab.current_page;
+            let hover = self.hover == Some(HoverTarget::PagesThumb(i)) && drag.is_none();
+            self.draw_page_thumb(painter, tab, &info, r, clip);
+            let (color, width) = if current {
+                (t.accent, 2.5)
+            } else if hover {
+                (t.text_muted, 1.5)
+            } else {
+                (t.border, 1.0)
+            };
+            painter.stroke_rounded_rect(r.inflate(width * 0.5), 7.0, color, width);
+            let label = (i + 1).to_string();
+            let pw = 16.0 + label.len() as f32 * 7.5;
+            let pill = Rect { x: r.x + (r.w - pw) * 0.5, y: r.y + r.h - 28.0, w: pw, h: 21.0 };
+            painter.fill_rounded_rect(pill, 7.0, if current { t.btn_active } else { t.pill_bg.with_alpha(0.92) });
+            if !current {
+                painter.stroke_rounded_rect(pill, 7.0, t.border, 1.0);
+            }
+            painter.draw_text(&label, pill, 12.5, true, TextAlign::Center, if current { white } else { t.text_primary });
+        }
+        if (first..last).contains(&count) {
+            let (pw, ph) = tab.page_info(count.saturating_sub(1)).map_or((595.0, 842.0), |i| (i.width, i.height));
+            let r = thumb_in_cell(self.pages_cell_rect(count), pw, ph);
+            let hover = self.hover == Some(HoverTarget::PagesAdd);
+            painter.fill_rounded_rect(r, 7.0, if hover { t.btn_hover } else { t.strip_bg });
+            painter.stroke_rounded_rect(r, 7.0, if hover { t.accent } else { t.border }, 1.2);
+            draw_icon_sized(painter, Icon::Plus, r, 26.0, if hover { t.accent } else { t.text_muted });
+        }
+        if let Some(d) = drag {
+            // Barra donde va a caer (al final de una fila se dibuja en esa fila, no en la siguiente)
+            let slot = self.pages_drop_slot(d.cur.0, d.cur.1, count);
+            let row_end = slot > 0 && slot % PAGES_COLS == 0 && d.cur.0 > grid.x + grid.w * 0.5;
+            let c = self.pages_cell_rect(if row_end { slot - 1 } else { slot });
+            let x = if row_end { c.x + c.w } else { c.x };
+            painter.fill_rounded_rect(Rect { x: x - 1.5, y: c.y + 8.0, w: 3.0, h: c.h - 16.0 }, 1.5, t.accent);
+        }
+        painter.pop_clip();
+
+        // Indicador de desplazamiento
+        let max = self.pages_max_scroll();
+        if max > 0.5 {
+            let bar_h = (grid.h * grid.h / self.pages_content_h()).max(28.0);
+            let y = grid.y + (grid.h - bar_h) * (self.pages_scroll / max);
+            painter.fill_rounded_rect(Rect { x: p.x + p.w - 8.0, y, w: 3.0, h: bar_h }, 1.5, t.separator);
+        }
+
+        // Pie
+        for (action, r) in self.pages_footer() {
+            let (icon, label, enabled) = match action {
+                PageAction::Duplicate => (Icon::Duplicate, l.tr("Duplicar", "Duplicate"), true),
+                PageAction::Template => (Icon::Notebook, l.tr("Diseño", "Design"), true),
+                PageAction::MoveUp => (Icon::ChevronLeft, "", tab.current_page > 0),
+                PageAction::MoveDown => (Icon::ChevronRight, "", tab.current_page + 1 < count),
+                _ => (Icon::Trash, l.tr("Borrar", "Delete"), count > 1),
+            };
+            button(r, action, icon, label, enabled);
+        }
+
+        // La hoja que se arrastra, por encima de todo
+        if let Some(d) = drag
+            && let Some(info) = d.from.and_then(|i| tab.page_info(i))
+        {
+            let cell = Rect {
+                x: d.cur.0 - PAGES_CELL_W * 0.5,
+                y: d.cur.1 - PAGES_CELL_H * 0.5,
+                w: PAGES_CELL_W,
+                h: PAGES_CELL_H,
+            };
+            let r = thumb_in_cell(cell, info.width, info.height);
+            draw_page_shadow(painter, r, t.is_dark);
+            self.draw_page_thumb(painter, tab, &info, r, r);
+            painter.stroke_rounded_rect(r, 7.0, t.accent, 2.0);
+        }
+    }
+
+    /// Miniatura completa de una hoja de cuaderno.
+    fn draw_page_thumb(
+        &self,
+        painter: &Painter,
+        tab: &NotebookTab,
+        info: &graphite_core::PageInfo,
+        r: Rect,
+        clip: Rect,
+    ) {
+        let (w, h) = (info.width.max(1.0), info.height.max(1.0));
+        let rev = tab.current_rev;
+        painter.fill_rounded_rect(r, 7.0, paper_bg_color(tab.page_paper));
+        painter.push_clip(r);
+        draw_page_template(painter, r, w, h, info.template, tab.page_paper);
+        tab.images.draw_page(painter, info.id, r, w, h, rev);
+        tab.ink.draw_page(painter, info.id, r, w, h, rev, clip);
+        tab.shapes.draw_page(painter, info.id, r, w, h, rev);
+        tab.text_boxes.draw_page(painter, info.id, r, w, h, self.theme.accent, rev, false);
+        painter.pop_clip();
     }
 
     /// Vista limpia de pantalla completa (Modo Presentación — `F11` / `Esc`).
@@ -7530,7 +8326,7 @@ impl UiState {
         let (page, _, _) = self.presentation_page_rect(tab);
         if let Some(info) = tab.page_info(tab.current_page) {
             let view = Rect { x: 0.0, y: 0.0, w: self.last_width, h: self.last_height };
-            self.draw_page_content(painter, tab, &info, page, view, false);
+            self.draw_pages(painter, tab, &[(info, page)], view, Color::from_hex(0x09090B), false, false);
         }
 
         // Barra discreta inferior de presentación
@@ -7571,7 +8367,7 @@ impl UiState {
         painter.draw_text(
             self.lang.tr("Lápiz", "Pen"),
             pen_r,
-            11.5,
+            12.5,
             pen_on,
             TextAlign::Center,
             Color::from_hex(0xF4F4F5),
@@ -7587,7 +8383,7 @@ impl UiState {
         painter.draw_text(
             self.lang.tr("Borrador", "Eraser"),
             eraser_r,
-            11.5,
+            12.5,
             eraser_on,
             TextAlign::Center,
             Color::from_hex(0xF4F4F5),
@@ -7595,12 +8391,12 @@ impl UiState {
 
         let exit_r = self.present_exit_rect();
         if self.hover == Some(HoverTarget::PresentExit) {
-            painter.fill_rounded_rect(exit_r, 14.0, Color::from_hex(0xEF4444));
+            painter.fill_rounded_rect(exit_r, 14.0, t.btn_active);
         }
         painter.draw_text(
             self.lang.tr("Salir", "Exit"),
             exit_r,
-            11.5,
+            12.5,
             false,
             TextAlign::Center,
             Color::from_hex(0xF4F4F5),
@@ -7629,7 +8425,7 @@ impl UiState {
                 painter.fill_rounded_rect(r, 8.0, t.btn_hover);
             }
             let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
-            painter.draw_text(label, r, 11.5, active, TextAlign::Center, fg);
+            painter.draw_text(label, r, 12.5, active, TextAlign::Center, fg);
         }
 
         if self.side_tab == SideTab::Search {
@@ -7655,7 +8451,7 @@ impl UiState {
                 painter.draw_text(
                     &format!("{}/{}", self.search_index + 1, self.search_hits.len()),
                     Rect { x: br.x + br.w - 58.0, y: br.y, w: 52.0, h: br.h },
-                    10.5,
+                    12.0,
                     false,
                     TextAlign::Center,
                     t.text_muted,
@@ -7703,7 +8499,7 @@ impl UiState {
                     painter.draw_text(
                         &(i + 1).to_string(),
                         Rect { x: 0.0, y: r.y + r.h + 4.0, w: SIDEBAR_W, h: 18.0 },
-                        10.5,
+                        12.0,
                         current,
                         TextAlign::Center,
                         if current { t.accent } else { t.text_muted },
@@ -7722,9 +8518,9 @@ impl UiState {
                         }
                         let indent = (item.level.min(5) as f32) * 12.0;
                         painter.draw_text(
-                            &truncate_ellipsis(&item.title, 30 - item.level.min(5) as usize * 2),
+                            &truncate_ellipsis(&item.title, 27 - item.level.min(5) as usize * 2),
                             Rect { x: r.x + 6.0 + indent, y: r.y, w: r.w - 44.0 - indent, h: r.h },
-                            11.5,
+                            12.5,
                             item.level == 0,
                             TextAlign::Left,
                             t.text_primary,
@@ -7732,7 +8528,7 @@ impl UiState {
                         painter.draw_text(
                             &(item.page + 1).to_string(),
                             Rect { x: r.x + r.w - 38.0, y: r.y, w: 34.0, h: r.h },
-                            10.5,
+                            12.0,
                             false,
                             TextAlign::Center,
                             t.text_muted,
@@ -7747,7 +8543,7 @@ impl UiState {
                     } else {
                         l.tr("Este PDF no tiene índice.", "This PDF has no outline.")
                     };
-                    painter.draw_text(msg, Rect { x: 12.0, y: list.y + 8.0, w: SIDEBAR_W - 24.0, h: 24.0 }, 11.5, false, TextAlign::Left, t.text_muted);
+                    painter.draw_text(msg, Rect { x: 12.0, y: list.y + 8.0, w: SIDEBAR_W - 24.0, h: 24.0 }, 12.5, false, TextAlign::Left, t.text_muted);
                 }
             },
             SideTab::Search => {
@@ -7755,7 +8551,7 @@ impl UiState {
                     painter.draw_text(
                         l.tr("La búsqueda funciona en el texto de los PDFs.", "Search works on PDF text."),
                         Rect { x: 12.0, y: list.y + 8.0, w: SIDEBAR_W - 24.0, h: 24.0 },
-                        11.0,
+                        12.0,
                         false,
                         TextAlign::Left,
                         t.text_muted,
@@ -7775,12 +8571,12 @@ impl UiState {
                     painter.draw_text(
                         &format!("{} {}", l.tr("Página", "Page"), hit.page + 1),
                         Rect { x: r.x + 8.0, y: r.y + 2.0, w: r.w - 16.0, h: 18.0 },
-                        10.5,
+                        12.0,
                         true,
                         TextAlign::Left,
                         t.accent,
                     );
-                    painter.draw_text_block(&hit.snippet, r.x + 8.0, r.y + 20.0, r.w - 16.0, 10.5, false, t.text_primary);
+                    painter.draw_text_block(&hit.snippet, r.x + 8.0, r.y + 20.0, r.w - 16.0, 11.5, false, t.text_primary);
                 }
             }
         }
@@ -7801,7 +8597,7 @@ impl UiState {
                 let hover = self.hover == Some(HoverTarget::PageAct(*a));
                 painter.fill_rounded_rect(r, 7.0, if hover { t.btn_hover } else { t.card_bg });
                 painter.stroke_rounded_rect(r, 7.0, t.border, 1.0);
-                painter.draw_text(l.tr(es, en), r, 11.0, false, TextAlign::Center, t.text_primary);
+                painter.draw_text(l.tr(es, en), r, 12.0, false, TextAlign::Center, t.text_primary);
             }
         }
     }
@@ -7947,7 +8743,7 @@ impl UiState {
         painter.draw_text(
             &new_sub,
             Rect { x: new_card.x + 14.0, y: new_card.y + 48.0, w: new_card.w - 28.0, h: 22.0 },
-            11.5,
+            12.5,
             false,
             TextAlign::Left,
             if self.selected_folder.is_some() { t.accent } else { t.text_muted },
@@ -7980,7 +8776,7 @@ impl UiState {
         painter.draw_text(
             l.tr("Vincular PDF para anotar", "Link PDF to annotate"),
             Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 48.0, w: pdf_card.w - 28.0, h: 22.0 },
-            11.5,
+            12.5,
             false,
             TextAlign::Left,
             t.text_muted,
@@ -8144,7 +8940,7 @@ impl UiState {
                 }
                 draw_icon_sized(painter, Icon::Edit, ren_r, 14.5, fg);
                 if self.hover == Some(HoverTarget::HomeFolderDelete(folder.id)) {
-                    painter.fill_rounded_rect(del_r, 5.0, Color::from_hex(0xEF4444));
+                    painter.fill_rounded_rect(del_r, 5.0, Color::from_hex(0x52525B));
                     draw_icon_sized(painter, Icon::Close, del_r, 16.0, Color::from_hex(0xFFFFFF));
                 } else {
                     draw_icon_sized(painter, Icon::Close, del_r, 16.0, fg);
@@ -8215,7 +9011,7 @@ impl UiState {
                 if back_drop { t.accent } else { t.border },
                 if back_drop { 2.0 } else { 1.0 },
             );
-            painter.draw_text("← Volver", back_r, 11.5, false, TextAlign::Center, t.text_primary);
+            painter.draw_text("← Volver", back_r, 12.5, false, TextAlign::Center, t.text_primary);
 
             let subs = self.direct_subfolders();
             // La columna se desplaza con la rueda dentro de la carpeta
@@ -8260,7 +9056,7 @@ impl UiState {
                     }
                     draw_icon_sized(painter, Icon::Edit, ren_r, 15.5, t.text_primary);
                     if self.hover == Some(HoverTarget::HomeFolderDelete(sub.id)) {
-                        painter.fill_rounded_rect(del_r, 6.0, Color::from_hex(0xEF4444));
+                        painter.fill_rounded_rect(del_r, 6.0, Color::from_hex(0x52525B));
                         draw_icon_sized(painter, Icon::Close, del_r, 17.0, Color::from_hex(0xFFFFFF));
                     } else {
                         draw_icon_sized(painter, Icon::Close, del_r, 17.0, t.text_muted);
@@ -8294,7 +9090,7 @@ impl UiState {
                 painter.draw_text(
                     "Abierto →",
                     Rect { x: r.x + r.w - 86.0, y: r.y, w: 74.0, h: r.h },
-                    11.5,
+                    12.5,
                     false,
                     TextAlign::Center,
                     t.accent,
@@ -8327,7 +9123,7 @@ impl UiState {
                 painter.draw_text(
                     badge,
                     Rect { x: r.x + r.w - 88.0, y: r.y, w: 76.0, h: r.h },
-                    11.5,
+                    12.5,
                     true,
                     TextAlign::Center,
                     t.text_muted,
@@ -8451,7 +9247,7 @@ impl UiState {
                     painter.draw_text(
                         badge,
                         Rect { x: r.x + r.w - 88.0, y: r.y, w: 76.0, h: r.h },
-                        11.5,
+                        12.5,
                         true,
                         TextAlign::Center,
                         t.text_muted,
@@ -8487,6 +9283,55 @@ impl UiState {
 }
 
 /// Trunca un texto con puntos suspensivos `…` cuando supera `max_chars` (equivalente a `text-overflow: ellipsis`).
+/// Índice final de la hoja `from` si se suelta en el lugar `slot` (contado antes de sacarla).
+fn drop_target(from: u32, slot: u32) -> u32 {
+    if slot > from { slot - 1 } else { slot }
+}
+
+/// Hoja de `w`×`h` centrada en una celda del gestor de páginas.
+fn thumb_in_cell(cell: Rect, w: f32, h: f32) -> Rect {
+    let k = ((cell.w - 18.0) / w.max(1.0)).min((cell.h - 18.0) / h.max(1.0));
+    let (tw, th) = (w * k, h * k);
+    Rect { x: cell.x + (cell.w - tw) * 0.5, y: cell.y + (cell.h - th) * 0.5, w: tw, h: th }
+}
+
+/// Lupa del gotero: píxeles ampliados alrededor del puntero y el código del color central.
+fn draw_loupe(painter: &Painter, x: f32, y: f32, w: f32, pixels: &[Option<u32>], hex: u32, t: Theme) {
+    let r = 54.0;
+    let cell = r * 2.0 / LOUPE_CELLS as f32;
+    // Arriba del puntero para que no lo tapen el dedo ni el lápiz; abajo si no entra
+    let cx = x.clamp(r + 8.0, (w - r - 8.0).max(r + 8.0));
+    let cy = if y - r * 2.0 - 30.0 > 0.0 { y - r - 28.0 } else { y + r + 34.0 };
+    painter.fill_circle(cx, cy + 2.0, r + 6.0, Color::from_hex_alpha(0x000000, 0.18));
+    painter.fill_circle(cx, cy, r + 3.0, t.pill_bg);
+    let half = LOUPE_CELLS as f32 * 0.5;
+    for (i, px) in pixels.iter().enumerate() {
+        let col = (i as u32 % LOUPE_CELLS) as f32 + 0.5 - half;
+        let row = (i as u32 / LOUPE_CELLS) as f32 + 0.5 - half;
+        // Recorte circular: el aro de afuera tapa el escalonado
+        if col.hypot(row) > half - 0.35 {
+            continue;
+        }
+        let cell_rect = Rect {
+            x: cx + (col - 0.5) * cell,
+            y: cy + (row - 0.5) * cell,
+            w: cell + 0.4,
+            h: cell + 0.4,
+        };
+        painter.fill_rect(cell_rect, px.map_or(t.bg_canvas, Color::from_hex));
+    }
+    painter.stroke_circle(cx, cy, r - 1.0, Color::from_hex(hex), 9.0);
+    painter.stroke_circle(cx, cy, r + 3.5, Color::from_hex(0xFFFFFF), 2.0);
+    painter.stroke_circle(cx, cy, r - 5.5, Color::from_hex_alpha(0xFFFFFF, 0.8), 1.2);
+    let mark = Rect { x: cx - cell * 0.5, y: cy - cell * 0.5, w: cell, h: cell };
+    painter.stroke_rounded_rect(mark.inflate(1.4), 2.0, Color::from_hex(0x18181B), 1.4);
+    painter.stroke_rounded_rect(mark, 1.0, Color::from_hex(0xFFFFFF), 1.4);
+    let tag = Rect { x: cx - 38.0, y: cy + r - 14.0, w: 76.0, h: 24.0 };
+    painter.fill_rounded_rect(tag, 12.0, t.pill_bg);
+    painter.stroke_rounded_rect(tag, 12.0, t.border, 1.0);
+    painter.draw_text(&format!("#{hex:06X}"), tag, 12.5, true, TextAlign::Center, t.text_primary);
+}
+
 fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
     let count = text.chars().count();
     if count <= max_chars || max_chars < 3 {
@@ -8526,5 +9371,41 @@ fn draw_page_template(
     let dot_r = (1.1 * sx.min(sy)).clamp(0.5, 2.2);
     for (x, y) in g.dots {
         painter.fill_circle(rect.x + x * sx, rect.y + y * sy, dot_r, line_col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_ink_contrasts_with_paper() {
+        assert_eq!(base_ink_for(true, PagePaper::Dark), INK_ON_LIGHT);
+        assert_eq!(base_ink_for(false, PagePaper::Light), INK_ON_LIGHT);
+        assert_eq!(base_ink_for(false, PagePaper::Dark), INK_ON_DARK);
+    }
+
+    #[test]
+    fn touch_probes_go_from_near_to_far_within_margin() {
+        let d: Vec<f32> = touch_probes(5.0, 5.0).map(|(x, y)| (x - 5.0).hypot(y - 5.0)).collect();
+        assert!(d.windows(2).all(|w| w[1] >= w[0] - 1e-3));
+        assert!(d.iter().all(|&v| v <= TOUCH_MARGIN + 1e-3));
+    }
+
+    #[test]
+    fn dropping_a_page_lands_where_the_bar_shows() {
+        // Hojas A B C D; el lugar cuenta los huecos antes de sacar la hoja
+        let after = |from: u32, slot: u32| {
+            let mut v = vec!['A', 'B', 'C', 'D'];
+            let p = v.remove(from as usize);
+            v.insert(drop_target(from, slot) as usize, p);
+            v.into_iter().collect::<String>()
+        };
+        assert_eq!(after(0, 0), "ABCD");
+        assert_eq!(after(0, 1), "ABCD");
+        assert_eq!(after(0, 2), "BACD");
+        assert_eq!(after(0, 4), "BCDA");
+        assert_eq!(after(3, 0), "DABC");
+        assert_eq!(after(2, 1), "ACBD");
     }
 }

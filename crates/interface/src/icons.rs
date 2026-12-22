@@ -25,6 +25,23 @@ pub fn draw_soft_shadow(painter: &Painter, rect: Rect, radius: f32, is_dark: boo
     }
 }
 
+/// Sombra ancha y difusa para las hojas: las separa del fondo sin necesidad de un borde.
+pub fn draw_page_shadow(painter: &Painter, rect: Rect, is_dark: bool) {
+    let alpha = if is_dark { 0.10 } else { 0.028 };
+    for spread in [9.0_f32, 6.5, 4.5, 2.8, 1.4, 0.6] {
+        painter.fill_rounded_rect(
+            Rect {
+                x: rect.x - spread,
+                y: rect.y - spread * 0.45,
+                w: rect.w + spread * 2.0,
+                h: rect.h + spread * 1.75,
+            },
+            6.0 + spread,
+            Color::from_hex_alpha(0x000000, alpha),
+        );
+    }
+}
+
 /// Íconos de la interfaz: SVG en `app/resources/icons/ui/`, incrustados en el ejecutable y
 /// dibujados con el motor SVG de Direct2D (nítidos a cualquier escala). Usan `currentColor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +53,7 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     Close,
+    ColorAdd,
     Copy,
     Cut,
     Duplicate,
@@ -44,6 +62,7 @@ pub enum Icon {
     EraserPartial,
     EraserWhole,
     Export,
+    Eyedropper,
     FitHeight,
     FitWidth,
     Highlighter,
@@ -53,9 +72,11 @@ pub enum Icon {
     NewNotebook,
     Notebook,
     OpenDocument,
+    Pages,
     Paste,
     Pen,
     Plus,
+    Present,
     Redo,
     Save,
     Scribble,
@@ -89,6 +110,7 @@ impl Icon {
             Icon::ChevronLeft => include_str!("../../../app/resources/icons/ui/chevron-left.svg"),
             Icon::ChevronRight => include_str!("../../../app/resources/icons/ui/chevron-right.svg"),
             Icon::Close => include_str!("../../../app/resources/icons/ui/close.svg"),
+            Icon::ColorAdd => include_str!("../../../app/resources/icons/ui/color-add.svg"),
             Icon::Copy => include_str!("../../../app/resources/icons/ui/copy.svg"),
             Icon::Cut => include_str!("../../../app/resources/icons/ui/cut.svg"),
             Icon::Duplicate => include_str!("../../../app/resources/icons/ui/duplicate.svg"),
@@ -97,6 +119,7 @@ impl Icon {
             Icon::EraserPartial => include_str!("../../../app/resources/icons/ui/eraser-partial.svg"),
             Icon::EraserWhole => include_str!("../../../app/resources/icons/ui/eraser-whole.svg"),
             Icon::Export => include_str!("../../../app/resources/icons/ui/export.svg"),
+            Icon::Eyedropper => include_str!("../../../app/resources/icons/ui/eyedropper.svg"),
             Icon::FitHeight => include_str!("../../../app/resources/icons/ui/fit-height.svg"),
             Icon::FitWidth => include_str!("../../../app/resources/icons/ui/fit-width.svg"),
             Icon::Highlighter => include_str!("../../../app/resources/icons/ui/highlighter.svg"),
@@ -106,9 +129,11 @@ impl Icon {
             Icon::NewNotebook => include_str!("../../../app/resources/icons/ui/new-notebook.svg"),
             Icon::Notebook => include_str!("../../../app/resources/icons/ui/notebook.svg"),
             Icon::OpenDocument => include_str!("../../../app/resources/icons/ui/open-document.svg"),
+            Icon::Pages => include_str!("../../../app/resources/icons/ui/pages.svg"),
             Icon::Paste => include_str!("../../../app/resources/icons/ui/paste.svg"),
             Icon::Pen => include_str!("../../../app/resources/icons/ui/pen.svg"),
             Icon::Plus => include_str!("../../../app/resources/icons/ui/plus.svg"),
+            Icon::Present => include_str!("../../../app/resources/icons/ui/present.svg"),
             Icon::Redo => include_str!("../../../app/resources/icons/ui/redo.svg"),
             Icon::Save => include_str!("../../../app/resources/icons/ui/save.svg"),
             Icon::Scribble => include_str!("../../../app/resources/icons/ui/scribble.svg"),

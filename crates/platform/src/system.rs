@@ -33,3 +33,30 @@ pub fn system_prefers_dark_theme() -> bool {
         true
     }
 }
+
+/// Marca el hilo actual como trabajo de fondo: prioridad por debajo de lo normal y EcoQoS.
+/// En los Intel Core Ultra (núcleos P/E/LP-E) Windows lo manda a los núcleos de eficiencia,
+/// así que guardar, calcular hashes o exportar no le quita tiempo al hilo de la interfaz
+/// ni al lápiz. Si el sistema no soporta EcoQoS, solo queda la prioridad baja.
+pub fn set_current_thread_background() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE,
+        THREAD_PRIORITY_BELOW_NORMAL, ThreadPowerThrottling,
+    };
+    unsafe {
+        let thread = GetCurrentThread();
+        let _ = SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
+        let state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        };
+        let _ = SetThreadInformation(
+            thread,
+            ThreadPowerThrottling,
+            (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}

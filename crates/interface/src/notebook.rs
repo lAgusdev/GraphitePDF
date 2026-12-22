@@ -91,8 +91,12 @@ pub struct NotebookTab {
     pub dirty: bool,
     /// Contador de cambios: el guardado en segundo plano solo limpia `dirty` si no hubo cambios nuevos.
     pub edit_gen: u64,
+    /// `(dirty, edit_gen)` antes de la última revisión, para poder descartarla sin dejar rastro.
+    before_revision: Option<(bool, u64)>,
     /// Momento en que corresponde guardar automáticamente (con demora para agrupar cambios).
     pub autosave_due: Option<Instant>,
+    /// El último guardado falló: se avisa en el botón hasta que uno salga bien.
+    pub save_failed: bool,
     /// Revisión del gesto en curso (borrador o arrastre), creada recién con el primer cambio real.
     pub gesture_rev: Option<u64>,
     pub needs_fit_width: bool,
@@ -128,7 +132,9 @@ impl NotebookTab {
             next_uid: 1,
             dirty: false,
             edit_gen: 0,
+            before_revision: None,
             autosave_due: None,
+            save_failed: false,
             gesture_rev: None,
             needs_fit_width: true,
             current_page: 0,
@@ -373,6 +379,8 @@ impl NotebookTab {
     /// Empieza una acción nueva: descarta lo que se podía rehacer y devuelve la revisión nueva.
     pub fn begin_new_revision(&mut self) -> u64 {
         let keep = self.current_rev;
+        // Si había algo para rehacer, crear la revisión ya lo descarta: eso sí es un cambio
+        self.before_revision = (self.max_rev == keep).then_some((self.dirty, self.edit_gen));
         self.ink.truncate_after(keep);
         self.shapes.truncate_after(keep);
         self.text_boxes.truncate_after(keep);
@@ -391,6 +399,12 @@ impl NotebookTab {
             self.page_versions.retain(|v| v.rev != rev);
             self.current_rev -= 1;
             self.max_rev = self.current_rev;
+            if let Some((dirty, edit_gen)) = self.before_revision.take()
+                && self.edit_gen == edit_gen + 1
+            {
+                self.dirty = dirty;
+                self.edit_gen = edit_gen;
+            }
         }
     }
 
@@ -675,6 +689,22 @@ impl NotebookTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_revision_leaves_document_clean() {
+        let mut t = NotebookTab::blank("x".into(), PageTemplate::default(), PagePaper::default());
+        let rev = t.begin_new_revision();
+        assert!(t.dirty);
+        t.discard_revision(rev);
+        assert!(!t.dirty && t.edit_gen == 0 && t.is_pristine());
+
+        // Con cambios previos sin guardar, sigue pendiente
+        t.begin_new_revision();
+        let generation = t.edit_gen;
+        let rev = t.begin_new_revision();
+        t.discard_revision(rev);
+        assert!(t.dirty && t.edit_gen == generation);
+    }
 
     #[test]
     fn page_operations_are_undoable() {

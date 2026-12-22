@@ -42,15 +42,19 @@ pub struct TextRangeRect {
 type FormatKey = (u32, bool, TextAlign, bool);
 /// Clave de caché de layouts: texto, tamaño, flags (negrita/subrayado/tachado), ancho máximo.
 type LayoutKey = (String, u32, u8, u32);
+/// Clave de caché de etiquetas de una línea: texto, tamaño, negrita, alineación, ancho y alto.
+type LabelKey = (String, u32, bool, TextAlign, u32, u32);
 
 const MAX_CACHED_FORMATS: usize = 48;
 const MAX_CACHED_LAYOUTS: usize = 96;
+const MAX_CACHED_LABELS: usize = 256;
 
 /// Motor DirectWrite encapsulado en `platform`, con cachés de formatos y layouts.
 pub(crate) struct TextEngine {
     factory: IDWriteFactory,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     layouts: RefCell<HashMap<LayoutKey, IDWriteTextLayout>>,
+    labels: RefCell<HashMap<LabelKey, IDWriteTextLayout>>,
 }
 
 thread_local! {
@@ -67,6 +71,7 @@ pub(crate) fn clear_caches() {
     let _ = with_engine(|e| {
         e.formats.borrow_mut().clear();
         e.layouts.borrow_mut().clear();
+        e.labels.borrow_mut().clear();
     });
 }
 
@@ -78,6 +83,7 @@ impl TextEngine {
             factory,
             formats: RefCell::new(HashMap::new()),
             layouts: RefCell::new(HashMap::new()),
+            labels: RefCell::new(HashMap::new()),
         })
     }
 
@@ -130,6 +136,38 @@ impl TextEngine {
         }
         cache.insert(key, format.clone());
         Some(format)
+    }
+
+    /// Etiqueta de una línea ya maquetada dentro de una caja `w` × `h` (evita maquetar en cada cuadro).
+    pub fn label_layout(
+        &self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        align: TextAlign,
+        w: f32,
+        h: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let key: LabelKey = (
+            text.to_string(),
+            (size * 100.0).round() as u32,
+            bold,
+            align,
+            w.to_bits(),
+            h.to_bits(),
+        );
+        if let Some(l) = self.labels.borrow().get(&key) {
+            return Some(l.clone());
+        }
+        let format = self.format(size, bold, align, false)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let layout = unsafe { self.factory.CreateTextLayout(&utf16, &format, w, h) }.ok()?;
+        let mut cache = self.labels.borrow_mut();
+        if cache.len() >= MAX_CACHED_LABELS {
+            cache.clear();
+        }
+        cache.insert(key, layout.clone());
+        Some(layout)
     }
 
     /// Devuelve un layout multilínea cacheado (salto de línea automático si `max_width > 0`).

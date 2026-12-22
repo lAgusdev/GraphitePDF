@@ -13,3 +13,14 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
+
+# Binario final: optimización entre crates (LTO) y una sola unidad de código.
+# No usar `panic = "abort"`: un PDF dañado puede hacer fallar un hilo de fondo (lopdf) y eso
+# cerraría la app entera en vez de terminar solo ese hilo.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Los símbolos quedan en el .pdb aparte (no ocupan RAM): así los registros de cierre
+# inesperado siguen mostrando nombres de funciones y líneas.
+debug = "line-tables-only"

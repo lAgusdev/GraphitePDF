@@ -16,6 +16,8 @@ pub struct Theme {
     pub btn_hover: Color,
     pub btn_active: Color,
     pub accent: Color,
+    /// Errores y acciones destructivas (ámbar: el rojo es el color principal de la app).
+    pub danger: Color,
     pub text_primary: Color,
     pub text_muted: Color,
     pub separator: Color,
@@ -36,8 +38,9 @@ impl Theme {
             card_bg: Color::from_hex(0x1F1F27),
             border: Color::from_hex(0x32323E),
             btn_hover: Color::from_hex(0x2F2F3B),
-            btn_active: Color::from_hex(0x3B82F6),
-            accent: Color::from_hex(0x3B82F6),
+            btn_active: Color::from_hex(0xDC2F2F),
+            accent: Color::from_hex(0xF25555),
+            danger: Color::from_hex(0xF5A524),
             text_primary: Color::from_hex(0xF4F4F5),
             text_muted: Color::from_hex(0x9CA3AF),
             separator: Color::from_hex(0x3A3A47),
@@ -58,11 +61,17 @@ impl Theme {
             card_bg: Color::from_hex(0xFFFFFF),
             border: Color::from_hex(0xD2D6DE),
             btn_hover: Color::from_hex(0xE2E6EE),
-            btn_active: Color::from_hex(0x2563EB),
-            accent: Color::from_hex(0x2563EB),
+            btn_active: Color::from_hex(0xD92B2B),
+            accent: Color::from_hex(0xD92B2B),
+            danger: Color::from_hex(0xB45309),
             text_primary: Color::from_hex(0x18181B),
             text_muted: Color::from_hex(0x52525B),
             separator: Color::from_hex(0xD2D6DE),
         }
+    }
+
+    /// Fondo tenue para opciones encendidas (el color pleno queda para la herramienta activa).
+    pub fn accent_soft(&self) -> Color {
+        self.accent.with_alpha(if self.is_dark { 0.20 } else { 0.13 })
     }
 }

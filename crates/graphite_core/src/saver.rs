@@ -53,6 +53,15 @@ pub struct SaveWorker {
 impl SaveWorker {
     /// `notify` se llama (desde el hilo de guardado) cada vez que hay resultados nuevos.
     pub fn new(notify: impl Fn() + Send + 'static) -> Self {
+        Self::with_thread_setup(|| {}, notify)
+    }
+
+    /// Igual que [`SaveWorker::new`], pero corre `setup` al arrancar el hilo de guardado
+    /// (la app lo usa para bajarle la prioridad y que no compita con el lápiz).
+    pub fn with_thread_setup(
+        setup: impl FnOnce() + Send + 'static,
+        notify: impl Fn() + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<Msg>();
         let results = Arc::new(Mutex::new(Vec::new()));
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -60,7 +69,10 @@ impl SaveWorker {
         let f = in_flight.clone();
         let handle = std::thread::Builder::new()
             .name("graphite-save".into())
-            .spawn(move || worker_loop(rx, r, f, notify))
+            .spawn(move || {
+                setup();
+                worker_loop(rx, r, f, notify)
+            })
             .ok();
         Self {
             tx,

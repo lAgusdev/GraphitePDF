@@ -318,7 +318,23 @@ pub struct ActiveStroke {
     pub base_width: f32,
     pub style: PenStyle,
     pub points: Vec<InkPoint>,
+    /// Tramos ya terminados del trazo: solo se recalcula la cola en cada cuadro.
+    frozen: RefCell<FrozenChunks>,
 }
+
+/// Geometría de los tramos del trazo en curso que ya no van a cambiar.
+#[derive(Debug, Clone, Default)]
+struct FrozenChunks {
+    chunks: Vec<Geometry>,
+    /// Índice del punto donde empieza la cola y copia de ese punto (detecta si el trazo se reescribió).
+    end: usize,
+    anchor: Option<InkPoint>,
+    uniform: bool,
+    scale: f32,
+}
+
+/// Puntos por tramo congelado.
+const CHUNK_POINTS: usize = 48;
 
 /// Capa de tinta por cuaderno/PDF (100% Rust puro, sin `unsafe`).
 #[derive(Default)]
@@ -330,6 +346,8 @@ pub struct InkLayer {
     raw_last: Option<InkPoint>,
     /// Píxeles de pantalla por unidad de página al empezar el trazo (umbrales en pantalla).
     screen_scale: f32,
+    /// Número del trazo en curso: cambia cada vez que se empieza uno.
+    stroke_serial: u64,
     last_move_at: Option<Instant>,
     hold_anchor: Option<(f32, f32)>,
     snapped_straight: bool,
@@ -357,6 +375,10 @@ impl InkLayer {
         self.active_stroke.is_some()
     }
 
+    pub fn stroke_serial(&self) -> u64 {
+        self.stroke_serial
+    }
+
     fn px(&self, screen_px: f32) -> f32 {
         screen_px / self.screen_scale.max(0.05)
     }
@@ -380,7 +402,9 @@ impl InkLayer {
             base_width,
             style,
             points: vec![InkPoint { x, y, pressure }],
+            frozen: RefCell::default(),
         });
+        self.stroke_serial += 1;
         self.screen_scale = screen_scale.max(0.05);
         self.filter = Some(OneEuroFilter2D::new(x, y, time_ms, self.screen_scale));
         self.raw_last = None;
@@ -853,6 +877,22 @@ impl InkLayer {
         rev: u64,
         visible: Rect,
     ) {
+        self.draw_committed(painter, page_index, page_rect, src_w, src_h, rev, visible);
+        self.draw_active(painter, page_index, page_rect, src_w, src_h);
+    }
+
+    /// Solo los trazos terminados (lo que no cambia mientras se escribe).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_committed(
+        &self,
+        painter: &Painter,
+        page_index: u32,
+        page_rect: Rect,
+        src_w: f32,
+        src_h: f32,
+        rev: u64,
+        visible: Rect,
+    ) {
         if src_w <= 0.0 || src_h <= 0.0 {
             return;
         }
@@ -879,48 +919,128 @@ impl InkLayer {
                 stroke.draw(painter, xf, scale);
             }
         }
+    }
+
+    /// Solo el trazo en curso, si está en esta página.
+    pub fn draw_active(&self, painter: &Painter, page_index: u32, page_rect: Rect, src_w: f32, src_h: f32) {
+        if src_w <= 0.0 || src_h <= 0.0 {
+            return;
+        }
         if let Some(active) = &self.active_stroke
             && active.page_index == page_index
         {
-            draw_active(painter, active, xf, scale);
+            let xf = Transform2D {
+                sx: page_rect.w / src_w,
+                sy: page_rect.h / src_h,
+                tx: page_rect.x,
+                ty: page_rect.y,
+            };
+            draw_active(painter, active, xf, (xf.sx + xf.sy) * 0.5);
         }
     }
 }
 
-/// El trazo en curso cambia en cada evento: se dibuja directo (sin caché).
+fn midpoint(a: InkPoint, b: InkPoint) -> InkPoint {
+    InkPoint {
+        x: (a.x + b.x) * 0.5,
+        y: (a.y + b.y) * 0.5,
+        pressure: (a.pressure + b.pressure) * 0.5,
+    }
+}
+
+/// Puntos `from..=to` recortados en los puntos medios de los extremos interiores: es donde la curva
+/// suavizada pasa exactamente, así los tramos empalman sin saltos.
+fn chunk_points(points: &[InkPoint], from: usize, to: usize) -> Vec<InkPoint> {
+    let mut out = points[from..=to].to_vec();
+    let n = out.len();
+    if from > 0 {
+        out[0] = midpoint(points[from], points[from + 1]);
+    }
+    if to + 1 < points.len() {
+        out[n - 1] = midpoint(points[to - 1], points[to]);
+    }
+    out
+}
+
+/// El trazo en curso cambia en cada evento: los tramos viejos se guardan y solo se recalcula la cola.
 fn draw_active(painter: &Painter, s: &ActiveStroke, xf: Transform2D, scale: f32) {
-    let color = Color::from_hex_alpha(s.color_hex, s.style.alpha());
+    let alpha = s.style.alpha();
     let mult = s.style.width_multiplier();
-    let to_screen = |p: &InkPoint| (xf.tx + p.x * xf.sx, xf.ty + p.y * xf.sy);
-    if s.points.len() == 1 {
-        let (x, y) = to_screen(&s.points[0]);
-        let r = s.base_width * mult * s.style.pressure_factor(s.points[0].pressure) * 0.5 * scale;
-        painter.fill_circle(x, y, r.max(0.8), color);
+    let half = |p: f32| s.base_width * mult * s.style.pressure_factor(p) * 0.5;
+    if s.points.len() < 2 {
+        if let Some(p) = s.points.first() {
+            let color = Color::from_hex_alpha(s.color_hex, alpha);
+            let (x, y) = (xf.tx + p.x * xf.sx, xf.ty + p.y * xf.sy);
+            painter.fill_circle(x, y, (half(p.pressure) * scale).max(0.8), color);
+        }
         return;
     }
     let (min_p, max_p) = s
         .points
         .iter()
         .fold((1.0_f32, 0.0_f32), |(lo, hi), p| (lo.min(p.pressure), hi.max(p.pressure)));
-    if s.style == PenStyle::Highlighter || (max_p - min_p) < 0.06 {
-        let w = (s.base_width * mult * s.style.pressure_factor((min_p + max_p) * 0.5) * scale).max(0.9);
-        let pts: Vec<(f32, f32)> = s.points.iter().map(to_screen).collect();
-        painter.draw_smooth_curve(&pts, w, color);
+    let uniform = s.style == PenStyle::Highlighter || (max_p - min_p) < 0.06;
+    let min_half = 0.45 / scale.max(1e-4);
+    let build = |pts: &[InkPoint]| {
+        if uniform {
+            let line: Vec<(f32, f32)> = pts.iter().map(|p| (p.x, p.y)).collect();
+            painter.build_stroke_path(&line, true)
+        } else {
+            painter.build_fill_geometry(&[variable_width_outline(pts, |p| half(p).max(min_half))])
+        }
+    };
+
+    let mut f = s.frozen.borrow_mut();
+    let still_valid = f.uniform == uniform
+        && f.scale == scale
+        && f.anchor.is_none_or(|a| {
+            s.points
+                .get(f.end)
+                .is_some_and(|p| (p.x, p.y, p.pressure) == (a.x, a.y, a.pressure))
+        });
+    if !still_valid {
+        *f = FrozenChunks { uniform, scale, ..Default::default() };
+    }
+    // Se deja siempre una cola de al menos 2 puntos más allá del tramo congelado
+    while s.points.len() > f.end + CHUNK_POINTS + 2 {
+        let to = f.end + CHUNK_POINTS;
+        let Some(g) = build(&chunk_points(&s.points, f.end, to)) else { break };
+        f.chunks.push(g);
+        // El tramo termina en el punto medio (to-1, to): el próximo arranca ahí mismo
+        f.end = to - 1;
+        f.anchor = Some(s.points[to - 1]);
+    }
+    let tail = build(&chunk_points(&s.points, f.end, s.points.len() - 1));
+
+    let width = (half((min_p + max_p) * 0.5) * 2.0 * scale).max(0.9);
+    // Con más de un tramo, la transparencia se aplica al conjunto para que los empalmes no se noten
+    let grouped = alpha < 0.999 && !f.chunks.is_empty();
+    let color = Color::from_hex_alpha(s.color_hex, if grouped { 1.0 } else { alpha });
+    let draw = || {
+        for g in &f.chunks {
+            if uniform {
+                painter.stroke_geometry(g, xf, width, color);
+            } else {
+                painter.fill_geometry(g, xf, color);
+            }
+        }
+        // La cola es una geometría nueva en cada cuadro: no tiene sentido guardar su teselado
+        if let Some(g) = &tail {
+            if uniform {
+                painter.stroke_geometry_once(g, xf, width, color);
+            } else {
+                painter.fill_geometry_once(g, xf, color);
+            }
+        }
+    };
+    if !grouped {
+        draw();
         return;
     }
-    // Contorno de ancho variable calculado directamente en pantalla
-    let screen_pts: Vec<InkPoint> = s
-        .points
-        .iter()
-        .map(|p| {
-            let (x, y) = to_screen(p);
-            InkPoint { x, y, pressure: p.pressure }
-        })
-        .collect();
-    let outline = variable_width_outline(&screen_pts, |p| {
-        (s.base_width * mult * s.style.pressure_factor(p) * 0.5 * scale).max(0.45)
-    });
-    painter.fill_polygon(&outline, color);
+    let screen = s.points.iter().map(|p| (xf.tx + p.x * xf.sx, xf.ty + p.y * xf.sy));
+    if let Some(bounds) = Rect::from_points(screen) {
+        painter.with_opacity(bounds.inflate(half(max_p) * 2.0 * scale + 4.0), alpha, draw);
+    }
 }
 
 /// Parte una polilínea en los tramos que quedan fuera del círculo `(cx, cy, r)`,
@@ -1023,6 +1143,18 @@ mod tests {
         let mut l = InkLayer::new();
         l.strokes.push(Stroke::new(1, 0, 0, 2.0, PenStyle::Pen, line(11), 1));
         l
+    }
+
+    #[test]
+    fn chunks_join_at_the_same_point() {
+        let pts = line(120);
+        let a = chunk_points(&pts, 0, 48);
+        let b = chunk_points(&pts, 47, 95);
+        let (end, start) = (a.last().unwrap(), b[0]);
+        assert_eq!((end.x, end.y), (start.x, start.y));
+        // La cola llega hasta el último punto real
+        let t = chunk_points(&pts, 94, 119);
+        assert_eq!(t.last().unwrap().x, pts[119].x);
     }
 
     #[test]
