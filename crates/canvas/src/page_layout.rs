@@ -2,7 +2,7 @@ use pdf::PdfSource;
 use platform::Rect;
 
 const PAGE_GAP: f32 = 18.0;
-const TOP_MARGIN: f32 = 124.0;
+const TOP_MARGIN: f32 = 158.0;
 const BOTTOM_MARGIN: f32 = 84.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -93,7 +93,7 @@ impl ContinuousLayout {
     fn base_scale(&self, viewport_w: f32, viewport_h: f32) -> f32 {
         let (ref_w, ref_h) = self.page_sizes.first().copied().unwrap_or((595.0, 842.0));
         let avail_w = (viewport_w - 80.0).max(200.0);
-        let avail_h = (viewport_h - 196.0).max(200.0);
+        let avail_h = (viewport_h - 230.0).max(200.0);
         (avail_w / ref_w).min(avail_h / ref_h)
     }
 

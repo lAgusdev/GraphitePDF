@@ -1,3 +1,5 @@
+use platform::Rect;
+
 /// Transformación de elementos en coordenadas de página: escala alrededor de `(ox, oy)` y desplaza.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Xform {
@@ -33,6 +35,33 @@ impl Xform {
     pub fn width_scale(&self) -> f32 {
         (self.sx.abs() * self.sy.abs()).sqrt().max(0.01)
     }
+}
+
+/// Rota `(x, y)` un ángulo `angle` (radianes) alrededor de `(cx, cy)`.
+pub fn rotate_point(x: f32, y: f32, cx: f32, cy: f32, angle: f32) -> (f32, f32) {
+    if angle.abs() < 1e-5 {
+        return (x, y);
+    }
+    let (s, c) = angle.sin_cos();
+    let dx = x - cx;
+    let dy = y - cy;
+    (cx + dx * c - dy * s, cy + dx * s + dy * c)
+}
+
+/// Caja contenedora alineada a los ejes de un rectángulo rotado alrededor de su propio centro.
+pub fn rotated_rect_bounds(r: Rect, angle: f32) -> Rect {
+    if angle.abs() < 1e-4 {
+        return r;
+    }
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.5;
+    let corners = [
+        rotate_point(r.x, r.y, cx, cy, angle),
+        rotate_point(r.x + r.w, r.y, cx, cy, angle),
+        rotate_point(r.x + r.w, r.y + r.h, cx, cy, angle),
+        rotate_point(r.x, r.y + r.h, cx, cy, angle),
+    ];
+    Rect::from_points(corners).unwrap_or(r)
 }
 
 /// Distancia al cuadrado entre un punto `(px, py)` y el segmento `(ax, ay) -> (bx, by)`.

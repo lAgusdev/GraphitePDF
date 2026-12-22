@@ -3,7 +3,7 @@ use std::sync::Arc;
 use graphite_core::ImageData;
 use platform::{Painter, Rect};
 
-use crate::geometry::{Xform, point_in_polygon};
+use crate::geometry::{Xform, point_in_polygon, rotate_point, rotated_rect_bounds};
 
 const MIN_IMAGE_DIM: f32 = 20.0;
 
@@ -17,6 +17,8 @@ pub struct CanvasImage {
     pub w: f32,
     pub h: f32,
     pub png_bytes: Arc<Vec<u8>>,
+    /// Rotación en radianes alrededor del centro de la imagen.
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -31,6 +33,7 @@ impl CanvasImage {
             w: d.w,
             h: d.h,
             png_bytes: d.png_bytes,
+            rotation: d.rotation,
             created_rev: d.created_rev,
             deleted_rev: d.deleted_rev,
         }
@@ -45,6 +48,7 @@ impl CanvasImage {
             w: self.w,
             h: self.h,
             png_bytes: Arc::clone(&self.png_bytes),
+            rotation: self.rotation,
             created_rev: self.created_rev,
             deleted_rev: self.deleted_rev,
         }
@@ -54,13 +58,17 @@ impl CanvasImage {
         self.created_rev <= rev && self.deleted_rev.is_none_or(|d| d > rev)
     }
 
-    pub fn bounds(&self) -> Rect {
+    pub fn raw_bounds(&self) -> Rect {
         Rect {
             x: self.x,
             y: self.y,
             w: self.w,
             h: self.h,
         }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        rotated_rect_bounds(self.raw_bounds(), self.rotation)
     }
 
     /// Clave estable por buffer PNG (mover o redimensionar comparte la misma textura en GPU).
@@ -75,6 +83,15 @@ impl CanvasImage {
         self.y = y0.min(y1);
         self.w = (x1 - x0).abs().max(MIN_IMAGE_DIM);
         self.h = (y1 - y0).abs().max(MIN_IMAGE_DIM);
+    }
+
+    fn apply_rotation(&mut self, cx: f32, cy: f32, angle: f32) {
+        let mx = self.x + self.w * 0.5;
+        let my = self.y + self.h * 0.5;
+        let (nx, ny) = rotate_point(mx, my, cx, cy, angle);
+        self.x += nx - mx;
+        self.y += ny - my;
+        self.rotation = (self.rotation + angle).rem_euclid(std::f32::consts::TAU);
     }
 }
 
@@ -119,6 +136,7 @@ impl ImageLayer {
             w: w.max(MIN_IMAGE_DIM),
             h: h.max(MIN_IMAGE_DIM),
             png_bytes,
+            rotation: 0.0,
             created_rev: rev,
             deleted_rev: None,
         });
@@ -129,7 +147,14 @@ impl ImageLayer {
         self.images
             .iter()
             .rev()
-            .find(|im| im.page_index == page_index && im.is_visible(rev) && im.bounds().contains(x, y))
+            .find(|im| {
+                if im.page_index != page_index || !im.is_visible(rev) {
+                    return false;
+                }
+                let rb = im.raw_bounds();
+                let (lx, ly) = rotate_point(x, y, rb.x + rb.w * 0.5, rb.y + rb.h * 0.5, -im.rotation);
+                rb.contains(lx, ly)
+            })
             .map(|im| im.uid)
     }
 
@@ -181,6 +206,25 @@ impl ImageLayer {
         for &uid in uids {
             if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
                 self.images[i].apply_xform(xf);
+                out.push(self.images[i].uid);
+            }
+        }
+        out
+    }
+
+    pub fn rotate(
+        &mut self,
+        uids: &[u64],
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &uid in uids {
+            if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
+                self.images[i].apply_rotation(cx, cy, angle);
                 out.push(self.images[i].uid);
             }
         }
@@ -273,7 +317,9 @@ impl ImageLayer {
                 w: im.w * sx,
                 h: im.h * sy,
             };
-            painter.draw_png(im.cache_key(), &im.png_bytes, dest);
+            painter.with_rotation(dest.x + dest.w * 0.5, dest.y + dest.h * 0.5, im.rotation, || {
+                painter.draw_png(im.cache_key(), &im.png_bytes, dest);
+            });
         }
     }
 }

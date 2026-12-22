@@ -23,7 +23,7 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
         },
         UI::{
-            Controls::MARGINS,
+            Controls::{MARGINS, WM_MOUSELEAVE},
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
@@ -42,7 +42,7 @@ use windows::{
                 GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM,
                 HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
                 HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-                IDC_SIZENWSE, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
+                IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
                 NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
                 SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
                 SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
@@ -51,8 +51,9 @@ use windows::{
                 WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
                 WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
                 WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-                WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-                WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+                WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+                WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
+                WM_POINTERUP, WM_POINTERUPDATE,
                 WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
                 WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
@@ -221,6 +222,8 @@ pub enum CursorKind {
     Cross,
     Move,
     ResizeDiagonal,
+    ResizeEW,
+    ResizeNS,
 }
 
 /// Aspecto del rastro de tinta que Windows dibuja por adelantado mientras el lápiz se mueve
@@ -378,6 +381,8 @@ struct WindowState {
     height_px: u32,
     /// Rechazo de palma: mientras el lápiz esté en rango (hover o apoyado), se ignoran toques.
     pen_in_range: bool,
+    /// Puntero táctil (`pointer_id`) que comenzó sobre la UI y se traduce directo a click/arrastre.
+    touch_ui_pointer: Option<u32>,
     /// Rastro de tinta delegada en curso (puntero y estilo).
     ink_trail: Option<(u32, InkTrailStyle)>,
     /// Última generación de puntos agregada al rastro y aún no retirada.
@@ -793,6 +798,28 @@ impl WindowState {
             return PointerResult::Ignored;
         }
 
+        // Contacto táctil que comenzó sobre la interfaz (botones, pestañas, Inicio, modales, barra lateral):
+        // lo entregamos directamente como MouseEvent para respuesta instantánea sin retraso de gestos.
+        if first.kind == PointerKind::Touch {
+            if self.touch_ui_pointer == Some(first.pointer_id) {
+                let changed = match first.phase {
+                    PointerPhase::Move => self.handler.on_mouse(MouseEvent::Move { x: first.x, y: first.y }),
+                    PointerPhase::Up => {
+                        self.touch_ui_pointer = None;
+                        let c1 = self.handler.on_mouse(MouseEvent::Up { x: first.x, y: first.y });
+                        let c2 = self.handler.on_mouse(MouseEvent::Move { x: -1.0, y: -1.0 });
+                        c1 || c2
+                    }
+                    PointerPhase::Down => false,
+                };
+                self.after_event(hwnd, changed);
+                return PointerResult::Consumed;
+            }
+            if first.phase == PointerPhase::Down {
+                self.touch_ui_pointer = None;
+            }
+        }
+
         let mut res = PointerResult::Ignored;
         let mut trail_points: Vec<(f32, f32, f32)> = Vec::new();
         let px_scale = self.dpi / 96.0;
@@ -806,6 +833,16 @@ impl WindowState {
         }
         if let Some(generation) = self.gpu.ink_trail_add(&trail_points) {
             self.ink_trail_gen = Some(generation);
+        }
+        if res == PointerResult::Ignored
+            && first.kind == PointerKind::Touch
+            && first.phase == PointerPhase::Down
+        {
+            self.touch_ui_pointer = Some(first.pointer_id);
+            let c1 = self.handler.on_mouse(MouseEvent::Move { x: first.x, y: first.y });
+            let c2 = self.handler.on_mouse(MouseEvent::Down { x: first.x, y: first.y });
+            self.after_event(hwnd, c1 || c2);
+            return PointerResult::Consumed;
         }
         if res == PointerResult::Consumed {
             if first.kind == PointerKind::Pen {
@@ -1085,6 +1122,8 @@ impl WindowState {
             CursorKind::Cross => IDC_CROSS,
             CursorKind::Move => IDC_SIZEALL,
             CursorKind::ResizeDiagonal => IDC_SIZENWSE,
+            CursorKind::ResizeEW => IDC_SIZEWE,
+            CursorKind::ResizeNS => IDC_SIZENS,
         };
         unsafe {
             if let Ok(c) = LoadCursorW(None, id) {
@@ -1231,6 +1270,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         width_px,
         height_px,
         pen_in_range: false,
+        touch_ui_pointer: None,
         ink_trail: None,
         ink_trail_gen: None,
         mouse_drawing: false,
@@ -1452,6 +1492,16 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_POINTERCAPTURECHANGED => {
+            with_state(hwnd, |s| {
+                if s.touch_ui_pointer.take().is_some() {
+                    let changed = s.handler.on_mouse(MouseEvent::Cancel);
+                    s.after_event(hwnd, changed);
+                }
+            });
+            LRESULT(0)
         }
 
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {

@@ -4,7 +4,7 @@ use platform::{
     Color, Painter, Rect, measure_text, text_caret_position, text_hit_test, text_range_rects,
 };
 
-use crate::geometry::{Xform, point_in_polygon};
+use crate::geometry::{Xform, point_in_polygon, rotate_point, rotated_rect_bounds};
 
 
 /// Cuadro de texto guardado en **coordenadas de página** (escala con el zoom y scroll).
@@ -22,6 +22,8 @@ pub struct TextBox {
     pub strikethrough: bool,
     /// Ancho de ajuste de línea (`0` = automático).
     pub width: f32,
+    /// Rotación en radianes alrededor del centro del cuadro.
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -40,6 +42,7 @@ impl TextBox {
             underline: d.underline,
             strikethrough: d.strikethrough,
             width: d.width,
+            rotation: d.rotation,
             created_rev: d.created_rev,
             deleted_rev: d.deleted_rev,
         }
@@ -58,6 +61,7 @@ impl TextBox {
             underline: self.underline,
             strikethrough: self.strikethrough,
             width: self.width,
+            rotation: self.rotation,
             created_rev: self.created_rev,
             deleted_rev: self.deleted_rev,
         }
@@ -77,8 +81,8 @@ impl TextBox {
         text_wrap_width(self.width, natural)
     }
 
-    /// Caja del cuadro en unidades de página (medida real con DirectWrite).
-    pub fn bounds(&self) -> Rect {
+    /// Caja sin rotación en unidades de página (medida real con DirectWrite).
+    pub fn raw_bounds(&self) -> Rect {
         let wrap = self.wrap_width();
         let sample = if self.text.is_empty() { "M" } else { &self.text };
         let m = measure_text(sample, self.font_size, self.bold, wrap);
@@ -100,15 +104,39 @@ impl TextBox {
         }
     }
 
+    /// Caja contenedora en unidades de página (considerando rotación).
+    pub fn bounds(&self) -> Rect {
+        rotated_rect_bounds(self.raw_bounds(), self.rotation)
+    }
+
     fn apply_xform(&mut self, xf: &Xform) {
+        let raw_w = self.raw_bounds().w;
         let (x, y) = xf.apply(self.x, self.y);
         self.x = x;
         self.y = y;
-        let s = xf.width_scale();
-        self.font_size = (self.font_size * s).clamp(6.0, 160.0);
-        if self.width > 0.0 {
-            self.width = (self.width * xf.sx.abs()).max(MIN_WIDTH);
+        let width_only = (xf.sy - 1.0).abs() < 1e-4 && (xf.sx - 1.0).abs() > 1e-4;
+        let height_only = (xf.sx - 1.0).abs() < 1e-4 && (xf.sy - 1.0).abs() > 1e-4;
+        if width_only {
+            self.width = (raw_w * xf.sx.abs()).max(MIN_WIDTH + 2.0 * TEXT_PAD);
+        } else if height_only {
+            self.font_size = (self.font_size * xf.sy.abs()).clamp(6.0, 160.0);
+        } else {
+            let s = xf.width_scale();
+            self.font_size = (self.font_size * s).clamp(6.0, 160.0);
+            if self.width > 0.0 {
+                self.width = (self.width * xf.sx.abs()).max(MIN_WIDTH + 2.0 * TEXT_PAD);
+            }
         }
+    }
+
+    fn apply_rotation(&mut self, cx: f32, cy: f32, angle: f32) {
+        let rb = self.raw_bounds();
+        let mx = rb.x + rb.w * 0.5;
+        let my = rb.y + rb.h * 0.5;
+        let (nx, ny) = rotate_point(mx, my, cx, cy, angle);
+        self.x += nx - mx;
+        self.y += ny - my;
+        self.rotation = (self.rotation + angle).rem_euclid(std::f32::consts::TAU);
     }
 }
 
@@ -258,7 +286,14 @@ impl TextBoxLayer {
         self.boxes
             .iter()
             .rev()
-            .find(|b| b.page_index == page_index && b.is_visible(rev) && b.bounds().contains(x, y))
+            .find(|b| {
+                if b.page_index != page_index || !b.is_visible(rev) {
+                    return false;
+                }
+                let rb = b.raw_bounds();
+                let (lx, ly) = rotate_point(x, y, rb.x + rb.w * 0.5, rb.y + rb.h * 0.5, -b.rotation);
+                rb.contains(lx, ly)
+            })
             .map(|b| b.uid)
     }
 
@@ -305,6 +340,7 @@ impl TextBoxLayer {
             underline,
             strikethrough,
             width: 0.0,
+            rotation: 0.0,
             created_rev: rev,
             deleted_rev: None,
         });
@@ -343,6 +379,7 @@ impl TextBoxLayer {
             underline: false,
             strikethrough: false,
             width: 0.0,
+            rotation: 0.0,
             created_rev: rev,
             deleted_rev: None,
         });
@@ -397,10 +434,13 @@ impl TextBoxLayer {
             init.text == current.text
                 && init.font_size == current.font_size
                 && init.bold == current.bold
+                && init.underline == current.underline
+                && init.strikethrough == current.strikethrough
                 && init.color_hex == current.color_hex
                 && init.width == current.width
                 && init.x == current.x
                 && init.y == current.y
+                && init.rotation == current.rotation
         });
         if unchanged {
             // Deshacemos la copia: el original vuelve a estar vigente
@@ -598,8 +638,10 @@ impl TextBoxLayer {
     pub fn place_caret(&mut self, px: f32, py: f32, extend: bool) -> bool {
         let Some((ed, b)) = self.active_mut() else { return false };
         let wrap = b.wrap_width();
-        let lx = px - b.x - TEXT_PAD;
-        let ly = py - b.y - TEXT_PAD;
+        let rb = b.raw_bounds();
+        let (rx, ry) = rotate_point(px, py, rb.x + rb.w * 0.5, rb.y + rb.h * 0.5, -b.rotation);
+        let lx = rx - b.x - TEXT_PAD;
+        let ly = ry - b.y - TEXT_PAD;
         let hit = text_hit_test(&b.text, b.font_size, b.bold, wrap, lx, ly);
         Self::set_caret(ed, u16_to_byte(&b.text, hit), extend);
         ed.preferred_x = None;
@@ -743,6 +785,25 @@ impl TextBoxLayer {
         out
     }
 
+    pub fn rotate(
+        &mut self,
+        uids: &[u64],
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &uid in uids {
+            if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
+                self.boxes[i].apply_rotation(cx, cy, angle);
+                out.push(self.boxes[i].uid);
+            }
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn restyle(
         &mut self,
@@ -856,7 +917,7 @@ impl TextBoxLayer {
                 continue;
             }
             let is_editing = editing.is_some_and(|e| e.uid == tb.uid);
-            let b = tb.bounds();
+            let b = tb.raw_bounds();
             let screen_box = Rect {
                 x: page_rect.x + b.x * scale_x,
                 y: page_rect.y + b.y * scale_y,
@@ -867,62 +928,66 @@ impl TextBoxLayer {
             let origin_y = screen_box.y + TEXT_PAD * scale_y;
             let wrap = tb.wrap_width();
             let font_px = tb.font_size * scale;
+            let scx = screen_box.x + screen_box.w * 0.5;
+            let scy = screen_box.y + screen_box.h * 0.5;
 
-            if is_editing {
-                painter.stroke_rounded_rect(screen_box, 4.0, accent, 1.5);
-                let ed = editing.unwrap();
-                if ed.has_selection() {
-                    let (s, e) = ed.range();
-                    let rects = text_range_rects(
+            painter.with_rotation(scx, scy, tb.rotation, || {
+                if is_editing {
+                    painter.stroke_rounded_rect(screen_box, 4.0, accent, 1.5);
+                    let ed = editing.unwrap();
+                    if ed.has_selection() {
+                        let (s, e) = ed.range();
+                        let rects = text_range_rects(
+                            &tb.text,
+                            tb.font_size,
+                            tb.bold,
+                            wrap,
+                            byte_to_u16(&tb.text, s),
+                            byte_to_u16(&tb.text, e),
+                        );
+                        for r in rects {
+                            painter.fill_rect(
+                                Rect {
+                                    x: origin_x + r.x * scale,
+                                    y: origin_y + r.y * scale,
+                                    w: r.w * scale,
+                                    h: r.h * scale,
+                                },
+                                accent.with_alpha(0.28),
+                            );
+                        }
+                    }
+                }
+
+                painter.draw_text_block_styled(
+                    &tb.text,
+                    origin_x,
+                    origin_y,
+                    wrap * scale,
+                    font_px,
+                    tb.bold,
+                    tb.underline,
+                    tb.strikethrough,
+                    Color::from_hex(tb.color_hex),
+                );
+
+                if is_editing && caret_visible {
+                    let ed = editing.unwrap();
+                    let (cx, cy, ch) = text_caret_position(
                         &tb.text,
                         tb.font_size,
                         tb.bold,
                         wrap,
-                        byte_to_u16(&tb.text, s),
-                        byte_to_u16(&tb.text, e),
+                        byte_to_u16(&tb.text, ed.caret),
                     );
-                    for r in rects {
-                        painter.fill_rect(
-                            Rect {
-                                x: origin_x + r.x * scale,
-                                y: origin_y + r.y * scale,
-                                w: r.w * scale,
-                                h: r.h * scale,
-                            },
-                            accent.with_alpha(0.28),
-                        );
-                    }
+                    let x = origin_x + cx * scale;
+                    let y = origin_y + cy * scale;
+                    painter.fill_rect(
+                        Rect { x: x - 0.75, y, w: 1.5, h: ch * scale },
+                        Color::from_hex(tb.color_hex),
+                    );
                 }
-            }
-
-            painter.draw_text_block_styled(
-                &tb.text,
-                origin_x,
-                origin_y,
-                wrap * scale,
-                font_px,
-                tb.bold,
-                tb.underline,
-                tb.strikethrough,
-                Color::from_hex(tb.color_hex),
-            );
-
-            if is_editing && caret_visible {
-                let ed = editing.unwrap();
-                let (cx, cy, ch) = text_caret_position(
-                    &tb.text,
-                    tb.font_size,
-                    tb.bold,
-                    wrap,
-                    byte_to_u16(&tb.text, ed.caret),
-                );
-                let x = origin_x + cx * scale;
-                let y = origin_y + cy * scale;
-                painter.fill_rect(
-                    Rect { x: x - 0.75, y, w: 1.5, h: ch * scale },
-                    Color::from_hex(tb.color_hex),
-                );
-            }
+            });
         }
     }
 }

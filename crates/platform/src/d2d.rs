@@ -683,6 +683,30 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Ejecuta `draw` aplicando una rotación en radianes alrededor de `(cx, cy)` y restaura la matriz previa.
+    pub fn with_rotation(&self, cx: f32, cy: f32, angle_rad: f32, draw: impl FnOnce()) {
+        if angle_rad.abs() < 1e-4 {
+            draw();
+            return;
+        }
+        let (s, c) = angle_rad.sin_cos();
+        let rot = Matrix3x2 {
+            m11: c,
+            m12: s,
+            m21: -s,
+            m22: c,
+            m31: cx - cx * c + cy * s,
+            m32: cy - cx * s - cy * c,
+        };
+        unsafe {
+            let mut prev = Matrix3x2::default();
+            self.ctx().GetTransform(&mut prev);
+            self.ctx().SetTransform(&(rot * prev));
+            draw();
+            self.ctx().SetTransform(&prev);
+        }
+    }
+
     /// Recorta todo el dibujo posterior al rectángulo dado hasta llamar a [`Painter::pop_clip`].
     pub fn push_clip(&self, rect: Rect) {
         let r = rect.to_d2d();

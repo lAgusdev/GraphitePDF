@@ -37,6 +37,7 @@ const SCHEMA_V2: &str = "
         stroke_width REAL NOT NULL,
         fill_hex INTEGER,
         dashed INTEGER NOT NULL DEFAULT 0,
+        rotation REAL NOT NULL DEFAULT 0,
         created_rev INTEGER NOT NULL,
         deleted_rev INTEGER
     );
@@ -52,6 +53,7 @@ const SCHEMA_V2: &str = "
         underline INTEGER NOT NULL DEFAULT 0,
         strikethrough INTEGER NOT NULL DEFAULT 0,
         width REAL NOT NULL DEFAULT 0,
+        rotation REAL NOT NULL DEFAULT 0,
         created_rev INTEGER NOT NULL,
         deleted_rev INTEGER
     );
@@ -63,6 +65,7 @@ const SCHEMA_V2: &str = "
         w REAL NOT NULL,
         h REAL NOT NULL,
         png_blob BLOB NOT NULL,
+        rotation REAL NOT NULL DEFAULT 0,
         created_rev INTEGER NOT NULL,
         deleted_rev INTEGER
     );
@@ -116,7 +119,7 @@ pub struct SavedState {
     strokes: HashMap<u64, (u32, u64, Option<u64>, usize)>,
     shapes: HashMap<u64, ShapeData>,
     text_boxes: HashMap<u64, TextBoxData>,
-    images: HashMap<u64, (u32, u32, u32, u32, u32, u64, Option<u64>, usize)>,
+    images: HashMap<u64, (u32, u32, u32, u32, u32, u32, u64, Option<u64>, usize)>,
     pages: Vec<PageVersion>,
 }
 
@@ -124,13 +127,14 @@ fn stroke_key(s: &StrokeData) -> (u32, u64, Option<u64>, usize) {
     (s.page_index, s.created_rev, s.deleted_rev, s.points.len())
 }
 
-fn image_key(img: &ImageData) -> (u32, u32, u32, u32, u32, u64, Option<u64>, usize) {
+fn image_key(img: &ImageData) -> (u32, u32, u32, u32, u32, u32, u64, Option<u64>, usize) {
     (
         img.page_index,
         img.x.to_bits(),
         img.y.to_bits(),
         img.w.to_bits(),
         img.h.to_bits(),
+        img.rotation.to_bits(),
         img.created_rev,
         img.deleted_rev,
         img.png_bytes.len(),
@@ -189,8 +193,8 @@ fn insert_stroke(tx: &Transaction, s: &StrokeData) -> Result<(), String> {
 
 fn insert_shape(tx: &Transaction, sh: &ShapeData) -> Result<(), String> {
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO shapes (uid, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, fill_hex, dashed, created_rev, deleted_rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT OR REPLACE INTO shapes (uid, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, fill_hex, dashed, rotation, created_rev, deleted_rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )
     .and_then(|mut st| {
         st.execute(params![
@@ -205,6 +209,7 @@ fn insert_shape(tx: &Transaction, sh: &ShapeData) -> Result<(), String> {
             sh.stroke_width,
             sh.fill_hex,
             sh.dashed as i64,
+            sh.rotation,
             sh.created_rev as i64,
             sh.deleted_rev.map(|r| r as i64),
         ])
@@ -227,6 +232,10 @@ fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
 
 fn ensure_text_box_columns(tx: &Transaction) {
     let _ = tx.execute(
+        "ALTER TABLE shapes ADD COLUMN rotation REAL NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = tx.execute(
         "ALTER TABLE text_boxes ADD COLUMN underline INTEGER NOT NULL DEFAULT 0",
         [],
     );
@@ -234,12 +243,20 @@ fn ensure_text_box_columns(tx: &Transaction) {
         "ALTER TABLE text_boxes ADD COLUMN strikethrough INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    let _ = tx.execute(
+        "ALTER TABLE text_boxes ADD COLUMN rotation REAL NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = tx.execute(
+        "ALTER TABLE images ADD COLUMN rotation REAL NOT NULL DEFAULT 0",
+        [],
+    );
 }
 
 fn insert_text(tx: &Transaction, tb: &TextBoxData) -> Result<(), String> {
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO text_boxes (uid, page_index, x, y, text, color_hex, font_size, bold, underline, strikethrough, width, created_rev, deleted_rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT OR REPLACE INTO text_boxes (uid, page_index, x, y, text, color_hex, font_size, bold, underline, strikethrough, width, rotation, created_rev, deleted_rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
     )
     .and_then(|mut st| {
         st.execute(params![
@@ -254,6 +271,7 @@ fn insert_text(tx: &Transaction, tb: &TextBoxData) -> Result<(), String> {
             tb.underline as i64,
             tb.strikethrough as i64,
             tb.width,
+            tb.rotation,
             tb.created_rev as i64,
             tb.deleted_rev.map(|r| r as i64),
         ])
@@ -264,8 +282,8 @@ fn insert_text(tx: &Transaction, tb: &TextBoxData) -> Result<(), String> {
 
 fn insert_image(tx: &Transaction, img: &ImageData) -> Result<(), String> {
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO images (uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT OR REPLACE INTO images (uid, page_index, x, y, w, h, png_blob, rotation, created_rev, deleted_rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )
     .and_then(|mut st| {
         st.execute(params![
@@ -276,6 +294,7 @@ fn insert_image(tx: &Transaction, img: &ImageData) -> Result<(), String> {
             img.w,
             img.h,
             img.png_bytes.as_slice(),
+            img.rotation,
             img.created_rev as i64,
             img.deleted_rev.map(|r| r as i64),
         ])
@@ -412,9 +431,9 @@ pub fn save_notebook_incremental(
         let key = image_key(img);
         match prev.images.get(&img.uid) {
             Some(old) if *old == key => {}
-            Some(old) if old.7 == key.7 && old.0 == key.0 => {
+            Some(old) if old.8 == key.8 && old.0 == key.0 => {
                 tx.prepare_cached(
-                    "UPDATE images SET x = ?1, y = ?2, w = ?3, h = ?4, created_rev = ?5, deleted_rev = ?6 WHERE uid = ?7",
+                    "UPDATE images SET x = ?1, y = ?2, w = ?3, h = ?4, rotation = ?5, created_rev = ?6, deleted_rev = ?7 WHERE uid = ?8",
                 )
                 .and_then(|mut st| {
                     st.execute(params![
@@ -422,6 +441,7 @@ pub fn save_notebook_incremental(
                         img.y,
                         img.w,
                         img.h,
+                        img.rotation,
                         img.created_rev as i64,
                         img.deleted_rev.map(|r| r as i64),
                         img.uid as i64,
@@ -552,11 +572,15 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
 
     let mut shapes = Vec::new();
     {
-        let sql = if is_v2 {
-            "SELECT uid, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, created_rev, deleted_rev, fill_hex, dashed
+        let has_rot = is_v2 && has_column(&conn, "shapes", "rotation");
+        let sql = if has_rot {
+            "SELECT uid, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, created_rev, deleted_rev, fill_hex, dashed, rotation
+             FROM shapes ORDER BY uid ASC"
+        } else if is_v2 {
+            "SELECT uid, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, created_rev, deleted_rev, fill_hex, dashed, 0.0
              FROM shapes ORDER BY uid ASC"
         } else {
-            "SELECT id, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, created_rev, deleted_rev, NULL, 0
+            "SELECT id, page_index, kind, x1, y1, x2, y2, color_hex, stroke_width, created_rev, deleted_rev, NULL, 0, 0.0
              FROM shapes ORDER BY id ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("Error leyendo formas: {e}"))?;
@@ -578,6 +602,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
                 deleted_rev: deleted.map(|d| d as u64),
                 fill_hex: row.get(11).map_err(|e| e.to_string())?,
                 dashed: row.get::<_, i64>(12).map_err(|e| e.to_string())? != 0,
+                rotation: row.get(13).map_err(|e| e.to_string())?,
             });
         }
     }
@@ -587,14 +612,18 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
         let has_decor = is_v2
             && has_column(&conn, "text_boxes", "underline")
             && has_column(&conn, "text_boxes", "strikethrough");
-        let sql = if has_decor {
-            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, underline, strikethrough
+        let has_rot = is_v2 && has_column(&conn, "text_boxes", "rotation");
+        let sql = if has_decor && has_rot {
+            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, underline, strikethrough, rotation
+             FROM text_boxes ORDER BY uid ASC"
+        } else if has_decor {
+            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, underline, strikethrough, 0.0
              FROM text_boxes ORDER BY uid ASC"
         } else if is_v2 {
-            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, 0, 0
+            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, 0, 0, 0.0
              FROM text_boxes ORDER BY uid ASC"
         } else {
-            "SELECT id, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, 0, 0.0, 0, 0
+            "SELECT id, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, 0, 0.0, 0, 0, 0.0
              FROM text_boxes ORDER BY id ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("Error leyendo textos: {e}"))?;
@@ -616,6 +645,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
                 underline: row.get::<_, i64>(11).map_err(|e| e.to_string())? != 0,
                 strikethrough: row.get::<_, i64>(12).map_err(|e| e.to_string())? != 0,
                 width: row.get(10).map_err(|e| e.to_string())?,
+                rotation: row.get(13).map_err(|e| e.to_string())?,
             });
         }
     }
@@ -630,11 +660,16 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
         .map(|n| n > 0)
         .unwrap_or(false);
     if has_images_table {
+        let has_rot = has_column(&conn, "images", "rotation");
+        let sql = if has_rot {
+            "SELECT uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev, rotation
+             FROM images ORDER BY uid ASC"
+        } else {
+            "SELECT uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev, 0.0
+             FROM images ORDER BY uid ASC"
+        };
         let mut stmt = conn
-            .prepare(
-                "SELECT uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev
-                 FROM images ORDER BY uid ASC",
-            )
+            .prepare(sql)
             .map_err(|e| format!("Error leyendo imágenes: {e}"))?;
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -649,6 +684,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
                 w: row.get(4).map_err(|e| e.to_string())?,
                 h: row.get(5).map_err(|e| e.to_string())?,
                 png_bytes: Arc::new(blob),
+                rotation: row.get(9).map_err(|e| e.to_string())?,
                 created_rev: row.get::<_, i64>(7).map_err(|e| e.to_string())? as u64,
                 deleted_rev: deleted.map(|d| d as u64),
             });
@@ -808,6 +844,7 @@ mod tests {
                 stroke_width: 2.0,
                 fill_hex: Some(0x123456),
                 dashed: true,
+                rotation: 0.5,
                 created_rev: 3,
                 deleted_rev: None,
             }],
@@ -823,6 +860,7 @@ mod tests {
                 underline: true,
                 strikethrough: true,
                 width: 200.0,
+                rotation: 0.25,
                 created_rev: 2,
                 deleted_rev: None,
             }],

@@ -7,7 +7,7 @@ use std::{
 use graphite_core::{PointData, StrokeData, variable_width_outline};
 use platform::{Color, Geometry, Painter, Rect, Transform2D};
 
-use crate::geometry::{Xform, dist_sq_point_to_segment, point_in_polygon};
+use crate::geometry::{Xform, dist_sq_point_to_segment, point_in_polygon, rotate_point};
 
 /// Un punto de tinta guardado en **coordenadas de página** (independiente del zoom/scroll).
 pub type InkPoint = PointData;
@@ -724,6 +724,34 @@ impl InkLayer {
                 })
                 .collect();
             s.base_width = (s.base_width * xf.width_scale()).clamp(0.3, 200.0);
+            s.set_points(pts);
+            out.push(s.uid);
+        }
+        out
+    }
+
+    /// Rota los trazos seleccionados alrededor de `(cx, cy)` (copia-en-escritura).
+    pub fn rotate(
+        &mut self,
+        uids: &[u64],
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::with_capacity(uids.len());
+        for &uid in uids {
+            let Some(idx) = self.copy_on_write(uid, rev, next_uid) else { continue };
+            let s = &mut self.strokes[idx];
+            let pts: Vec<InkPoint> = s
+                .points
+                .iter()
+                .map(|p| {
+                    let (x, y) = rotate_point(p.x, p.y, cx, cy, angle);
+                    InkPoint { x, y, pressure: p.pressure }
+                })
+                .collect();
             s.set_points(pts);
             out.push(s.uid);
         }

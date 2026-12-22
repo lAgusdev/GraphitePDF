@@ -523,6 +523,24 @@ impl NotebookTab {
         }
     }
 
+    /// Rota la selección alrededor de `(cx, cy)` por `angle` radianes en la revisión `rev`.
+    pub fn rotate_selection(
+        &mut self,
+        sel: &Selection,
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        rev: u64,
+    ) -> Selection {
+        Selection {
+            page_id: sel.page_id,
+            strokes: self.ink.rotate(&sel.strokes, cx, cy, angle, rev, &mut self.next_uid),
+            shapes: self.shapes.rotate(&sel.shapes, cx, cy, angle, rev, &mut self.next_uid),
+            texts: self.text_boxes.rotate(&sel.texts, cx, cy, angle, rev, &mut self.next_uid),
+            images: self.images.rotate(&sel.images, cx, cy, angle, rev, &mut self.next_uid),
+        }
+    }
+
     pub fn recolor_selection(&mut self, sel: &Selection, color: u32) -> Option<Selection> {
         if sel.strokes.is_empty() && sel.shapes.is_empty() && sel.texts.is_empty() {
             return None;

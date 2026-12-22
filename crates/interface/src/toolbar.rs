@@ -13,7 +13,7 @@ use graphite_core::{
 use pdf::{Document as PdfDocument, PdfInfo, SearchHit};
 use platform::{
     Color, CursorKind, Key, Modifiers, MouseEvent, Painter, PointerEvent, PointerKind,
-    PointerPhase, PointerResult, Rect, SpellError, TextAlign,
+    PointerPhase, PointerResult, Rect, SpellError, TextAlign, WindowCommand,
 };
 
 use crate::{
@@ -71,6 +71,9 @@ pub enum Screen {
 /// Qué elemento está bajo el cursor (solo repintamos si cambia).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HoverTarget {
+    WinMinimize,
+    WinMaximize,
+    WinClose,
     Logo,
     TabScrollLeft,
     TabScrollRight,
@@ -191,10 +194,26 @@ enum SelectGesture {
     Lasso { page_id: u32, points: Vec<(f32, f32)> },
     /// Moviendo la selección; la revisión se crea con el primer movimiento real.
     Move { last: (f32, f32), rev: Option<u64>, tap_edit_text: Option<u64> },
-    /// Escalando desde el tirador (ancla = esquina opuesta).
+    /// Escalando proporcionalmente desde el tirador inferior derecho (ancla = esquina opuesta).
     Scale { anchor: (f32, f32), start_diag: f32, last_scale: f32, rev: Option<u64> },
+    /// Cambiando solo el ancho desde el tirador derecho.
+    ScaleWidth { anchor_x: f32, anchor_y: f32, start_w: f32, last_scale: f32, rev: Option<u64> },
+    /// Cambiando solo el alto desde el tirador inferior.
+    ScaleHeight { anchor_x: f32, anchor_y: f32, start_h: f32, last_scale: f32, rev: Option<u64> },
+    /// Rotando alrededor del centro de la selección (Shift ajusta cada 15°).
+    Rotate { center: (f32, f32), start_angle: f32, applied_angle: f32, rev: Option<u64> },
     /// Moviendo libremente un extremo `(x1, y1)` o `(x2, y2)` de una línea/flecha (cambia ángulo y longitud).
     LineEndpoint { uid: u64, end_is_p2: bool, rev: Option<u64> },
+}
+
+/// Posiciones en unidades de página de los tiradores de una selección rectangular.
+#[derive(Debug, Clone, Copy)]
+struct SelectionHandles {
+    bounds: Rect,
+    corner: (f32, f32),
+    right_mid: (f32, f32),
+    bottom_mid: (f32, f32),
+    rotate: (f32, f32),
 }
 
 /// Pestaña del panel lateral de páginas.
@@ -265,7 +284,14 @@ enum BgResult {
     Exported(Result<PathBuf, String>),
 }
 
+/// Altura de la barra de título moderna superior (logo + nombre + minimizar/maximizar/cerrar).
+const TITLE_H: f32 = 34.0;
+/// Ancho de cada botón de control de ventana (estilo Windows 11).
+const CAPTION_BTN_W: f32 = 46.0;
+/// Altura de la tira de pestañas debajo de la barra de título.
 const STRIP_H: f32 = 40.0;
+/// Altura total del encabezado superior (`TITLE_H + STRIP_H`).
+const HEADER_H: f32 = TITLE_H + STRIP_H;
 
 const ALL_PEN_STYLES: [PenStyle; 3] = [PenStyle::Pen, PenStyle::Brush, PenStyle::Highlighter];
 
@@ -290,6 +316,7 @@ pub struct UiState {
     pub active_tool: Tool,
     last_left_tool: Tool,
     last_aux_tool: Tool,
+    last_aux_items: Vec<HoverTarget>,
     pub active_pen_style: PenStyle,
     pub active_shape: ShapeKind,
     pub stroke_widths: Vec<f32>,
@@ -353,8 +380,10 @@ pub struct UiState {
     bg_rx: mpsc::Receiver<BgResult>,
     touch_points: Vec<(u32, f32, f32)>,
     touch_tap_start: Option<Instant>,
+    touch_down_pos: Option<(f32, f32)>,
     touch_max_fingers: usize,
     touch_moved_far: bool,
+    touch_forwarded_pointer: Option<u32>,
     last_click: Option<(Instant, HoverTarget)>,
     left_anim: f32,
     aux_anim: f32,
@@ -485,7 +514,8 @@ impl UiState {
             default_paper,
             active_tool: Tool::Pen,
             last_left_tool: Tool::Pen,
-            last_aux_tool: Tool::Text,
+            last_aux_tool: Tool::Select,
+            last_aux_items: Vec::new(),
             active_pen_style,
             active_shape,
             stroke_widths,
@@ -544,8 +574,10 @@ impl UiState {
             bg_rx,
             touch_points: Vec::new(),
             touch_tap_start: None,
+            touch_down_pos: None,
             touch_max_fingers: 0,
             touch_moved_far: false,
+            touch_forwarded_pointer: None,
             last_click: None,
             left_anim: 1.0,
             aux_anim: 0.0,
@@ -630,7 +662,12 @@ impl UiState {
         };
 
         let left_target = if self.show_left_panel() { 1.0 } else { 0.0 };
-        let aux_target = if self.show_aux_panel() { 1.0 } else { 0.0 };
+        let aux_visible = self.show_aux_panel();
+        if aux_visible {
+            self.last_aux_tool = self.active_tool;
+            self.last_aux_items = self.aux_items_for(self.active_tool);
+        }
+        let aux_target = if aux_visible { 1.0 } else { 0.0 };
         let right_target = if self.show_right_colors() { 1.0 } else { 0.0 };
         let picker_target = if self.color_picker.open { 1.0 } else { 0.0 };
         advance(&mut self.left_anim, left_target);
@@ -673,6 +710,41 @@ impl UiState {
                 ShapeKind::Triangle => l.tr("Triángulo", "Triangle"),
                 ShapeKind::DoubleArrow => l.tr("Doble flecha", "Double arrow"),
             },
+        }
+    }
+
+    pub fn title_bar_height(&self) -> f32 {
+        if self.presentation_mode { 0.0 } else { TITLE_H }
+    }
+
+    pub fn caption_buttons_width(&self) -> f32 {
+        if self.presentation_mode { 0.0 } else { CAPTION_BTN_W * 3.0 }
+    }
+
+    fn win_minimize_rect(&self) -> Rect {
+        Rect {
+            x: (self.last_width - CAPTION_BTN_W * 3.0).max(0.0),
+            y: 0.0,
+            w: CAPTION_BTN_W,
+            h: TITLE_H,
+        }
+    }
+
+    fn win_maximize_rect(&self) -> Rect {
+        Rect {
+            x: (self.last_width - CAPTION_BTN_W * 2.0).max(0.0),
+            y: 0.0,
+            w: CAPTION_BTN_W,
+            h: TITLE_H,
+        }
+    }
+
+    fn win_close_rect(&self) -> Rect {
+        Rect {
+            x: (self.last_width - CAPTION_BTN_W).max(0.0),
+            y: 0.0,
+            w: CAPTION_BTN_W,
+            h: TITLE_H,
         }
     }
 
@@ -749,17 +821,21 @@ impl UiState {
     }
 
     fn aux_items(&self) -> Vec<HoverTarget> {
-        self.aux_items_for(self.aux_panel_tool())
+        if self.show_aux_panel() {
+            self.aux_items_for(self.active_tool)
+        } else {
+            self.last_aux_items.clone()
+        }
     }
 
     fn aux_panel_rect(&self) -> Rect {
         let tool = self.aux_panel_tool();
-        let n = self.aux_items_for(tool).len().max(1);
+        let n = self.aux_items().len().max(1);
         let extra = if tool == Tool::Text { 22.0 } else { 0.0 };
         let h = 14.0 + n as f32 * 36.0 + extra;
         Rect {
             x: 16.0 + self.doc_x(),
-            y: ((self.last_height - h) * 0.5).max(108.0),
+            y: ((self.last_height - h) * 0.5).max(HEADER_H + 68.0),
             w: 48.0,
             h,
         }
@@ -773,10 +849,16 @@ impl UiState {
         Rect { x: p.x + 7.0, y: p.y + 8.0 + i as f32 * 36.0 + extra, w: 34.0, h: 32.0 }
     }
 
+    fn selection_can_recolor(&self) -> bool {
+        self.selection.as_ref().is_some_and(|sel| {
+            !sel.strokes.is_empty() || !sel.shapes.is_empty() || !sel.texts.is_empty()
+        })
+    }
+
     fn show_right_colors(&self) -> bool {
         !self.presentation_mode
             && (matches!(self.active_tool, Tool::Pen | Tool::Shapes | Tool::Text)
-                || (self.active_tool == Tool::Select && self.selection.is_some()))
+                || (self.active_tool == Tool::Select && self.selection_can_recolor()))
     }
 
     fn active_tab_is_pdf(&self) -> bool {
@@ -914,6 +996,9 @@ impl UiState {
         }
         self.selection = None;
         self.select_gesture = None;
+        self.touch_points.clear();
+        self.touch_forwarded_pointer = None;
+        self.touch_down_pos = None;
         self.capture_mode = false;
         self.capture_drag = None;
         self.search_hits.clear();
@@ -1669,7 +1754,7 @@ impl UiState {
         if self.presentation_mode {
             return self.present_bar_rect().contains(x, y);
         }
-        if y <= STRIP_H || self.pill_rect().contains(x, y) || self.nav_pill_rect().contains(x, y) {
+        if y <= HEADER_H || self.pill_rect().contains(x, y) || self.nav_pill_rect().contains(x, y) {
             return true;
         }
         if self.sidebar_visible() && x < SIDEBAR_W {
@@ -1733,10 +1818,12 @@ impl UiState {
 
     // ───────────── entrada de lápiz / mouse / táctil sobre las páginas ─────────────
 
-    /// Procesa entrada de lápiz Windows Ink (con presión), gestos táctiles (1 dedo pan / 2 dedos pinch-zoom) o mouse.
+    /// Procesa entrada de lápiz Windows Ink (con presión), gestos táctiles (1 dedo pan/tocar / 2 dedos pinch-zoom) o mouse.
     pub fn on_pointer(&mut self, event: PointerEvent) -> PointerResult {
         let Some(tab_idx) = self.active_idx() else {
             self.touch_points.clear();
+            self.touch_forwarded_pointer = None;
+            self.touch_down_pos = None;
             return PointerResult::Ignored;
         };
 
@@ -1789,14 +1876,104 @@ impl UiState {
         result
     }
 
+    /// `true` si un toque táctil en `(x, y)` cae sobre un tirador, la selección activa,
+    /// el cuadro de texto en edición o un elemento seleccionable de la página.
+    fn touch_hits_select_target(&self, tab_idx: usize, x: f32, y: f32) -> bool {
+        let tab = &self.tabs[tab_idx];
+        let tol = 14.0 / self.screen_scale(tab).max(0.05);
+        if let Some(sel) = &self.selection
+            && let Some(sel_idx) = tab.index_of_page_id(sel.page_id)
+            && let Some((spx, spy)) = self.screen_to_page_index(tab_idx, sel_idx, x, y)
+        {
+            if let Some((_, (x1, y1), (x2, y2))) = self.single_selected_line(tab, sel) {
+                if (spx - x1).hypot(spy - y1) <= tol * 1.8 || (spx - x2).hypot(spy - y2) <= tol * 1.8 {
+                    return true;
+                }
+            } else if let Some(h) = self.selection_handles(tab, sel)
+                && ((spx - h.rotate.0).hypot(spy - h.rotate.1) <= tol * 1.8
+                    || (spx - h.corner.0).hypot(spy - h.corner.1) <= tol * 1.6
+                    || (spx - h.right_mid.0).hypot(spy - h.right_mid.1) <= tol * 1.6
+                    || (spx - h.bottom_mid.0).hypot(spy - h.bottom_mid.1) <= tol * 1.6
+                    || h.bounds.inflate(tol).contains(spx, spy))
+            {
+                return true;
+            }
+        }
+        let Some((index, px, py)) = self.screen_to_page(tab_idx, x, y) else {
+            return false;
+        };
+        let Some(page_id) = tab.page_id(index) else {
+            return false;
+        };
+        if let Some(editing) = tab.text_boxes.editing_uid()
+            && tab.text_boxes.hit_test(page_id, px, py, tab.current_rev) == Some(editing)
+        {
+            return true;
+        }
+        tab.select_at(page_id, px, py, tol).is_some()
+    }
+
     fn on_touch(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
+        // Si este dedo está arrastrando/seleccionando un objeto, tirador o captura PDF, reenviamos directo
+        if let Some(fwd_id) = self.touch_forwarded_pointer {
+            if event.pointer_id == fwd_id {
+                if event.phase == PointerPhase::Up {
+                    self.touch_forwarded_pointer = None;
+                    self.touch_down_pos = None;
+                }
+                if self.capture_mode && self.active_tab_is_pdf() {
+                    return self.pointer_capture(tab_idx, event);
+                }
+                if self.active_tool == Tool::Select {
+                    return self.pointer_select(tab_idx, event);
+                }
+                return PointerResult::Consumed;
+            }
+            // Si cae un 2.º dedo antes de haber movido el elemento, pasamos suavemente a pinch-zoom
+            if event.phase == PointerPhase::Down
+                && matches!(
+                    self.select_gesture,
+                    Some(SelectGesture::Move { rev: None, .. } | SelectGesture::Lasso { .. })
+                )
+            {
+                self.select_gesture = None;
+                self.touch_forwarded_pointer = None;
+                if let Some((x0, y0)) = self.touch_down_pos {
+                    self.touch_points.clear();
+                    self.touch_points.push((fwd_id, x0, y0));
+                    self.touch_points.push((event.pointer_id, event.x, event.y));
+                    self.touch_tap_start = Some(Instant::now());
+                    self.touch_max_fingers = 2;
+                    self.touch_moved_far = false;
+                }
+                return PointerResult::Consumed;
+            }
+            return PointerResult::Consumed;
+        }
+
         match event.phase {
             PointerPhase::Down => {
                 if self.is_over_ui(tab_idx, event.x, event.y) {
                     return PointerResult::Ignored;
                 }
+                self.text_focus = None;
+                self.color_picker.open = false;
+
                 if self.touch_points.is_empty() {
+                    if self.capture_mode && self.active_tab_is_pdf() {
+                        self.touch_forwarded_pointer = Some(event.pointer_id);
+                        self.touch_down_pos = Some((event.x, event.y));
+                        return self.pointer_capture(tab_idx, event);
+                    }
+                    if self.active_tool == Tool::Select
+                        && self.touch_hits_select_target(tab_idx, event.x, event.y)
+                    {
+                        self.touch_forwarded_pointer = Some(event.pointer_id);
+                        self.touch_down_pos = Some((event.x, event.y));
+                        return self.pointer_select(tab_idx, event);
+                    }
                     self.touch_tap_start = Some(Instant::now());
+                    self.touch_down_pos = Some((event.x, event.y));
                     self.touch_max_fingers = 0;
                     self.touch_moved_far = false;
                 }
@@ -1815,7 +1992,12 @@ impl UiState {
                     .iter_mut()
                     .find(|(id, _, _)| *id == event.pointer_id)
                 {
-                    if (event.x - slot.1).hypot(event.y - slot.2) > 4.0 {
+                    if let Some((x0, y0)) = self.touch_down_pos
+                        && prev_pts.len() == 1
+                        && (event.x - x0).hypot(event.y - y0) > 8.0
+                    {
+                        self.touch_moved_far = true;
+                    } else if (event.x - slot.1).hypot(event.y - slot.2) > 6.0 {
                         self.touch_moved_far = true;
                     }
                     slot.1 = event.x;
@@ -1833,7 +2015,7 @@ impl UiState {
                     let d1 = ((bx1 - ax1).hypot(by1 - ay1)).max(1.0);
                     let (mx0, my0) = ((ax0 + bx0) * 0.5, (ay0 + by0) * 0.5);
                     let (mx1, my1) = ((ax1 + bx1) * 0.5, (ay1 + by1) * 0.5);
-                    if (d1 - d0).abs() > 3.0 || (mx1 - mx0).hypot(my1 - my0) > 3.0 {
+                    if (d1 - d0).abs() > 4.0 || (mx1 - mx0).hypot(my1 - my0) > 4.0 {
                         self.touch_moved_far = true;
                     }
                     self.zoom_at(tab_idx, (d1 / d0).clamp(0.85, 1.15), mx1, my1);
@@ -1859,15 +2041,32 @@ impl UiState {
                 if self.touch_points.is_empty() {
                     if !self.touch_moved_far
                         && let Some(t0) = self.touch_tap_start.take()
-                        && t0.elapsed().as_millis() < 320
+                        && t0.elapsed().as_millis() < 350
                     {
-                        if self.touch_max_fingers == 2 {
+                        if self.touch_max_fingers == 1 {
+                            let down_ev = PointerEvent { phase: PointerPhase::Down, ..*event };
+                            let up_ev = PointerEvent { phase: PointerPhase::Up, ..*event };
+                            match self.active_tool {
+                                Tool::Text => {
+                                    self.pointer_text(tab_idx, &down_ev);
+                                    self.pointer_text(tab_idx, &up_ev);
+                                }
+                                Tool::Select => {
+                                    self.pointer_select(tab_idx, &down_ev);
+                                    self.pointer_select(tab_idx, &up_ev);
+                                }
+                                _ => {
+                                    self.finish_active_text();
+                                }
+                            }
+                        } else if self.touch_max_fingers == 2 {
                             self.undo_active();
                         } else if self.touch_max_fingers == 3 {
                             self.redo_active();
                         }
                     }
                     self.touch_tap_start = None;
+                    self.touch_down_pos = None;
                     self.touch_max_fingers = 0;
                     self.touch_moved_far = false;
                 }
@@ -2014,10 +2213,19 @@ impl UiState {
         Some((uid, (s.x1, s.y1), (s.x2, s.y2)))
     }
 
-    /// Tirador de escala de la selección (esquina inferior derecha), en unidades de página.
-    fn selection_handle(&self, tab: &NotebookTab, sel: &Selection) -> Option<(Rect, (f32, f32))> {
+    /// Tiradores de la selección (esquina proporcional, ancho derecho, alto inferior y rotación),
+    /// en unidades de página.
+    fn selection_handles(&self, tab: &NotebookTab, sel: &Selection) -> Option<SelectionHandles> {
         let b = tab.selection_bounds(sel)?;
-        Some((b, (b.x + b.w + 4.0, b.y + b.h + 4.0)))
+        let scale = self.screen_scale(tab).max(0.05);
+        let pad = 4.0 / scale;
+        Some(SelectionHandles {
+            bounds: b,
+            corner: (b.x + b.w + pad, b.y + b.h + pad),
+            right_mid: (b.x + b.w + pad, b.y + b.h * 0.5),
+            bottom_mid: (b.x + b.w * 0.5, b.y + b.h + pad),
+            rotate: (b.x + b.w * 0.5, b.y - pad - 22.0 / scale),
+        })
     }
 
     fn pointer_select(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
@@ -2026,6 +2234,84 @@ impl UiState {
                 if self.is_over_ui(tab_idx, event.x, event.y) {
                     return PointerResult::Ignored;
                 }
+                // Primero verificamos tiradores de la selección activa incluso si sobresalen del borde de la página
+                // (por ejemplo el tirador de rotación arriba de un elemento cerca del margen superior).
+                if let Some(sel) = self.selection.clone()
+                    && let Some(sel_idx) = self.tabs[tab_idx].index_of_page_id(sel.page_id)
+                    && let Some((spx, spy)) = self.screen_to_page_index(tab_idx, sel_idx, event.x, event.y)
+                {
+                    let tab = &self.tabs[tab_idx];
+                    let base_tol = if event.kind == PointerKind::Touch { 14.0 } else { 8.0 };
+                    let tol = base_tol / self.screen_scale(tab).max(0.05);
+                    if let Some((uid, (x1, y1), (x2, y2))) = self.single_selected_line(tab, &sel) {
+                        if (spx - x2).hypot(spy - y2) <= tol * 1.8 {
+                            self.finish_active_text();
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: true,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (spx - x1).hypot(spy - y1) <= tol * 1.8 {
+                            self.finish_active_text();
+                            self.select_gesture = Some(SelectGesture::LineEndpoint {
+                                uid,
+                                end_is_p2: false,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                    } else if let Some(h) = self.selection_handles(tab, &sel) {
+                        let b = h.bounds;
+                        if (spx - h.rotate.0).hypot(spy - h.rotate.1) <= tol * 1.8 {
+                            self.finish_active_text();
+                            let center = (b.x + b.w * 0.5, b.y + b.h * 0.5);
+                            let start_angle = (spy - center.1).atan2(spx - center.0);
+                            self.select_gesture = Some(SelectGesture::Rotate {
+                                center,
+                                start_angle,
+                                applied_angle: 0.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (spx - h.corner.0).hypot(spy - h.corner.1) <= tol * 1.6 {
+                            self.finish_active_text();
+                            let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
+                            self.select_gesture = Some(SelectGesture::Scale {
+                                anchor: (b.x, b.y),
+                                start_diag: diag,
+                                last_scale: 1.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (spx - h.right_mid.0).hypot(spy - h.right_mid.1) <= tol * 1.6 {
+                            self.finish_active_text();
+                            self.select_gesture = Some(SelectGesture::ScaleWidth {
+                                anchor_x: b.x,
+                                anchor_y: b.y + b.h * 0.5,
+                                start_w: b.w.max(4.0),
+                                last_scale: 1.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                        if (spx - h.bottom_mid.0).hypot(spy - h.bottom_mid.1) <= tol * 1.6 {
+                            self.finish_active_text();
+                            self.select_gesture = Some(SelectGesture::ScaleHeight {
+                                anchor_x: b.x + b.w * 0.5,
+                                anchor_y: b.y,
+                                start_h: b.h.max(4.0),
+                                last_scale: 1.0,
+                                rev: None,
+                            });
+                            return PointerResult::Consumed;
+                        }
+                    }
+                }
+
                 let tab = &self.tabs[tab_idx];
                 let editing = tab.text_boxes.editing_uid();
                 let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
@@ -2043,62 +2329,30 @@ impl UiState {
                 self.finish_active_text();
 
                 let tab = &self.tabs[tab_idx];
-                let tol = 8.0 / self.screen_scale(tab).max(0.05);
+                let base_tol = if event.kind == PointerKind::Touch { 14.0 } else { 8.0 };
+                let tol = base_tol / self.screen_scale(tab).max(0.05);
 
-                // 1. Si hay una línea/flecha seleccionada, sus 2 puntas se arrastran libremente (ángulo + longitud)
+                // 1. Arrastre dentro de la selección actual
                 if let Some(sel) = self.selection.clone()
                     && sel.page_id == page_id
+                    && let Some(h) = self.selection_handles(tab, &sel)
+                    && h.bounds.inflate(tol).contains(px, py)
                 {
-                    if let Some((uid, (x1, y1), (x2, y2))) = self.single_selected_line(tab, &sel) {
-                        if (px - x2).hypot(py - y2) <= tol * 1.8 {
-                            self.select_gesture = Some(SelectGesture::LineEndpoint {
-                                uid,
-                                end_is_p2: true,
-                                rev: None,
-                            });
-                            return PointerResult::Consumed;
-                        }
-                        if (px - x1).hypot(py - y1) <= tol * 1.8 {
-                            self.select_gesture = Some(SelectGesture::LineEndpoint {
-                                uid,
-                                end_is_p2: false,
-                                rev: None,
-                            });
-                            return PointerResult::Consumed;
-                        }
-                    }
-
-                    // Tirador de escala o arrastre dentro de la selección actual
-                    if let Some((b, (hx, hy))) = self.selection_handle(tab, &sel) {
-                        if self.single_selected_line(tab, &sel).is_none()
-                            && (px - hx).hypot(py - hy) <= tol * 1.6
-                        {
-                            let diag = (b.w.max(1.0)).hypot(b.h.max(1.0));
-                            self.select_gesture = Some(SelectGesture::Scale {
-                                anchor: (b.x, b.y),
-                                start_diag: diag,
-                                last_scale: 1.0,
-                                rev: None,
-                            });
-                            return PointerResult::Consumed;
-                        }
-                        if b.inflate(tol).contains(px, py) {
-                            let tap_edit_text = if sel.strokes.is_empty()
-                                && sel.shapes.is_empty()
-                                && sel.texts.len() == 1
-                            {
-                                Some(sel.texts[0])
-                            } else {
-                                None
-                            };
-                            self.select_gesture = Some(SelectGesture::Move {
-                                last: (px, py),
-                                rev: None,
-                                tap_edit_text,
-                            });
-                            return PointerResult::Consumed;
-                        }
-                    }
+                    let tap_edit_text = if sel.strokes.is_empty()
+                        && sel.shapes.is_empty()
+                        && sel.images.is_empty()
+                        && sel.texts.len() == 1
+                    {
+                        Some(sel.texts[0])
+                    } else {
+                        None
+                    };
+                    self.select_gesture = Some(SelectGesture::Move {
+                        last: (px, py),
+                        rev: None,
+                        tap_edit_text,
+                    });
+                    return PointerResult::Consumed;
                 }
 
                 // 2. Clic sobre un elemento: se selecciona y se puede arrastrar enseguida
@@ -2170,6 +2424,68 @@ impl UiState {
                             SelectGesture::Scale { anchor, start_diag, last_scale, rev }
                         }
                     }
+                    SelectGesture::ScaleWidth { anchor_x, anchor_y, start_w, last_scale, mut rev } => {
+                        let w = (px - anchor_x).max(6.0);
+                        let scale = (w / start_w).clamp(0.05, 20.0);
+                        let ratio = scale / last_scale;
+                        if (ratio - 1.0).abs() > 0.002
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            let xf = Xform::scale_about(anchor_x, anchor_y, ratio, 1.0);
+                            self.selection = Some(tab.transform_selection(&sel, &xf, r));
+                            SelectGesture::ScaleWidth { anchor_x, anchor_y, start_w, last_scale: scale, rev }
+                        } else {
+                            SelectGesture::ScaleWidth { anchor_x, anchor_y, start_w, last_scale, rev }
+                        }
+                    }
+                    SelectGesture::ScaleHeight { anchor_x, anchor_y, start_h, last_scale, mut rev } => {
+                        let h = (py - anchor_y).max(6.0);
+                        let scale = (h / start_h).clamp(0.05, 20.0);
+                        let ratio = scale / last_scale;
+                        if (ratio - 1.0).abs() > 0.002
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            let xf = Xform::scale_about(anchor_x, anchor_y, 1.0, ratio);
+                            self.selection = Some(tab.transform_selection(&sel, &xf, r));
+                            SelectGesture::ScaleHeight { anchor_x, anchor_y, start_h, last_scale: scale, rev }
+                        } else {
+                            SelectGesture::ScaleHeight { anchor_x, anchor_y, start_h, last_scale, rev }
+                        }
+                    }
+                    SelectGesture::Rotate { center, start_angle, applied_angle, mut rev } => {
+                        let cur_angle = (py - center.1).atan2(px - center.0);
+                        let mut target_delta = cur_angle - start_angle;
+                        while target_delta - applied_angle > std::f32::consts::PI {
+                            target_delta -= std::f32::consts::TAU;
+                        }
+                        while target_delta - applied_angle < -std::f32::consts::PI {
+                            target_delta += std::f32::consts::TAU;
+                        }
+                        if event.shift {
+                            let snap = std::f32::consts::FRAC_PI_6 * 0.5; // 15°
+                            target_delta = (target_delta / snap).round() * snap;
+                        }
+                        let step = target_delta - applied_angle;
+                        if step.abs() > 0.002
+                            && let Some(sel) = self.selection.clone()
+                        {
+                            let tab = &mut self.tabs[tab_idx];
+                            let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
+                            self.selection = Some(tab.rotate_selection(&sel, center.0, center.1, step, r));
+                            SelectGesture::Rotate {
+                                center,
+                                start_angle,
+                                applied_angle: target_delta,
+                                rev,
+                            }
+                        } else {
+                            SelectGesture::Rotate { center, start_angle, applied_angle, rev }
+                        }
+                    }
                     SelectGesture::LineEndpoint { mut uid, end_is_p2, mut rev } => {
                         let tab = &mut self.tabs[tab_idx];
                         let r = *rev.get_or_insert_with(|| tab.begin_new_revision());
@@ -2206,6 +2522,9 @@ impl UiState {
                     }
                     SelectGesture::Move { rev: Some(_), .. }
                     | SelectGesture::Scale { rev: Some(_), .. }
+                    | SelectGesture::ScaleWidth { rev: Some(_), .. }
+                    | SelectGesture::ScaleHeight { rev: Some(_), .. }
+                    | SelectGesture::Rotate { rev: Some(_), .. }
                     | SelectGesture::LineEndpoint { rev: Some(_), .. } => {
                         self.autosave_tab(tab_idx);
                     }
@@ -2923,7 +3242,7 @@ impl UiState {
     fn logo_rect(&self) -> Rect {
         Rect {
             x: 8.0,
-            y: 5.0,
+            y: TITLE_H + 5.0,
             w: 78.0,
             h: 30.0,
         }
@@ -2975,7 +3294,7 @@ impl UiState {
             let mut out = Vec::with_capacity(self.tabs.len());
             for i in 0..self.tabs.len() {
                 let w = self.tab_width(i);
-                out.push((i, Rect { x, y: 5.0, w, h: 30.0 }));
+                out.push((i, Rect { x, y: TITLE_H + 5.0, w, h: 30.0 }));
                 x += w + 6.0;
             }
             return (false, out, x);
@@ -2996,19 +3315,19 @@ impl UiState {
                 break;
             }
             let clamped_w = w.min((tabs_max_x - x).max(80.0));
-            out.push((i, Rect { x, y: 5.0, w: clamped_w, h: 30.0 }));
+            out.push((i, Rect { x, y: TITLE_H + 5.0, w: clamped_w, h: 30.0 }));
             x += clamped_w + 6.0;
         }
         (true, out, x)
     }
 
     fn tab_scroll_left_rect(&self) -> Rect {
-        Rect { x: 94.0, y: 6.0, w: 24.0, h: 28.0 }
+        Rect { x: 94.0, y: TITLE_H + 6.0, w: 24.0, h: 28.0 }
     }
 
     fn tab_scroll_right_rect(&self) -> Rect {
         let (_, _, end_x) = self.visible_tab_slots();
-        Rect { x: end_x, y: 6.0, w: 24.0, h: 28.0 }
+        Rect { x: end_x, y: TITLE_H + 6.0, w: 24.0, h: 28.0 }
     }
 
     fn ensure_tab_visible(&mut self, idx: usize) {
@@ -3046,7 +3365,7 @@ impl UiState {
         let x = if overflows { end_x + 28.0 } else { end_x };
         Rect {
             x,
-            y: 6.0,
+            y: TITLE_H + 6.0,
             w: 28.0,
             h: 28.0,
         }
@@ -3055,23 +3374,23 @@ impl UiState {
     fn export_pdf_btn_rect(&self) -> Rect {
         let save_r = self.save_btn_rect();
         Rect {
-            x: (save_r.x - 102.0).max(200.0),
-            y: 6.0,
-            w: 94.0,
+            x: (save_r.x - 120.0).max(200.0),
+            y: TITLE_H + 6.0,
+            w: 112.0,
             h: 28.0,
         }
     }
 
     fn save_btn_rect(&self) -> Rect {
         let right_offset = if self.active_tab_is_pdf() {
-            188.0
+            204.0
         } else {
-            94.0
+            110.0
         };
         Rect {
             x: (self.last_width - right_offset).max(200.0),
-            y: 6.0,
-            w: 84.0,
+            y: TITLE_H + 6.0,
+            w: 100.0,
             h: 28.0,
         }
     }
@@ -3079,7 +3398,7 @@ impl UiState {
     fn present_btn_rect(&self) -> Rect {
         Rect {
             x: (self.last_width - 96.0).max(200.0),
-            y: 6.0,
+            y: TITLE_H + 6.0,
             w: 86.0,
             h: 28.0,
         }
@@ -3088,7 +3407,7 @@ impl UiState {
     fn lang_rect(&self) -> Rect {
         Rect {
             x: (self.last_width - 270.0).max(200.0),
-            y: 6.0,
+            y: TITLE_H + 6.0,
             w: 38.0,
             h: 28.0,
         }
@@ -3097,7 +3416,7 @@ impl UiState {
     fn default_template_rect(&self) -> Rect {
         Rect {
             x: (self.last_width - 224.0).max(200.0),
-            y: 6.0,
+            y: TITLE_H + 6.0,
             w: 124.0,
             h: 28.0,
         }
@@ -3106,7 +3425,7 @@ impl UiState {
     fn theme_rect(&self) -> Rect {
         Rect {
             x: (self.last_width - 92.0).max(200.0),
-            y: 6.0,
+            y: TITLE_H + 6.0,
             w: 82.0,
             h: 28.0,
         }
@@ -3118,7 +3437,7 @@ impl UiState {
         let pill_w = 712.0;
         Rect {
             x: (self.doc_x() + (self.doc_w() - pill_w) / 2.0).max(16.0),
-            y: STRIP_H + 14.0,
+            y: HEADER_H + 14.0,
             w: pill_w,
             h: 50.0,
         }
@@ -3324,7 +3643,7 @@ impl UiState {
         let h = 18.0 + (count as f32) * 34.0;
         Rect {
             x: (self.last_width - 62.0).max(200.0),
-            y: ((self.last_height - h) * 0.5).max(112.0),
+            y: ((self.last_height - h) * 0.5).max(HEADER_H + 72.0),
             w: 46.0,
             h,
         }
@@ -3447,23 +3766,23 @@ impl UiState {
     // --- Panel lateral de páginas / índice / búsqueda ---
 
     fn sidebar_rect(&self) -> Rect {
-        Rect { x: 0.0, y: STRIP_H, w: SIDEBAR_W, h: (self.last_height - STRIP_H).max(100.0) }
+        Rect { x: 0.0, y: HEADER_H, w: SIDEBAR_W, h: (self.last_height - HEADER_H).max(100.0) }
     }
 
     fn sidebar_tab_rect(&self, i: usize) -> Rect {
         let w = (SIDEBAR_W - 16.0) / 3.0;
-        Rect { x: 8.0 + i as f32 * w, y: STRIP_H + 8.0, w: w - 4.0, h: 28.0 }
+        Rect { x: 8.0 + i as f32 * w, y: HEADER_H + 8.0, w: w - 4.0, h: 28.0 }
     }
 
     /// Zona con scroll del panel lateral (debajo de las pestañas y del buscador).
     fn sidebar_list_rect(&self) -> Rect {
-        let top = STRIP_H + 44.0 + if self.side_tab == SideTab::Search { 40.0 } else { 0.0 };
+        let top = HEADER_H + 44.0 + if self.side_tab == SideTab::Search { 40.0 } else { 0.0 };
         let bottom_pad = if self.side_tab == SideTab::Pages { 84.0 } else { 8.0 };
         Rect { x: 0.0, y: top, w: SIDEBAR_W, h: (self.last_height - top - bottom_pad).max(40.0) }
     }
 
     fn sidebar_search_rect(&self) -> Rect {
-        Rect { x: 10.0, y: STRIP_H + 44.0, w: SIDEBAR_W - 20.0, h: 30.0 }
+        Rect { x: 10.0, y: HEADER_H + 44.0, w: SIDEBAR_W - 20.0, h: 30.0 }
     }
 
     const THUMB_ROW_H: f32 = 168.0;
@@ -3562,34 +3881,34 @@ impl UiState {
 
     fn home_new_card(&self) -> Rect {
         let ox = self.home_origin_x();
-        Rect { x: ox, y: 158.0, w: 222.0, h: 84.0 }
+        Rect { x: ox, y: 184.0, w: 222.0, h: 84.0 }
     }
 
     fn home_pdf_card(&self) -> Rect {
         let ox = self.home_origin_x();
-        Rect { x: ox + 239.0, y: 158.0, w: 222.0, h: 84.0 }
+        Rect { x: ox + 239.0, y: 184.0, w: 222.0, h: 84.0 }
     }
 
     fn home_import_card(&self) -> Rect {
         let ox = self.home_origin_x();
-        Rect { x: ox + 478.0, y: 158.0, w: 106.0, h: 84.0 }
+        Rect { x: ox + 478.0, y: 184.0, w: 106.0, h: 84.0 }
     }
 
     fn home_export_card(&self) -> Rect {
         let ox = self.home_origin_x();
-        Rect { x: ox + 594.0, y: 158.0, w: 106.0, h: 84.0 }
+        Rect { x: ox + 594.0, y: 184.0, w: 106.0, h: 84.0 }
     }
 
     fn home_folder_all_rect(&self) -> Rect {
         let ox = self.home_origin_x();
-        Rect { x: ox, y: 292.0, w: 184.0, h: 32.0 }
+        Rect { x: ox, y: 318.0, w: 184.0, h: 32.0 }
     }
 
     fn home_tree_row_rect(&self, slot: usize) -> Rect {
         let ox = self.home_origin_x();
         Rect {
             x: ox,
-            y: 328.0 + (slot as f32) * 32.0,
+            y: 354.0 + (slot as f32) * 32.0,
             w: 184.0,
             h: 28.0,
         }
@@ -3600,7 +3919,7 @@ impl UiState {
         let rows = self.visible_folder_tree().len();
         Rect {
             x: ox,
-            y: 328.0 + (rows as f32) * 32.0 + 6.0,
+            y: 354.0 + (rows as f32) * 32.0 + 6.0,
             w: 184.0,
             h: 30.0,
         }
@@ -3608,7 +3927,7 @@ impl UiState {
 
     fn home_folder_back_rect(&self) -> Rect {
         let rx = self.home_origin_x() + 208.0;
-        Rect { x: rx + 412.0, y: 258.0, w: 80.0, h: 26.0 }
+        Rect { x: rx + 412.0, y: 284.0, w: 80.0, h: 26.0 }
     }
 
     /// Desplazamiento vertical de la columna derecha del Inicio (solo dentro de una carpeta).
@@ -3636,7 +3955,7 @@ impl UiState {
         let rx = self.home_origin_x() + 208.0;
         Rect {
             x: rx,
-            y: 292.0 + (slot as f32) * 44.0 - self.home_col_scroll(),
+            y: 318.0 + (slot as f32) * 44.0 - self.home_col_scroll(),
             w: 492.0,
             h: 38.0,
         }
@@ -3651,7 +3970,7 @@ impl UiState {
         };
         Rect {
             x: rx,
-            y: 292.0 + sub_offset + (slot as f32) * 44.0 - self.home_col_scroll(),
+            y: 318.0 + sub_offset + (slot as f32) * 44.0 - self.home_col_scroll(),
             w: 492.0,
             h: 38.0,
         }
@@ -3661,10 +3980,10 @@ impl UiState {
         if self.selected_folder.is_some() {
             let subs = self.direct_subfolders().len() as f32;
             let tabs = self.visible_home_tab_indices().len() as f32;
-            292.0 + (subs + tabs) * 44.0
+            318.0 + (subs + tabs) * 44.0
         } else {
             let tabs_h = (self.visible_home_tab_indices().len().max(1) as f32) * 44.0;
-            292.0 + tabs_h + 36.0
+            318.0 + tabs_h + 36.0
         }
     }
 
@@ -3738,6 +4057,17 @@ impl UiState {
                 return Some(HoverTarget::PresentExit);
             }
             return None;
+        }
+
+        // 0. Botones de ventana en la barra de título personalizada (Minimizar / Maximizar / Cerrar)
+        if self.win_close_rect().contains(x, y) {
+            return Some(HoverTarget::WinClose);
+        }
+        if self.win_maximize_rect().contains(x, y) {
+            return Some(HoverTarget::WinMaximize);
+        }
+        if self.win_minimize_rect().contains(x, y) {
+            return Some(HoverTarget::WinMinimize);
         }
 
         // 1. Barra superior (siempre visible en Home y Notebook)
@@ -4358,6 +4688,19 @@ impl UiState {
                     }
                     false
                 }
+                Some(HoverTarget::WinMinimize) => {
+                    platform::send_window_command(WindowCommand::Minimize);
+                    self.hover = None;
+                    true
+                }
+                Some(HoverTarget::WinMaximize) => {
+                    platform::send_window_command(WindowCommand::ToggleMaximize);
+                    true
+                }
+                Some(HoverTarget::WinClose) => {
+                    platform::send_window_command(WindowCommand::Close);
+                    true
+                }
                 Some(HoverTarget::Logo) => {
                     self.screen = Screen::Home;
                     self.color_picker.open = false;
@@ -4542,6 +4885,7 @@ impl UiState {
                     } else {
                         Theme::dark()
                     };
+                    platform::set_window_dark_mode(self.theme.is_dark);
                     if let Some(lib) = &self.library {
                         lib.set_pref("ui_theme", if self.theme.is_dark { "dark" } else { "light" });
                     }
@@ -4575,6 +4919,7 @@ impl UiState {
                         self.last_left_tool = tool;
                     } else if matches!(tool, Tool::Text | Tool::Eraser) {
                         self.last_aux_tool = tool;
+                        self.last_aux_items = self.aux_items_for(tool);
                     }
                     self.active_tool = tool;
                     self.color_picker.open = false;
@@ -5640,7 +5985,11 @@ impl UiState {
     /// Cursor según lo que hay debajo del puntero.
     pub fn cursor_at(&self, x: f32, y: f32) -> CursorKind {
         let Some(idx) = self.active_idx() else {
-            return if self.hit_test(x, y).is_some() { CursorKind::Hand } else { CursorKind::Arrow };
+            return match self.hit_test(x, y) {
+                Some(HoverTarget::WinMinimize | HoverTarget::WinMaximize | HoverTarget::WinClose)
+                | None => CursorKind::Arrow,
+                Some(_) => CursorKind::Hand,
+            };
         };
         if self.is_over_ui(idx, x, y) {
             if self.export_dialog.as_ref().is_some_and(|_| self.export_range_input_rect().contains(x, y))
@@ -5648,31 +5997,49 @@ impl UiState {
             {
                 return CursorKind::IBeam;
             }
-            return if self.hit_test(x, y).is_some() { CursorKind::Hand } else { CursorKind::Arrow };
+            return match self.hit_test(x, y) {
+                Some(HoverTarget::WinMinimize | HoverTarget::WinMaximize | HoverTarget::WinClose)
+                | None => CursorKind::Arrow,
+                Some(_) => CursorKind::Hand,
+            };
         }
-        let Some((index, px, py)) = self.screen_to_page(idx, x, y) else { return CursorKind::Arrow };
+        let tab = &self.tabs[idx];
+        if self.active_tool == Tool::Select
+            && let Some(sel) = &self.selection
+            && let Some(sel_idx) = tab.index_of_page_id(sel.page_id)
+            && let Some((spx, spy)) = self.screen_to_page_index(idx, sel_idx, x, y)
+        {
+            let tol = 8.0 / self.screen_scale(tab).max(0.05);
+            if let Some((_, (x1, y1), (x2, y2))) = self.single_selected_line(tab, sel) {
+                if (spx - x1).hypot(spy - y1) <= tol * 1.8 || (spx - x2).hypot(spy - y2) <= tol * 1.8 {
+                    return CursorKind::Hand;
+                }
+            } else if let Some(h) = self.selection_handles(tab, sel) {
+                if (spx - h.rotate.0).hypot(spy - h.rotate.1) <= tol * 1.8 {
+                    return CursorKind::Hand;
+                }
+                if (spx - h.corner.0).hypot(spy - h.corner.1) <= tol * 1.6 {
+                    return CursorKind::ResizeDiagonal;
+                }
+                if (spx - h.right_mid.0).hypot(spy - h.right_mid.1) <= tol * 1.6 {
+                    return CursorKind::ResizeEW;
+                }
+                if (spx - h.bottom_mid.0).hypot(spy - h.bottom_mid.1) <= tol * 1.6 {
+                    return CursorKind::ResizeNS;
+                }
+                if h.bounds.inflate(tol).contains(spx, spy) {
+                    return CursorKind::Move;
+                }
+            }
+        }
+        let Some((_, _, _)) = self.screen_to_page(idx, x, y) else { return CursorKind::Arrow };
         if self.capture_mode && self.active_tab_is_pdf() {
             return CursorKind::Cross;
         }
-        let tab = &self.tabs[idx];
         match self.active_tool {
             Tool::Pen | Tool::Shapes | Tool::Eraser => CursorKind::Cross,
             Tool::Text => CursorKind::IBeam,
-            Tool::Select => {
-                if let Some(sel) = &self.selection
-                    && Some(sel.page_id) == tab.page_id(index)
-                    && let Some((b, (hx, hy))) = self.selection_handle(tab, sel)
-                {
-                    let tol = 8.0 / self.screen_scale(tab).max(0.05);
-                    if (px - hx).hypot(py - hy) <= tol * 1.6 {
-                        return CursorKind::ResizeDiagonal;
-                    }
-                    if b.inflate(tol).contains(px, py) {
-                        return CursorKind::Move;
-                    }
-                }
-                CursorKind::Arrow
-            }
+            Tool::Select => CursorKind::Arrow,
         }
     }
 
@@ -5681,6 +6048,10 @@ impl UiState {
         let (w, h) = painter.size();
         self.last_width = w;
         self.last_height = h;
+        if self.show_aux_panel() {
+            self.last_aux_tool = self.active_tool;
+            self.last_aux_items = self.aux_items_for(self.active_tool);
+        }
         let t = self.theme;
 
         // Ajustar al ancho automáticamente la primera vez que se muestra cualquier cuaderno o PDF
@@ -5911,16 +6282,89 @@ impl UiState {
 
     fn draw_top_strip(&self, painter: &Painter, w: f32) {
         let t = self.theme;
-        painter.fill_rounded_rect(
-            Rect { x: 0.0, y: 0.0, w, h: STRIP_H },
-            0.0,
+        painter.fill_rect(
+            Rect { x: 0.0, y: 0.0, w, h: HEADER_H },
             t.strip_bg,
         );
-        painter.fill_rounded_rect(
-            Rect { x: 0.0, y: STRIP_H - 1.0, w, h: 1.0 },
-            0.0,
+        painter.fill_rect(
+            Rect { x: 0.0, y: HEADER_H - 1.0, w, h: 1.0 },
             t.border,
         );
+
+        // 0. Barra de título moderna integrada (logo + "GraphitePDF" + Minimizar / Maximizar / Cerrar)
+        let title_icon = Rect { x: 12.0, y: 8.0, w: 18.0, h: 18.0 };
+        if !painter.draw_app_logo(title_icon) {
+            painter.draw_text("G", title_icon, 13.0, true, TextAlign::Center, t.text_primary);
+        }
+        painter.draw_text(
+            "GraphitePDF",
+            Rect { x: 37.0, y: 0.0, w: 180.0, h: TITLE_H },
+            13.0,
+            true,
+            TextAlign::Left,
+            t.text_primary,
+        );
+
+        // Nombre del cuaderno/documento seleccionado centrado en la barra de título
+        if let Screen::Notebook(idx) = self.screen
+            && let Some(tab) = self.tabs.get(idx)
+        {
+            let side_pad = 168.0_f32;
+            let center_w = w - side_pad * 2.0;
+            if center_w >= 80.0 {
+                let max_chars = ((center_w / 7.4).floor() as usize).max(8);
+                let centered_title = truncate_ellipsis(&tab.title, max_chars);
+                painter.draw_text(
+                    &centered_title,
+                    Rect { x: side_pad, y: 0.0, w: center_w, h: TITLE_H },
+                    12.5,
+                    true,
+                    TextAlign::Center,
+                    t.text_primary,
+                );
+            }
+        }
+
+        let min_r = self.win_minimize_rect();
+        if self.hover == Some(HoverTarget::WinMinimize) {
+            painter.fill_rect(min_r, t.btn_hover);
+        }
+        let mcx = min_r.x + min_r.w * 0.5;
+        let mcy = min_r.y + min_r.h * 0.5;
+        painter.draw_line_round(mcx - 5.0, mcy, mcx + 5.0, mcy, 1.15, t.text_primary);
+
+        let max_r = self.win_maximize_rect();
+        if self.hover == Some(HoverTarget::WinMaximize) {
+            painter.fill_rect(max_r, t.btn_hover);
+        }
+        let xcx = max_r.x + max_r.w * 0.5;
+        let xcy = max_r.y + max_r.h * 0.5;
+        if platform::window_is_maximized() {
+            // Ícono Restaurar (dos cuadrados superpuestos estilo Windows 11)
+            let back = Rect { x: xcx - 3.0, y: xcy - 5.0, w: 8.0, h: 8.0 };
+            painter.stroke_rounded_rect(back, 1.2, t.text_primary, 1.1);
+            let front = Rect { x: xcx - 5.0, y: xcy - 3.0, w: 8.0, h: 8.0 };
+            painter.fill_rounded_rect(
+                front,
+                1.2,
+                if self.hover == Some(HoverTarget::WinMaximize) { t.btn_hover } else { t.strip_bg },
+            );
+            painter.stroke_rounded_rect(front, 1.2, t.text_primary, 1.1);
+        } else {
+            let box_r = Rect { x: xcx - 4.5, y: xcy - 4.5, w: 9.0, h: 9.0 };
+            painter.stroke_rounded_rect(box_r, 1.4, t.text_primary, 1.1);
+        }
+
+        let close_r = self.win_close_rect();
+        let close_hover = self.hover == Some(HoverTarget::WinClose);
+        if close_hover {
+            painter.fill_rect(close_r, Color::from_hex(0xE81123));
+        }
+        let ccx = close_r.x + close_r.w * 0.5;
+        let ccy = close_r.y + close_r.h * 0.5;
+        let close_fg = if close_hover { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+        painter.draw_line_round(ccx - 4.5, ccy - 4.5, ccx + 4.5, ccy + 4.5, 1.2, close_fg);
+        painter.draw_line_round(ccx + 4.5, ccy - 4.5, ccx - 4.5, ccy + 4.5, 1.2, close_fg);
 
         // 1. Botón Inicio con el logo real de la app + texto "Inicio"
         let logo = self.logo_rect();
@@ -5982,12 +6426,15 @@ impl UiState {
             let is_hover = self.hover == Some(HoverTarget::Tab(i))
                 || self.hover == Some(HoverTarget::TabClose(i));
 
-            if is_active {
-                painter.fill_rounded_rect(r, 8.0, t.pill_bg);
-                painter.stroke_rounded_rect(r, 8.0, t.border, 1.0);
+            let (tab_bg, tab_border) = if is_active {
+                (t.tab_active_bg, t.tab_active_border)
             } else if is_hover {
-                painter.fill_rounded_rect(r, 8.0, t.btn_hover);
-            }
+                (t.btn_hover, t.tab_active_border)
+            } else {
+                (t.tab_inactive_bg, t.tab_inactive_border)
+            };
+            painter.fill_rounded_rect(r, 8.0, tab_bg);
+            painter.stroke_rounded_rect(r, 8.0, tab_border, 1.0);
 
             let title_rect = Rect {
                 x: r.x + 12.0,
@@ -6038,7 +6485,7 @@ impl UiState {
         }
         draw_icon_sized(painter, Icon::Plus, nr, 18.0, t.text_muted);
 
-        // 3.3 Botón "Exportar PDF" únicamente en cuadernos propios (no cuando ya estamos viendo un PDF)
+        // 3.3 Botón "Exportar PDF"
         if self.show_export_pdf_btn() {
             let er = self.export_pdf_btn_rect();
             let er_bg = if self.hover == Some(HoverTarget::ExportPdfBtn) {
@@ -6048,12 +6495,19 @@ impl UiState {
             };
             painter.fill_rounded_rect(er, 8.0, er_bg);
             painter.stroke_rounded_rect(er, 8.0, t.border, 1.0);
+            draw_icon_sized(
+                painter,
+                Icon::Export,
+                Rect { x: er.x + 8.0, y: er.y + 5.0, w: 18.0, h: 18.0 },
+                15.0,
+                t.text_primary,
+            );
             painter.draw_text(
                 l.tr("Exportar PDF", "Export PDF"),
-                er,
+                Rect { x: er.x + 28.0, y: er.y, w: er.w - 34.0, h: er.h },
                 11.5,
                 false,
-                TextAlign::Center,
+                TextAlign::Left,
                 t.text_primary,
             );
         }
@@ -6078,7 +6532,21 @@ impl UiState {
             };
             painter.fill_rounded_rect(sr, 8.0, sr_bg);
             painter.stroke_rounded_rect(sr, 8.0, sr_border, 1.0);
-            painter.draw_text(sr_label, sr, 11.5, tab.dirty, TextAlign::Center, sr_fg);
+            draw_icon_sized(
+                painter,
+                Icon::Save,
+                Rect { x: sr.x + 8.0, y: sr.y + 5.0, w: 18.0, h: 18.0 },
+                15.0,
+                sr_fg,
+            );
+            painter.draw_text(
+                sr_label,
+                Rect { x: sr.x + 28.0, y: sr.y, w: sr.w - 34.0, h: sr.h },
+                11.5,
+                tab.dirty,
+                TextAlign::Left,
+                sr_fg,
+            );
         }
 
         // 3.5 Botón "Presentar" (F11) únicamente cuando hay un PDF abierto
@@ -6209,7 +6677,8 @@ impl UiState {
                     painter.fill_circle(px, py, 6.5, Color::from_hex(0xFFFFFF));
                     painter.stroke_circle(px, py, 6.5, t.accent, 2.0);
                 }
-            } else if let Some((b, (hx, hy))) = self.selection_handle(tab, sel) {
+            } else if let Some(h) = self.selection_handles(tab, sel) {
+                let b = h.bounds;
                 let r = Rect {
                     x: rect.x + b.x * sx - 4.0,
                     y: rect.y + b.y * sy - 4.0,
@@ -6218,9 +6687,56 @@ impl UiState {
                 };
                 painter.fill_rect(r, t.accent.with_alpha(0.06));
                 painter.stroke_rect_styled(r, t.accent, 1.5, true);
-                let (hx, hy) = to_screen(hx, hy);
-                painter.fill_circle(hx, hy, 6.5, Color::from_hex(0xFFFFFF));
-                painter.stroke_circle(hx, hy, 6.5, t.accent, 2.0);
+
+                // Tallo y tirador superior de rotación
+                let (rx, ry) = to_screen(h.rotate.0, h.rotate.1);
+                painter.draw_line_round(r.x + r.w * 0.5, r.y, rx, ry + 7.5, 1.5, t.accent);
+                painter.fill_circle(rx, ry, 7.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_circle(rx, ry, 7.5, t.accent, 2.0);
+                // Pequeño arco de flecha circular dentro del tirador de rotación
+                let arc: Vec<(f32, f32)> = (0..=8)
+                    .map(|k| {
+                        let a = -std::f32::consts::FRAC_PI_2 + (k as f32 / 8.0) * (std::f32::consts::TAU * 0.72);
+                        (rx + a.cos() * 3.5, ry + a.sin() * 3.5)
+                    })
+                    .collect();
+                painter.stroke_polyline(&arc, 1.4, t.accent, false, false);
+                if let Some(&(ex, ey)) = arc.last() {
+                    painter.fill_circle(ex, ey, 1.4, t.accent);
+                }
+
+                // Insignia de grados en vivo mientras se rota
+                if let Some(SelectGesture::Rotate { applied_angle, .. }) = &self.select_gesture {
+                    let deg = applied_angle.to_degrees().round() as i32;
+                    let badge = Rect { x: rx - 22.0, y: ry - 30.0, w: 44.0, h: 19.0 };
+                    painter.fill_rounded_rect(badge, 6.0, t.pill_bg);
+                    painter.stroke_rounded_rect(badge, 6.0, t.border, 1.0);
+                    painter.draw_text(
+                        &format!("{deg}°"),
+                        badge,
+                        10.5,
+                        true,
+                        TextAlign::Center,
+                        t.text_primary,
+                    );
+                }
+
+                // Tirador derecho (solo ancho)
+                let (rmx, rmy) = to_screen(h.right_mid.0, h.right_mid.1);
+                let rw = Rect { x: rmx - 3.5, y: rmy - 8.0, w: 7.0, h: 16.0 };
+                painter.fill_rounded_rect(rw, 3.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_rounded_rect(rw, 3.5, t.accent, 1.8);
+
+                // Tirador inferior (solo alto)
+                let (bmx, bmy) = to_screen(h.bottom_mid.0, h.bottom_mid.1);
+                let bh = Rect { x: bmx - 8.0, y: bmy - 3.5, w: 16.0, h: 7.0 };
+                painter.fill_rounded_rect(bh, 3.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_rounded_rect(bh, 3.5, t.accent, 1.8);
+
+                // Tirador inferior derecho (escala proporcional)
+                let (cx, cy) = to_screen(h.corner.0, h.corner.1);
+                painter.fill_circle(cx, cy, 6.5, Color::from_hex(0xFFFFFF));
+                painter.stroke_circle(cx, cy, 6.5, t.accent, 2.0);
             }
         }
 
@@ -6687,7 +7203,7 @@ impl UiState {
         // 3.5 Panel auxiliar: texto (negrita/subrayado/tachado/tamaño), borrador (modo) o acciones de selección
         if self.show_aux_panel() || self.aux_anim > 0.01 {
             let panel_tool = self.aux_panel_tool();
-            let items = self.aux_items_for(panel_tool);
+            let items = self.aux_items();
             if !items.is_empty() {
                 let ease = ease_out_cubic(self.aux_anim);
                 let slide_x = -68.0 * (1.0 - ease);
@@ -7380,7 +7896,7 @@ impl UiState {
         // Encabezado del Menú de Inicio
         painter.draw_text(
             "GraphitePDF",
-            Rect { x: ox, y: 74.0, w: 700.0, h: 36.0 },
+            Rect { x: ox, y: 100.0, w: 700.0, h: 36.0 },
             26.0,
             true,
             TextAlign::Left,
@@ -7391,7 +7907,7 @@ impl UiState {
                 "Arrastrá cuadernos o carpetas para organizar · clic derecho o ✎ para renombrar",
                 "Drag notebooks or folders to organize · right-click or ✎ to rename",
             ),
-            Rect { x: ox, y: 112.0, w: 700.0, h: 22.0 },
+            Rect { x: ox, y: 138.0, w: 700.0, h: 22.0 },
             13.0,
             false,
             TextAlign::Left,
@@ -7520,7 +8036,7 @@ impl UiState {
         // --- Columna izquierda: Árbol expandible de carpetas ---
         painter.draw_text(
             l.tr("Carpetas", "Folders"),
-            Rect { x: ox, y: 262.0, w: 184.0, h: 22.0 },
+            Rect { x: ox, y: 288.0, w: 184.0, h: 22.0 },
             13.0,
             true,
             TextAlign::Left,
@@ -7680,7 +8196,7 @@ impl UiState {
             let header = truncate_ellipsis(&folder_name, 38);
             painter.draw_text(
                 &header,
-                Rect { x: rx, y: 260.0, w: 400.0, h: 24.0 },
+                Rect { x: rx, y: 286.0, w: 400.0, h: 24.0 },
                 14.5,
                 true,
                 TextAlign::Left,
@@ -7703,7 +8219,7 @@ impl UiState {
 
             let subs = self.direct_subfolders();
             // La columna se desplaza con la rueda dentro de la carpeta
-            painter.push_clip(Rect { x: rx - 4.0, y: 288.0, w: 504.0, h: (self.last_height - 288.0).max(10.0) });
+            painter.push_clip(Rect { x: rx - 4.0, y: 314.0, w: 504.0, h: (self.last_height - 314.0).max(10.0) });
             for (slot, sub) in subs.iter().enumerate() {
                 let sr = self.home_subfolder_card(slot);
                 let sub_hover = matches!(
@@ -7825,7 +8341,7 @@ impl UiState {
                         "Esta carpeta está vacía. Creá un cuaderno o arrastrá archivos acá.",
                         "This folder is empty. Create a notebook or drop files here.",
                     ),
-                    Rect { x: rx, y: 298.0, w: 492.0, h: 28.0 },
+                    Rect { x: rx, y: 324.0, w: 492.0, h: 28.0 },
                     12.5,
                     false,
                     TextAlign::Left,
@@ -7836,7 +8352,7 @@ impl UiState {
             // Vista raíz ("Todos los archivos"): Abiertos ahora + Recientes
             painter.draw_text(
                 l.tr("Abiertos ahora", "Open now"),
-                Rect { x: rx, y: 262.0, w: 492.0, h: 22.0 },
+                Rect { x: rx, y: 288.0, w: 492.0, h: 22.0 },
                 13.0,
                 true,
                 TextAlign::Left,
@@ -7846,7 +8362,7 @@ impl UiState {
             if visible_tabs.is_empty() {
                 painter.draw_text(
                     l.tr("No hay pestañas abiertas.", "No open tabs."),
-                    Rect { x: rx, y: 292.0, w: 492.0, h: 32.0 },
+                    Rect { x: rx, y: 318.0, w: 492.0, h: 32.0 },
                     12.5,
                     false,
                     TextAlign::Left,

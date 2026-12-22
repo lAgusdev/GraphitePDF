@@ -44,6 +44,8 @@ pub struct ShapeData {
     /// Color de relleno (solo figuras cerradas).
     pub fill_hex: Option<u32>,
     pub dashed: bool,
+    /// Rotación en radianes alrededor del centro (figuras cerradas).
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -62,6 +64,8 @@ pub struct TextBoxData {
     pub strikethrough: bool,
     /// Ancho de ajuste de línea en unidades de página (`0` = automático).
     pub width: f32,
+    /// Rotación en radianes alrededor del centro del cuadro.
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -76,6 +80,8 @@ pub struct ImageData {
     pub w: f32,
     pub h: f32,
     pub png_bytes: Arc<Vec<u8>>,
+    /// Rotación en radianes alrededor del centro de la imagen.
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }

@@ -455,6 +455,16 @@ fn ellipse_path(ops: &mut Vec<Operation>, cx: f32, cy: f32, rx: f32, ry: f32) {
     ops.push(op("h", vec![]));
 }
 
+fn push_pdf_rotation(ops: &mut Vec<Operation>, cx: f32, cy: f32, angle: f32) {
+    if angle.abs() < 1e-4 {
+        return;
+    }
+    let (s, c) = angle.sin_cos();
+    let tx = cx - cx * c + cy * s;
+    let ty = cy - cx * s - cy * c;
+    ops.push(op("cm", vec![f(c), f(s), f(-s), f(c), f(tx), f(ty)]));
+}
+
 fn gs(name: &str) -> Operation {
     op("gs", vec![Object::Name(name.as_bytes().to_vec())])
 }
@@ -552,6 +562,7 @@ fn overlay_ops(
             *next_img_idx += 1;
             page_xobjs.push((name.clone(), obj_id));
             ops.push(op("q", vec![]));
+            push_pdf_rotation(&mut ops, img.x + img.w * 0.5, img.y + img.h * 0.5, img.rotation);
             ops.push(op(
                 "cm",
                 vec![
@@ -632,6 +643,9 @@ fn shape_ops(ops: &mut Vec<Operation>, sh: &ShapeData, print_friendly: bool) {
     };
 
     ops.push(op("q", vec![]));
+    if matches!(sh.kind, 2..=4) {
+        push_pdf_rotation(ops, rx + rw * 0.5, ry + rh * 0.5, sh.rotation);
+    }
     // Relleno translúcido de figuras cerradas
     if let Some(fill) = sh.fill_hex
         && matches!(sh.kind, 2..=4)
@@ -722,6 +736,16 @@ fn text_ops(ops: &mut Vec<Operation>, tb: &TextBoxData, fonts: &mut FontSet, pri
     let lines = platform::text_lines(&tb.text, tb.font_size, tb.bold, wrap);
     let utf16: Vec<u16> = tb.text.encode_utf16().collect();
     let (r, g, b) = ink_color(tb.color_hex, print_friendly);
+    let rotated = tb.rotation.abs() >= 1e-4;
+    if rotated {
+        let m = platform::measure_text(&tb.text, tb.font_size, tb.bold, wrap);
+        let tw = if tb.width > 0.0 { wrap } else { m.width.max(20.0) };
+        let th = m.height.max(tb.font_size * 1.33);
+        let cx = tb.x + TEXT_PAD + tw * 0.5;
+        let cy = tb.y + TEXT_PAD + th * 0.5;
+        ops.push(op("q", vec![]));
+        push_pdf_rotation(ops, cx, cy, tb.rotation);
+    }
     ops.push(op("rg", vec![f(r), f(g), f(b)]));
 
     let fallback_lines;
@@ -797,6 +821,9 @@ fn text_ops(ops: &mut Vec<Operation>, tb: &TextBoxData, fonts: &mut FontSet, pri
             }
         }
     }
+    if rotated {
+        ops.push(op("Q", vec![]));
+    }
 }
 
 #[cfg(test)]
@@ -841,6 +868,7 @@ mod tests {
                 underline: true,
                 strikethrough: false,
                 width: 0.0,
+                rotation: 0.0,
                 created_rev: 1,
                 deleted_rev: None,
             }],

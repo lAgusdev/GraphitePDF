@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 use graphite_core::ShapeData;
 use platform::{Color, Painter, Rect};
 
-use crate::geometry::{Xform, dist_point_to_ellipse, dist_point_to_polyline, point_in_polygon};
+use crate::geometry::{
+    Xform, dist_point_to_ellipse, dist_point_to_polyline, point_in_polygon, rotate_point,
+    rotated_rect_bounds,
+};
 
 const SHAPE_HOLD_DELAY: Duration = Duration::from_millis(350);
 /// Opacidad del relleno de figuras cerradas (igual en pantalla y en el PDF exportado).
@@ -93,6 +96,8 @@ pub struct Shape {
     pub stroke_width: f32,
     pub fill_hex: Option<u32>,
     pub dashed: bool,
+    /// Rotación en radianes alrededor del centro (figuras cerradas).
+    pub rotation: f32,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -111,6 +116,7 @@ impl Shape {
             stroke_width: d.stroke_width,
             fill_hex: d.fill_hex,
             dashed: d.dashed,
+            rotation: d.rotation,
             created_rev: d.created_rev,
             deleted_rev: d.deleted_rev,
         }
@@ -129,6 +135,7 @@ impl Shape {
             stroke_width: self.stroke_width,
             fill_hex: self.fill_hex,
             dashed: self.dashed,
+            rotation: self.rotation,
             created_rev: self.created_rev,
             deleted_rev: self.deleted_rev,
         }
@@ -147,7 +154,7 @@ impl Shape {
         }
     }
 
-    /// Caja contenedora en unidades de página (incluye grosor y puntas de flecha).
+    /// Caja contenedora en unidades de página (incluye grosor, rotación y puntas de flecha).
     pub fn bounds(&self) -> Rect {
         let extra = self.stroke_width * 0.5
             + if matches!(self.kind, ShapeKind::Arrow | ShapeKind::DoubleArrow) {
@@ -155,7 +162,12 @@ impl Shape {
             } else {
                 0.0
             };
-        self.norm_rect().inflate(extra + 1.0)
+        let base = if self.kind.is_closed() {
+            rotated_rect_bounds(self.norm_rect(), self.rotation)
+        } else {
+            self.norm_rect()
+        };
+        base.inflate(extra + 1.0)
     }
 
     /// Vértices del triángulo (isósceles inscrito en la caja).
@@ -172,6 +184,11 @@ impl Shape {
     /// Distancia de `(x, y)` al trazo de la forma (0 si cae dentro de una figura rellena).
     pub fn distance_to(&self, x: f32, y: f32) -> f32 {
         let r = self.norm_rect();
+        let (x, y) = if self.kind.is_closed() && self.rotation.abs() > 1e-4 {
+            rotate_point(x, y, r.x + r.w * 0.5, r.y + r.h * 0.5, -self.rotation)
+        } else {
+            (x, y)
+        };
         match self.kind {
             ShapeKind::Line | ShapeKind::Arrow | ShapeKind::DoubleArrow => {
                 dist_point_to_polyline(x, y, &[(self.x1, self.y1), (self.x2, self.y2)], false)
@@ -219,6 +236,28 @@ impl Shape {
         self.x2 = x2;
         self.y2 = y2;
         self.stroke_width = (self.stroke_width * xf.width_scale()).clamp(0.3, 120.0);
+    }
+
+    fn apply_rotation(&mut self, cx: f32, cy: f32, angle: f32) {
+        if self.kind.is_closed() {
+            let mx = (self.x1 + self.x2) * 0.5;
+            let my = (self.y1 + self.y2) * 0.5;
+            let (nx, ny) = rotate_point(mx, my, cx, cy, angle);
+            let dx = nx - mx;
+            let dy = ny - my;
+            self.x1 += dx;
+            self.y1 += dy;
+            self.x2 += dx;
+            self.y2 += dy;
+            self.rotation = (self.rotation + angle).rem_euclid(std::f32::consts::TAU);
+        } else {
+            let (x1, y1) = rotate_point(self.x1, self.y1, cx, cy, angle);
+            let (x2, y2) = rotate_point(self.x2, self.y2, cx, cy, angle);
+            self.x1 = x1;
+            self.y1 = y1;
+            self.x2 = x2;
+            self.y2 = y2;
+        }
     }
 }
 
@@ -277,6 +316,7 @@ impl ShapeLayer {
             stroke_width,
             fill_hex: if kind.is_closed() { fill_hex } else { None },
             dashed,
+            rotation: 0.0,
             created_rev: 0,
             deleted_rev: None,
         });
@@ -512,6 +552,25 @@ impl ShapeLayer {
         out
     }
 
+    pub fn rotate(
+        &mut self,
+        uids: &[u64],
+        cx: f32,
+        cy: f32,
+        angle: f32,
+        rev: u64,
+        next_uid: &mut u64,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        for &uid in uids {
+            if let Some(i) = self.copy_on_write(uid, rev, next_uid) {
+                self.shapes[i].apply_rotation(cx, cy, angle);
+                out.push(self.shapes[i].uid);
+            }
+        }
+        out
+    }
+
     /// Cambia color, relleno y/o estilo de línea (copia-en-escritura, se puede deshacer).
     pub fn restyle(
         &mut self,
@@ -649,24 +708,36 @@ impl ShapeLayer {
                     }
                 }
                 ShapeKind::Rect => {
-                    if let Some(f) = fill {
-                        painter.fill_rect(rect, f);
-                    }
-                    painter.stroke_rect_styled(rect, color, width, s.dashed);
+                    let cx = rect.x + rect.w * 0.5;
+                    let cy = rect.y + rect.h * 0.5;
+                    painter.with_rotation(cx, cy, s.rotation, || {
+                        if let Some(f) = fill {
+                            painter.fill_rect(rect, f);
+                        }
+                        painter.stroke_rect_styled(rect, color, width, s.dashed);
+                    });
                 }
                 ShapeKind::Circle => {
-                    if let Some(f) = fill {
-                        painter.fill_ellipse(rect, f);
-                    }
-                    painter.stroke_ellipse_styled(rect, color, width, s.dashed);
+                    let cx = rect.x + rect.w * 0.5;
+                    let cy = rect.y + rect.h * 0.5;
+                    painter.with_rotation(cx, cy, s.rotation, || {
+                        if let Some(f) = fill {
+                            painter.fill_ellipse(rect, f);
+                        }
+                        painter.stroke_ellipse_styled(rect, color, width, s.dashed);
+                    });
                 }
                 ShapeKind::Triangle => {
+                    let cx = rect.x + rect.w * 0.5;
+                    let cy = rect.y + rect.h * 0.5;
                     let pts: Vec<(f32, f32)> =
                         s.triangle_points().iter().map(|&(x, y)| to_screen(x, y)).collect();
-                    if let Some(f) = fill {
-                        painter.fill_polygon(&pts, f);
-                    }
-                    painter.stroke_polyline(&pts, width, color, true, s.dashed);
+                    painter.with_rotation(cx, cy, s.rotation, || {
+                        if let Some(f) = fill {
+                            painter.fill_polygon(&pts, f);
+                        }
+                        painter.stroke_polyline(&pts, width, color, true, s.dashed);
+                    });
                 }
             }
         };
@@ -750,6 +821,7 @@ mod tests {
             stroke_width: 2.0,
             fill_hex: fill,
             dashed: false,
+            rotation: 0.0,
             created_rev: 1,
             deleted_rev: None,
         }
