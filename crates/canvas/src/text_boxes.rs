@@ -18,6 +18,8 @@ pub struct TextBox {
     pub color_hex: u32,
     pub font_size: f32,
     pub bold: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
     /// Ancho de ajuste de línea (`0` = automático).
     pub width: f32,
     pub created_rev: u64,
@@ -35,6 +37,8 @@ impl TextBox {
             color_hex: d.color_hex,
             font_size: d.font_size,
             bold: d.bold,
+            underline: d.underline,
+            strikethrough: d.strikethrough,
             width: d.width,
             created_rev: d.created_rev,
             deleted_rev: d.deleted_rev,
@@ -51,6 +55,8 @@ impl TextBox {
             color_hex: self.color_hex,
             font_size: self.font_size,
             bold: self.bold,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
             width: self.width,
             created_rev: self.created_rev,
             deleted_rev: self.deleted_rev,
@@ -282,6 +288,8 @@ impl TextBoxLayer {
         color_hex: u32,
         font_size: f32,
         bold: bool,
+        underline: bool,
+        strikethrough: bool,
         rev: u64,
         uid: u64,
     ) {
@@ -294,6 +302,8 @@ impl TextBoxLayer {
             color_hex,
             font_size,
             bold,
+            underline,
+            strikethrough,
             width: 0.0,
             created_rev: rev,
             deleted_rev: None,
@@ -330,6 +340,8 @@ impl TextBoxLayer {
             color_hex,
             font_size,
             bold: false,
+            underline: false,
+            strikethrough: false,
             width: 0.0,
             created_rev: rev,
             deleted_rev: None,
@@ -609,10 +621,23 @@ impl TextBoxLayer {
     }
 
     /// Cambia negrita / tamaño / color del cuadro en edición.
-    pub fn style_active(&mut self, bold: Option<bool>, font_size: Option<f32>, color: Option<u32>) -> bool {
+    pub fn style_active(
+        &mut self,
+        bold: Option<bool>,
+        underline: Option<bool>,
+        strikethrough: Option<bool>,
+        font_size: Option<f32>,
+        color: Option<u32>,
+    ) -> bool {
         let Some((_, b)) = self.active_mut() else { return false };
         if let Some(v) = bold {
             b.bold = v;
+        }
+        if let Some(v) = underline {
+            b.underline = v;
+        }
+        if let Some(v) = strikethrough {
+            b.strikethrough = v;
         }
         if let Some(v) = font_size {
             b.font_size = v.clamp(6.0, 160.0);
@@ -718,11 +743,14 @@ impl TextBoxLayer {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn restyle(
         &mut self,
         uids: &[u64],
         color: Option<u32>,
         bold: Option<bool>,
+        underline: Option<bool>,
+        strikethrough: Option<bool>,
         font_size: Option<f32>,
         rev: u64,
         next_uid: &mut u64,
@@ -736,6 +764,12 @@ impl TextBoxLayer {
                 }
                 if let Some(v) = bold {
                     b.bold = v;
+                }
+                if let Some(v) = underline {
+                    b.underline = v;
+                }
+                if let Some(v) = strikethrough {
+                    b.strikethrough = v;
                 }
                 if let Some(v) = font_size {
                     b.font_size = v.clamp(6.0, 160.0);
@@ -861,13 +895,15 @@ impl TextBoxLayer {
                 }
             }
 
-            painter.draw_text_block(
+            painter.draw_text_block_styled(
                 &tb.text,
                 origin_x,
                 origin_y,
                 wrap * scale,
                 font_px,
                 tb.bold,
+                tb.underline,
+                tb.strikethrough,
                 Color::from_hex(tb.color_hex),
             );
 
@@ -897,7 +933,7 @@ mod tests {
 
     fn editing_layer(text: &str) -> TextBoxLayer {
         let mut l = TextBoxLayer::new();
-        l.new_box(0, 0.0, 0.0, 0, 16.0, false, 1, 1);
+        l.new_box(0, 0.0, 0.0, 0, 16.0, false, false, false, 1, 1);
         l.insert_str(text);
         l
     }
@@ -954,7 +990,7 @@ mod tests {
     #[test]
     fn new_empty_box_disappears() {
         let mut l = TextBoxLayer::new();
-        l.new_box(0, 0.0, 0.0, 0, 16.0, false, 1, 1);
+        l.new_box(0, 0.0, 0.0, 0, 16.0, false, false, false, 1, 1);
         assert_eq!(l.finish_editing(), FinishOutcome::Unchanged);
         assert!(l.boxes.is_empty());
     }

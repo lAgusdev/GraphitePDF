@@ -3,7 +3,7 @@ use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::model::{
-    BLANK_PAGE_SIZE, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PageVersion, PointData,
+    BLANK_PAGE_SIZE, ImageData, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PageVersion, PointData,
     ShapeData, StrokeData, TextBoxData,
 };
 
@@ -49,7 +49,20 @@ const SCHEMA_V2: &str = "
         color_hex INTEGER NOT NULL,
         font_size REAL NOT NULL,
         bold INTEGER NOT NULL DEFAULT 0,
+        underline INTEGER NOT NULL DEFAULT 0,
+        strikethrough INTEGER NOT NULL DEFAULT 0,
         width REAL NOT NULL DEFAULT 0,
+        created_rev INTEGER NOT NULL,
+        deleted_rev INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS images (
+        uid INTEGER PRIMARY KEY,
+        page_index INTEGER NOT NULL,
+        x REAL NOT NULL,
+        y REAL NOT NULL,
+        w REAL NOT NULL,
+        h REAL NOT NULL,
+        png_blob BLOB NOT NULL,
         created_rev INTEGER NOT NULL,
         deleted_rev INTEGER
     );
@@ -103,11 +116,25 @@ pub struct SavedState {
     strokes: HashMap<u64, (u32, u64, Option<u64>, usize)>,
     shapes: HashMap<u64, ShapeData>,
     text_boxes: HashMap<u64, TextBoxData>,
+    images: HashMap<u64, (u32, u32, u32, u32, u32, u64, Option<u64>, usize)>,
     pages: Vec<PageVersion>,
 }
 
 fn stroke_key(s: &StrokeData) -> (u32, u64, Option<u64>, usize) {
     (s.page_index, s.created_rev, s.deleted_rev, s.points.len())
+}
+
+fn image_key(img: &ImageData) -> (u32, u32, u32, u32, u32, u64, Option<u64>, usize) {
+    (
+        img.page_index,
+        img.x.to_bits(),
+        img.y.to_bits(),
+        img.w.to_bits(),
+        img.h.to_bits(),
+        img.created_rev,
+        img.deleted_rev,
+        img.png_bytes.len(),
+    )
 }
 
 fn write_meta(tx: &Transaction, snap: &NotebookSnapshot) -> Result<(), String> {
@@ -186,10 +213,33 @@ fn insert_shape(tx: &Transaction, sh: &ShapeData) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else { return false };
+    let Ok(mut rows) = stmt.query([]) else { return false };
+    while let Ok(Some(row)) = rows.next() {
+        if row.get::<_, String>(1).is_ok_and(|name| name == col) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_text_box_columns(tx: &Transaction) {
+    let _ = tx.execute(
+        "ALTER TABLE text_boxes ADD COLUMN underline INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = tx.execute(
+        "ALTER TABLE text_boxes ADD COLUMN strikethrough INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+}
+
 fn insert_text(tx: &Transaction, tb: &TextBoxData) -> Result<(), String> {
     tx.prepare_cached(
-        "INSERT OR REPLACE INTO text_boxes (uid, page_index, x, y, text, color_hex, font_size, bold, width, created_rev, deleted_rev)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT OR REPLACE INTO text_boxes (uid, page_index, x, y, text, color_hex, font_size, bold, underline, strikethrough, width, created_rev, deleted_rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )
     .and_then(|mut st| {
         st.execute(params![
@@ -201,9 +251,33 @@ fn insert_text(tx: &Transaction, tb: &TextBoxData) -> Result<(), String> {
             tb.color_hex,
             tb.font_size,
             tb.bold as i64,
+            tb.underline as i64,
+            tb.strikethrough as i64,
             tb.width,
             tb.created_rev as i64,
             tb.deleted_rev.map(|r| r as i64),
+        ])
+    })
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+fn insert_image(tx: &Transaction, img: &ImageData) -> Result<(), String> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO images (uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )
+    .and_then(|mut st| {
+        st.execute(params![
+            img.uid as i64,
+            img.page_index,
+            img.x,
+            img.y,
+            img.w,
+            img.h,
+            img.png_bytes.as_slice(),
+            img.created_rev as i64,
+            img.deleted_rev.map(|r| r as i64),
         ])
     })
     .map(|_| ())
@@ -267,12 +341,16 @@ pub fn save_notebook_incremental(
              DROP TABLE IF EXISTS strokes;
              DROP TABLE IF EXISTS shapes;
              DROP TABLE IF EXISTS text_boxes;
+             DROP TABLE IF EXISTS images;
              DROP TABLE IF EXISTS pages;",
         )
         .map_err(|e| e.to_string())?;
     }
     tx.execute_batch(SCHEMA_V2)
         .map_err(|e| format!("Error inicializando esquema SQLite: {e}"))?;
+    if !full {
+        ensure_text_box_columns(&tx);
+    }
 
     write_meta(&tx, snap)?;
 
@@ -327,6 +405,37 @@ pub fn save_notebook_incremental(
     for uid in prev.text_boxes.keys() {
         if !next.text_boxes.contains_key(uid) {
             delete_uid(&tx, "text_boxes", *uid)?;
+        }
+    }
+
+    for img in &snap.images {
+        let key = image_key(img);
+        match prev.images.get(&img.uid) {
+            Some(old) if *old == key => {}
+            Some(old) if old.7 == key.7 && old.0 == key.0 => {
+                tx.prepare_cached(
+                    "UPDATE images SET x = ?1, y = ?2, w = ?3, h = ?4, created_rev = ?5, deleted_rev = ?6 WHERE uid = ?7",
+                )
+                .and_then(|mut st| {
+                    st.execute(params![
+                        img.x,
+                        img.y,
+                        img.w,
+                        img.h,
+                        img.created_rev as i64,
+                        img.deleted_rev.map(|r| r as i64),
+                        img.uid as i64,
+                    ])
+                })
+                .map_err(|e| e.to_string())?;
+            }
+            _ => insert_image(&tx, img)?,
+        }
+        next.images.insert(img.uid, key);
+    }
+    for uid in prev.images.keys() {
+        if !next.images.contains_key(uid) {
+            delete_uid(&tx, "images", *uid)?;
         }
     }
 
@@ -475,11 +584,17 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
 
     let mut text_boxes = Vec::new();
     {
-        let sql = if is_v2 {
-            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width
+        let has_decor = is_v2
+            && has_column(&conn, "text_boxes", "underline")
+            && has_column(&conn, "text_boxes", "strikethrough");
+        let sql = if has_decor {
+            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, underline, strikethrough
+             FROM text_boxes ORDER BY uid ASC"
+        } else if is_v2 {
+            "SELECT uid, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, bold, width, 0, 0
              FROM text_boxes ORDER BY uid ASC"
         } else {
-            "SELECT id, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, 0, 0.0
+            "SELECT id, page_index, x, y, text, color_hex, font_size, created_rev, deleted_rev, 0, 0.0, 0, 0
              FROM text_boxes ORDER BY id ASC"
         };
         let mut stmt = conn.prepare(sql).map_err(|e| format!("Error leyendo textos: {e}"))?;
@@ -498,7 +613,44 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
                 created_rev: row.get::<_, i64>(7).map_err(|e| e.to_string())? as u64,
                 deleted_rev: deleted.map(|d| d as u64),
                 bold: row.get::<_, i64>(9).map_err(|e| e.to_string())? != 0,
+                underline: row.get::<_, i64>(11).map_err(|e| e.to_string())? != 0,
+                strikethrough: row.get::<_, i64>(12).map_err(|e| e.to_string())? != 0,
                 width: row.get(10).map_err(|e| e.to_string())?,
+            });
+        }
+    }
+
+    let mut images = Vec::new();
+    let has_images_table: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'images'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false);
+    if has_images_table {
+        let mut stmt = conn
+            .prepare(
+                "SELECT uid, page_index, x, y, w, h, png_blob, created_rev, deleted_rev
+                 FROM images ORDER BY uid ASC",
+            )
+            .map_err(|e| format!("Error leyendo imágenes: {e}"))?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let raw_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let deleted: Option<i64> = row.get(8).map_err(|e| e.to_string())?;
+            let blob: Vec<u8> = row.get(6).map_err(|e| e.to_string())?;
+            images.push(ImageData {
+                uid: assign(raw_id),
+                page_index: row.get(1).map_err(|e| e.to_string())?,
+                x: row.get(2).map_err(|e| e.to_string())?,
+                y: row.get(3).map_err(|e| e.to_string())?,
+                w: row.get(4).map_err(|e| e.to_string())?,
+                h: row.get(5).map_err(|e| e.to_string())?,
+                png_bytes: Arc::new(blob),
+                created_rev: row.get::<_, i64>(7).map_err(|e| e.to_string())? as u64,
+                deleted_rev: deleted.map(|d| d as u64),
             });
         }
     }
@@ -556,6 +708,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
         strokes,
         shapes,
         text_boxes,
+        images,
         load_warnings: warnings,
     };
     let stored_next = parse_u64("next_uid").unwrap_or(0);
@@ -568,6 +721,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
             strokes: snap.strokes.iter().map(|s| (s.uid, stroke_key(s))).collect(),
             shapes: snap.shapes.iter().map(|s| (s.uid, s.clone())).collect(),
             text_boxes: snap.text_boxes.iter().map(|t| (t.uid, t.clone())).collect(),
+            images: snap.images.iter().map(|im| (im.uid, image_key(im))).collect(),
             pages: snap.page_versions.clone(),
         }
     } else {
@@ -666,6 +820,8 @@ mod tests {
                 color_hex: 0,
                 font_size: 18.0,
                 bold: true,
+                underline: true,
+                strikethrough: true,
                 width: 200.0,
                 created_rev: 2,
                 deleted_rev: None,

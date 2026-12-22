@@ -4,7 +4,8 @@
 use std::{path::PathBuf, sync::Arc, time::Instant};
 
 use canvas::{
-    ContinuousLayout, InkLayer, Shape, ShapeLayer, Stroke, TextBox, TextBoxLayer, Xform,
+    CanvasImage, ContinuousLayout, ImageLayer, InkLayer, Shape, ShapeLayer, Stroke, TextBox,
+    TextBoxLayer, Xform,
 };
 use graphite_core::{
     BLANK_PAGE_SIZE, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PageVersion, pages_at,
@@ -25,15 +26,19 @@ pub struct Selection {
     pub strokes: Vec<u64>,
     pub shapes: Vec<u64>,
     pub texts: Vec<u64>,
+    pub images: Vec<u64>,
 }
 
 impl Selection {
     pub fn is_empty(&self) -> bool {
-        self.strokes.is_empty() && self.shapes.is_empty() && self.texts.is_empty()
+        self.strokes.is_empty()
+            && self.shapes.is_empty()
+            && self.texts.is_empty()
+            && self.images.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.strokes.len() + self.shapes.len() + self.texts.len()
+        self.strokes.len() + self.shapes.len() + self.texts.len() + self.images.len()
     }
 }
 
@@ -43,12 +48,16 @@ pub struct ClipboardContent {
     pub strokes: Vec<Stroke>,
     pub shapes: Vec<Shape>,
     pub texts: Vec<TextBox>,
+    pub images: Vec<CanvasImage>,
     pub bounds: Option<Rect>,
 }
 
 impl ClipboardContent {
     pub fn is_empty(&self) -> bool {
-        self.strokes.is_empty() && self.shapes.is_empty() && self.texts.is_empty()
+        self.strokes.is_empty()
+            && self.shapes.is_empty()
+            && self.texts.is_empty()
+            && self.images.is_empty()
     }
 }
 
@@ -64,13 +73,16 @@ pub struct NotebookTab {
     pub pdf: Option<PdfDocument>,
     /// Hash blake3 del PDF (se calcula una sola vez, en segundo plano).
     pub pdf_hash: Option<String>,
-    /// Índice y texto del PDF (en segundo plano).
+    /// Índice y texto del PDF (se carga bajo demanda al abrir Índice o Buscar para ahorrar RAM).
     pub pdf_info: Option<Arc<PdfInfo>>,
+    /// `true` mientras un hilo de fondo está leyendo el índice y texto del PDF.
+    pub pdf_info_loading: bool,
     pub layout: ContinuousLayout,
     layout_pages: Vec<PageInfo>,
     pub ink: InkLayer,
     pub shapes: ShapeLayer,
     pub text_boxes: TextBoxLayer,
+    pub images: ImageLayer,
     pub page_versions: Vec<PageVersion>,
     pub current_rev: u64,
     pub max_rev: u64,
@@ -102,11 +114,13 @@ impl NotebookTab {
             pdf: None,
             pdf_hash: None,
             pdf_info: None,
+            pdf_info_loading: false,
             layout: ContinuousLayout::blank_notebook(1),
             layout_pages: Vec::new(),
             ink: InkLayer::new(),
             shapes: ShapeLayer::new(),
             text_boxes: TextBoxLayer::new(),
+            images: ImageLayer::new(),
             page_versions: Vec::new(),
             current_rev: 0,
             max_rev: 0,
@@ -196,6 +210,7 @@ impl NotebookTab {
         tab.ink = InkLayer::from_data(snap.strokes);
         tab.shapes = ShapeLayer::from_data(snap.shapes);
         tab.text_boxes = TextBoxLayer::from_data(snap.text_boxes);
+        tab.images = ImageLayer::from_data(snap.images);
         tab.sync_layout();
         tab
     }
@@ -309,6 +324,7 @@ impl NotebookTab {
         self.ink.duplicate_page(info.id, new_id, rev, &mut self.next_uid);
         self.shapes.duplicate_page(info.id, new_id, rev, &mut self.next_uid);
         self.text_boxes.duplicate_page(info.id, new_id, rev, &mut self.next_uid);
+        self.images.duplicate_page(info.id, new_id, rev, &mut self.next_uid);
         Some(index + 1)
     }
 
@@ -360,6 +376,7 @@ impl NotebookTab {
         self.ink.truncate_after(keep);
         self.shapes.truncate_after(keep);
         self.text_boxes.truncate_after(keep);
+        self.images.truncate_after(keep);
         self.page_versions.retain(|v| v.rev <= keep);
         self.current_rev += 1;
         self.max_rev = self.current_rev;
@@ -437,6 +454,7 @@ impl NotebookTab {
         self.ink.compact_before(new_min);
         self.shapes.compact_before(new_min);
         self.text_boxes.compact_before(new_min);
+        self.images.compact_before(new_min);
         // De las versiones de páginas anteriores a new_min alcanza con la última
         if let Some(base) = pages_at(&self.page_versions, new_min).cloned() {
             self.page_versions.retain(|v| v.rev > new_min);
@@ -454,10 +472,11 @@ impl NotebookTab {
             strokes: self.ink.select_in_polygon(page_id, polygon, rev),
             shapes: self.shapes.select_in_polygon(page_id, polygon, rev),
             texts: self.text_boxes.select_in_polygon(page_id, polygon, rev),
+            images: self.images.select_in_polygon(page_id, polygon, rev),
         }
     }
 
-    /// Elemento individual bajo el puntero (texto, figura o trazo), como selección.
+    /// Elemento individual bajo el puntero (texto, figura, trazo o imagen), como selección.
     pub fn select_at(&self, page_id: u32, x: f32, y: f32, tolerance: f32) -> Option<Selection> {
         let rev = self.current_rev;
         let mut sel = Selection { page_id, ..Default::default() };
@@ -465,14 +484,18 @@ impl NotebookTab {
             sel.texts.push(uid);
         } else if let Some(uid) = self.shapes.hit_test(page_id, x, y, rev, tolerance) {
             sel.shapes.push(uid);
-        } else {
-            let s = self
+        } else if let Some(s) = self
             .ink
             .strokes
             .iter()
             .rev()
-            .find(|s| s.page_index == page_id && s.is_visible(rev) && s.hit(x, y, tolerance))?;
+            .find(|s| s.page_index == page_id && s.is_visible(rev) && s.hit(x, y, tolerance))
+        {
             sel.strokes.push(s.uid);
+        } else if let Some(uid) = self.images.hit_test(page_id, x, y, rev) {
+            sel.images.push(uid);
+        } else {
+            return None;
         }
         Some(sel)
     }
@@ -482,6 +505,7 @@ impl NotebookTab {
             self.ink.bounds_of(&sel.strokes),
             self.shapes.bounds_of(&sel.shapes),
             self.text_boxes.bounds_of(&sel.texts),
+            self.images.bounds_of(&sel.images),
         ]
         .into_iter()
         .flatten()
@@ -495,11 +519,12 @@ impl NotebookTab {
             strokes: self.ink.transform(&sel.strokes, xf, rev, &mut self.next_uid),
             shapes: self.shapes.transform(&sel.shapes, xf, rev, &mut self.next_uid),
             texts: self.text_boxes.transform(&sel.texts, xf, rev, &mut self.next_uid),
+            images: self.images.transform(&sel.images, xf, rev, &mut self.next_uid),
         }
     }
 
     pub fn recolor_selection(&mut self, sel: &Selection, color: u32) -> Option<Selection> {
-        if sel.is_empty() {
+        if sel.strokes.is_empty() && sel.shapes.is_empty() && sel.texts.is_empty() {
             return None;
         }
         let rev = self.begin_new_revision();
@@ -507,7 +532,8 @@ impl NotebookTab {
             page_id: sel.page_id,
             strokes: self.ink.recolor(&sel.strokes, color, rev, &mut self.next_uid),
             shapes: self.shapes.restyle(&sel.shapes, Some(color), None, None, rev, &mut self.next_uid),
-            texts: self.text_boxes.restyle(&sel.texts, Some(color), None, None, rev, &mut self.next_uid),
+            texts: self.text_boxes.restyle(&sel.texts, Some(color), None, None, None, None, rev, &mut self.next_uid),
+            images: sel.images.clone(),
         })
     }
 
@@ -519,7 +545,8 @@ impl NotebookTab {
         let a = self.ink.delete(&sel.strokes, rev);
         let b = self.shapes.delete(&sel.shapes, rev);
         let c = self.text_boxes.delete(&sel.texts, rev);
-        if !(a || b || c) {
+        let d = self.images.delete(&sel.images, rev);
+        if !(a || b || c || d) {
             self.discard_revision(rev);
             return false;
         }
@@ -531,6 +558,7 @@ impl NotebookTab {
             strokes: sel.strokes.iter().filter_map(|u| self.ink.get(*u).cloned()).collect(),
             shapes: sel.shapes.iter().filter_map(|u| self.shapes.get(*u).copied()).collect(),
             texts: sel.texts.iter().filter_map(|u| self.text_boxes.get(*u).cloned()).collect(),
+            images: sel.images.iter().filter_map(|u| self.images.get(*u).cloned()).collect(),
             bounds: self.selection_bounds(sel),
         }
     }
@@ -553,6 +581,7 @@ impl NotebookTab {
             strokes: self.ink.insert_copies(&clip.strokes, page_id, &xf, rev, &mut self.next_uid),
             shapes: self.shapes.insert_copies(&clip.shapes, page_id, &xf, rev, &mut self.next_uid),
             texts: self.text_boxes.insert_copies(&clip.texts, page_id, &xf, rev, &mut self.next_uid),
+            images: self.images.insert_copies(&clip.images, page_id, &xf, rev, &mut self.next_uid),
         })
     }
 
@@ -604,6 +633,7 @@ impl NotebookTab {
             strokes: self.ink.strokes.iter().map(Stroke::to_data).collect(),
             shapes: self.shapes.shapes.iter().map(Shape::to_data).collect(),
             text_boxes: self.text_boxes.boxes.iter().map(TextBox::to_data).collect(),
+            images: self.images.images.iter().map(CanvasImage::to_data).collect(),
             load_warnings: Vec::new(),
         }
     }
@@ -619,6 +649,7 @@ impl NotebookTab {
         self.ink.strokes.iter().any(|s| s.is_visible(rev))
             || self.shapes.shapes.iter().any(|s| s.is_visible(rev))
             || self.text_boxes.boxes.iter().any(|b| b.is_visible(rev))
+            || self.images.images.iter().any(|im| im.is_visible(rev))
             || self.max_rev > 0
     }
 }

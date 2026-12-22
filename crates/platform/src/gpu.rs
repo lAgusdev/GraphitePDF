@@ -5,8 +5,9 @@ use windows::{
             Direct2D::Common::D2D1_COLOR_F,
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::{
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-                ID3D11Device,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2,
+                D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_SDK_VERSION, D3D11CreateDevice,
+                ID3D11Device, ID3D11DeviceContext,
             },
             DirectComposition::{
                 DCompositionCreateDevice2, DCompositionInkTrailPoint, IDCompositionDelegatedInkTrail,
@@ -34,10 +35,16 @@ struct Composition {
     _visual: IDCompositionVisual2,
 }
 
+/// Umbral de VRAM dedicada por debajo (o igual) del cual asumimos GPU integrada.
+const INTEGRATED_VRAM_THRESHOLD: usize = 512 * 1024 * 1024;
+
 pub(crate) struct GpuContext {
     pub _d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
     pub dxgi_device: IDXGIDevice,
     pub swap_chain: IDXGISwapChain1,
+    /// `true` en GPUs integradas / UMA donde los recursos GPU consumen RAM compartida del sistema.
+    pub shared_memory_gpu: bool,
     _composition: Option<Composition>,
     /// Rastro de tinta que compone el sistema (Windows 11 con GPU compatible).
     ink_trail: Option<IDCompositionDelegatedInkTrail>,
@@ -47,6 +54,7 @@ impl GpuContext {
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
         // 1. Crear dispositivo Direct3D 11 con soporte BGRA (obligatorio para Direct2D)
         let mut d3d_device: Option<ID3D11Device> = None;
+        let mut d3d_context: Option<ID3D11DeviceContext> = None;
         unsafe {
             D3D11CreateDevice(
                 None,
@@ -57,12 +65,25 @@ impl GpuContext {
                 D3D11_SDK_VERSION,
                 Some(&mut d3d_device),
                 None,
-                None,
+                Some(&mut d3d_context),
             )
         }
         .map_err(|e| format!("D3D11CreateDevice falló: {e}"))?;
 
         let d3d_device = d3d_device.ok_or("D3D11CreateDevice devolvió None")?;
+        let d3d_context = d3d_context.ok_or("D3D11CreateDevice no devolvió contexto")?;
+
+        // Detecta GPUs con arquitectura de memoria unificada (Intel UHD/Iris, AMD APU, ARM)
+        let mut opts2 = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        let is_uma = unsafe {
+            d3d_device.CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                &mut opts2 as *mut _ as *mut _,
+                std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+            )
+        }
+        .is_ok()
+            && opts2.UnifiedMemoryArchitecture.as_bool();
 
         // 2. Obtener la interfaz DXGI (similar a QueryInterface en COM/C++)
         let dxgi_device: IDXGIDevice = d3d_device.cast().map_err(|e| e.to_string())?;
@@ -73,6 +94,10 @@ impl GpuContext {
             }
         }
         let adapter = unsafe { dxgi_device.GetAdapter() }.map_err(|e| e.to_string())?;
+        let shared_memory_gpu = is_uma
+            || unsafe { adapter.GetDesc() }
+                .map(|d| d.DedicatedVideoMemory <= INTEGRATED_VRAM_THRESHOLD)
+                .unwrap_or(false);
         let factory: IDXGIFactory2 =
             unsafe { adapter.GetParent() }.map_err(|e| e.to_string())?;
 
@@ -82,8 +107,10 @@ impl GpuContext {
         {
             return Ok(Self {
                 _d3d_device: d3d_device,
+                d3d_context,
                 dxgi_device,
                 swap_chain,
+                shared_memory_gpu,
                 _composition: Some(composition),
                 ink_trail,
             });
@@ -95,8 +122,10 @@ impl GpuContext {
 
         Ok(Self {
             _d3d_device: d3d_device,
+            d3d_context,
             dxgi_device,
             swap_chain,
+            shared_memory_gpu,
             _composition: None,
             ink_trail: None,
         })
@@ -174,8 +203,11 @@ impl GpuContext {
         !(hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
     }
 
-    /// Devuelve memoria gráfica temporal al sistema (se llama al minimizar la ventana).
+    /// Vacía comandos pendientes y devuelve memoria gráfica temporal al sistema operativo.
     pub fn trim(&self) {
+        unsafe {
+            self.d3d_context.Flush();
+        }
         if let Ok(dev3) = self.dxgi_device.cast::<IDXGIDevice3>() {
             unsafe {
                 dev3.Trim();

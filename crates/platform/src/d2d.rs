@@ -42,16 +42,25 @@ use windows::{
 };
 
 use crate::{
+    image::load_png_bitmap,
     pdf_native::NativePdf,
     text::{TextAlign, with_engine},
 };
 
-/// Presupuesto de VRAM para páginas PDF rasterizadas (se expulsan por LRU al superarlo).
-const PAGE_CACHE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
-/// Presupuesto de VRAM para miniaturas.
-const THUMB_CACHE_BUDGET_BYTES: usize = 48 * 1024 * 1024;
-/// Tope de lado en píxeles por página cacheada (evita bitmaps gigantes al 300 % en HiDPI).
-const MAX_PAGE_DIM: f32 = 2800.0;
+/// Presupuestos de caché para GPU dedicada (VRAM independiente).
+const DEDICATED_PAGE_CACHE_BUDGET: usize = 96 * 1024 * 1024;
+const DEDICATED_THUMB_CACHE_BUDGET: usize = 20 * 1024 * 1024;
+const DEDICATED_IMAGE_CACHE_BUDGET: usize = 48 * 1024 * 1024;
+const DEDICATED_D2D_TEXTURE_BUDGET: u64 = 128 * 1024 * 1024;
+const DEDICATED_MAX_PAGE_DIM: f32 = 2400.0;
+/// Presupuestos ultra-ajustados para GPU integrada / UMA (todo sale de la RAM del sistema).
+const SHARED_PAGE_CACHE_BUDGET: usize = 24 * 1024 * 1024;
+const SHARED_THUMB_CACHE_BUDGET: usize = 8 * 1024 * 1024;
+const SHARED_IMAGE_CACHE_BUDGET: usize = 12 * 1024 * 1024;
+const SHARED_D2D_TEXTURE_BUDGET: u64 = 32 * 1024 * 1024;
+const SHARED_MAX_PAGE_DIM: f32 = 1800.0;
+/// Límite para la caché de íconos SVG (evita crecimiento sin tope al arrastrar el selector de color).
+const MAX_CACHED_SVGS: usize = 96;
 /// Máximo de rasterizaciones nuevas por cuadro cuando hay una versión vieja para mostrar mientras tanto.
 const MAX_REFINES_PER_FRAME: u32 = 1;
 /// Máximo de miniaturas nuevas por cuadro.
@@ -67,6 +76,13 @@ struct PageCacheKey {
 
 struct CachedPage {
     key: PageCacheKey,
+    bitmap: ID2D1Bitmap1,
+    bytes: usize,
+    last_frame: u64,
+}
+
+struct CachedImage {
+    key: u64,
     bitmap: ID2D1Bitmap1,
     bytes: usize,
     last_frame: u64,
@@ -570,6 +586,9 @@ impl<'a> Painter<'a> {
         let rgba = color.to_rgba_u32();
         let key = (svg.as_ptr() as usize, rgba);
         let mut cache = self.renderer.svg_cache.borrow_mut();
+        if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_SVGS {
+            cache.clear();
+        }
         let doc = cache
             .entry(key)
             .or_insert_with(|| self.renderer.parse_svg(svg, view_size, color))
@@ -629,10 +648,29 @@ impl<'a> Painter<'a> {
         bold: bool,
         color: Color,
     ) {
+        self.draw_text_block_styled(text, x, y, max_width, size, bold, false, false, color);
+    }
+
+    /// Texto multilínea con negrita, subrayado y tachado nativos de DirectWrite.
+    pub fn draw_text_block_styled(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_width: f32,
+        size: f32,
+        bold: bool,
+        underline: bool,
+        strikethrough: bool,
+        color: Color,
+    ) {
         if text.is_empty() {
             return;
         }
-        let Some(layout) = with_engine(|e| e.layout(text, size, bold, max_width)).flatten() else {
+        let Some(layout) =
+            with_engine(|e| e.layout_styled(text, size, bold, underline, strikethrough, max_width))
+                .flatten()
+        else {
             return;
         };
         unsafe {
@@ -659,9 +697,38 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Libera la caché de páginas PDF en GPU (útil al volver a Inicio o cambiar a cuadernos sin PDF).
+    /// Libera las cachés de páginas/miniaturas PDF y suelta el renderizador PDF nativo en GPU.
     pub fn clear_pdf_cache(&self) {
-        self.renderer.page_cache.borrow_mut().clear();
+        let mut pages = self.renderer.page_cache.borrow_mut();
+        let mut thumbs = self.renderer.thumb_cache.borrow_mut();
+        let had_pdf = self.renderer.pdf_pipe.borrow_mut().take().is_some();
+        if !pages.is_empty() || !thumbs.is_empty() || had_pdf {
+            pages.clear();
+            thumbs.clear();
+            self.renderer.needs_trim.set(true);
+        }
+    }
+
+    /// Libera la caché de miniaturas cuando el panel de miniaturas no está visible.
+    pub fn clear_thumb_cache(&self) {
+        let mut thumbs = self.renderer.thumb_cache.borrow_mut();
+        if !thumbs.is_empty() {
+            thumbs.clear();
+            self.renderer.needs_trim.set(true);
+        }
+    }
+
+    /// Conserva solo las páginas y miniaturas de los PDFs todavía abiertos y marca trim de GPU.
+    pub fn retain_pdf_cache(&self, keep_pdfs: &[&NativePdf]) {
+        let mut pages = self.renderer.page_cache.borrow_mut();
+        let mut thumbs = self.renderer.thumb_cache.borrow_mut();
+        let before = pages.len() + thumbs.len();
+        pages.retain(|e| keep_pdfs.iter().any(|p| p.id() == e.key.doc_id));
+        thumbs.retain(|e| keep_pdfs.iter().any(|p| p.id() == e.key.doc_id));
+        let dropped_pipe = keep_pdfs.is_empty() && self.renderer.pdf_pipe.borrow_mut().take().is_some();
+        if pages.len() + thumbs.len() < before || dropped_pipe {
+            self.renderer.needs_trim.set(true);
+        }
     }
 
     /// Mientras el usuario hace zoom o desplaza rápido, evita rasterizar páginas nuevas en este cuadro
@@ -676,7 +743,7 @@ impl<'a> Painter<'a> {
         let scale = self.dpi / 96.0;
         let raw_w = (dest.w * scale).max(1.0);
         let raw_h = (dest.h * scale).max(1.0);
-        let cap_scale = (MAX_PAGE_DIM / raw_w.max(raw_h)).min(1.0);
+        let cap_scale = (r.max_page_dim / raw_w.max(raw_h)).min(1.0);
         let width_px = (raw_w * cap_scale).round().max(1.0) as u32;
         let height_px = (raw_h * cap_scale).round().max(1.0) as u32;
         let key = PageCacheKey {
@@ -731,7 +798,7 @@ impl<'a> Painter<'a> {
                         bytes,
                         last_frame: frame,
                     });
-                    evict_to_budget(&mut cache, PAGE_CACHE_BUDGET_BYTES, frame);
+                    evict_to_budget(&mut cache, r.page_cache_budget, frame);
                     bmp
                 }
             }
@@ -748,6 +815,44 @@ impl<'a> Painter<'a> {
                 None,
             );
         }
+    }
+
+    /// Dibuja una imagen PNG pegada en el cuaderno usando caché LRU en GPU (`ID2D1Bitmap1`).
+    pub fn draw_png(&self, cache_key: u64, png_bytes: &[u8], dest: Rect) -> bool {
+        let r = self.renderer;
+        let frame = r.frame.get();
+        let cached = {
+            let mut cache = r.image_cache.borrow_mut();
+            cache.iter_mut().find(|e| e.key == cache_key).map(|e| {
+                e.last_frame = frame;
+                e.bitmap.clone()
+            })
+        };
+        let bitmap = match cached {
+            Some(b) => b,
+            None => {
+                let Some(bmp) = load_png_bitmap(&r.context, png_bytes) else {
+                    return false;
+                };
+                let sz = unsafe { bmp.GetPixelSize() };
+                let bytes = (sz.width as usize).saturating_mul(sz.height as usize).saturating_mul(4);
+                let mut cache = r.image_cache.borrow_mut();
+                cache.push(CachedImage {
+                    key: cache_key,
+                    bitmap: bmp.clone(),
+                    bytes,
+                    last_frame: frame,
+                });
+                evict_images_to_budget(&mut cache, r.image_cache_budget, frame);
+                bmp
+            }
+        };
+        let d = dest.to_d2d();
+        unsafe {
+            self.ctx()
+                .DrawBitmap(&bitmap, Some(&d), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        }
+        true
     }
 
     /// Dibuja una miniatura de página (caché separada para no expulsar las páginas grandes).
@@ -789,7 +894,7 @@ impl<'a> Painter<'a> {
                     bytes: (width_px as usize) * (height_px as usize) * 4,
                     last_frame: frame,
                 });
-                evict_to_budget(&mut cache, THUMB_CACHE_BUDGET_BYTES, frame);
+                evict_to_budget(&mut cache, r.thumb_cache_budget, frame);
                 bmp
             }
         };
@@ -819,6 +924,23 @@ fn evict_to_budget(cache: &mut Vec<CachedPage>, budget: usize, frame: u64) {
     }
 }
 
+/// Expulsa imágenes LRU hasta quedar dentro del presupuesto, sin tocar las del cuadro actual.
+fn evict_images_to_budget(cache: &mut Vec<CachedImage>, budget: usize, frame: u64) {
+    let mut total: usize = cache.iter().map(|e| e.bytes).sum();
+    while total > budget {
+        let Some((idx, _)) = cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.last_frame != frame)
+            .min_by_key(|(_, e)| e.last_frame)
+        else {
+            break;
+        };
+        total -= cache[idx].bytes;
+        cache.swap_remove(idx);
+    }
+}
+
 /// Resultado de dibujar un cuadro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RenderOutcome {
@@ -827,18 +949,30 @@ pub(crate) enum RenderOutcome {
     DeviceLost,
 }
 
+struct PdfPipe {
+    context: ID2D1DeviceContext,
+    renderer: IPdfRendererNative,
+}
+
 pub(crate) struct D2dRenderer {
     factory: ID2D1Factory1,
-    _device: ID2D1Device,
+    device: ID2D1Device,
+    dxgi_device: IDXGIDevice,
     context: ID2D1DeviceContext,
-    pdf_context: ID2D1DeviceContext,
+    /// Contexto y renderizador `Windows.Data.Pdf` creados bajo demanda (0 MB en cuadernos sin PDF).
+    pdf_pipe: RefCell<Option<PdfPipe>>,
     brush: ID2D1SolidColorBrush,
     round_stroke: ID2D1StrokeStyle,
     dash_stroke: ID2D1StrokeStyle,
     app_logo: Option<ID2D1Bitmap1>,
-    pdf_renderer: IPdfRendererNative,
     page_cache: RefCell<Vec<CachedPage>>,
     thumb_cache: RefCell<Vec<CachedPage>>,
+    image_cache: RefCell<Vec<CachedImage>>,
+    shared_memory_gpu: bool,
+    page_cache_budget: usize,
+    thumb_cache_budget: usize,
+    image_cache_budget: usize,
+    max_page_dim: f32,
     /// Documentos SVG ya parseados por (texto fuente, color RGBA). `None` = no se pudo parsear.
     svg_cache: RefCell<std::collections::HashMap<(usize, u32), Option<ID2D1SvgDocument>>>,
     frame: Cell<u64>,
@@ -846,6 +980,7 @@ pub(crate) struct D2dRenderer {
     thumbs_this_frame: Cell<u32>,
     pending: Cell<bool>,
     defer: Cell<bool>,
+    needs_trim: Cell<bool>,
 }
 
 /// Crea la fábrica de Direct2D (se conserva aunque se pierda el dispositivo: las geometrías cacheadas siguen valiendo).
@@ -861,15 +996,22 @@ impl D2dRenderer {
         swap_chain: &IDXGISwapChain1,
         dpi: f32,
         icon: HICON,
+        shared_memory_gpu: bool,
     ) -> Result<Self, String> {
         let device = unsafe { factory.CreateDevice(dxgi_device) }
             .map_err(|e| format!("CreateDevice D2D falló: {e}"))?;
 
+        let d2d_tex_budget = if shared_memory_gpu {
+            SHARED_D2D_TEXTURE_BUDGET
+        } else {
+            DEDICATED_D2D_TEXTURE_BUDGET
+        };
+        unsafe {
+            device.SetMaximumTextureMemory(d2d_tex_budget);
+        }
+
         let context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
             .map_err(|e| format!("CreateDeviceContext falló: {e}"))?;
-
-        let pdf_context = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
-            .map_err(|e| format!("CreateDeviceContext (PDF) falló: {e}"))?;
 
         let initial_color = D2D1_COLOR_F {
             r: 1.0,
@@ -903,28 +1045,50 @@ impl D2dRenderer {
             .map_err(|e| format!("CreateStrokeStyle (dash) falló: {e}"))?
             .into();
 
-        let pdf_renderer = unsafe { PdfCreateRenderer(dxgi_device) }
-            .map_err(|e| format!("PdfCreateRenderer falló: {e}"))?;
         let app_logo = load_logo_bitmap(&context, icon);
+
+        let (page_cache_budget, thumb_cache_budget, image_cache_budget, max_page_dim) =
+            if shared_memory_gpu {
+                (
+                    SHARED_PAGE_CACHE_BUDGET,
+                    SHARED_THUMB_CACHE_BUDGET,
+                    SHARED_IMAGE_CACHE_BUDGET,
+                    SHARED_MAX_PAGE_DIM,
+                )
+            } else {
+                (
+                    DEDICATED_PAGE_CACHE_BUDGET,
+                    DEDICATED_THUMB_CACHE_BUDGET,
+                    DEDICATED_IMAGE_CACHE_BUDGET,
+                    DEDICATED_MAX_PAGE_DIM,
+                )
+            };
 
         let renderer = Self {
             factory: factory.clone(),
-            _device: device,
+            device,
+            dxgi_device: dxgi_device.clone(),
             context,
-            pdf_context,
+            pdf_pipe: RefCell::new(None),
             brush,
             round_stroke,
             dash_stroke,
             app_logo,
-            pdf_renderer,
             page_cache: RefCell::new(Vec::new()),
             thumb_cache: RefCell::new(Vec::new()),
+            image_cache: RefCell::new(Vec::new()),
+            shared_memory_gpu,
+            page_cache_budget,
+            thumb_cache_budget,
+            image_cache_budget,
+            max_page_dim,
             svg_cache: RefCell::new(std::collections::HashMap::new()),
             frame: Cell::new(0),
             renders_this_frame: Cell::new(0),
             thumbs_this_frame: Cell::new(0),
             pending: Cell::new(false),
             defer: Cell::new(false),
+            needs_trim: Cell::new(false),
         };
         renderer.attach_swap_chain(swap_chain, dpi)?;
         Ok(renderer)
@@ -939,7 +1103,30 @@ impl D2dRenderer {
     pub fn clear_cache(&self) {
         self.page_cache.borrow_mut().clear();
         self.thumb_cache.borrow_mut().clear();
+        self.image_cache.borrow_mut().clear();
         self.svg_cache.borrow_mut().clear();
+        self.pdf_pipe.borrow_mut().take();
+        self.clear_device_resources();
+    }
+
+    /// Libera recursos internos de Direct2D (atlas de glifos, superficies temporales, efectos).
+    pub fn clear_device_resources(&self) {
+        unsafe {
+            self.device.ClearResources(0);
+        }
+    }
+
+    /// Limpieza suave en reposo (3 s sin interacción): en GPUs integradas descarta páginas e
+    /// imágenes fuera de pantalla (sin tocar las visibles) y libera buffers temporales de Direct2D.
+    pub fn trim_idle(&self) {
+        let last = self.frame.get();
+        if self.shared_memory_gpu {
+            self.page_cache.borrow_mut().retain(|e| e.last_frame == last);
+            self.image_cache.borrow_mut().retain(|e| e.last_frame == last);
+            // En reposo soltamos el renderizador PDF interno (se recrea en <1 ms al volver a rasterizar)
+            self.pdf_pipe.borrow_mut().take();
+        }
+        self.clear_device_resources();
     }
 
     fn parse_svg(&self, svg: &str, view_size: f32, color: Color) -> Option<ID2D1SvgDocument> {
@@ -967,6 +1154,11 @@ impl D2dRenderer {
     /// `true` si en el último cuadro quedaron páginas o miniaturas por refinar.
     pub fn take_pending(&self) -> bool {
         self.pending.replace(false)
+    }
+
+    /// `true` si se liberaron cachés GPU y conviene llamar a `IDXGIDevice3::Trim`.
+    pub fn take_needs_trim(&self) -> bool {
+        self.needs_trim.replace(false)
     }
 
     pub fn attach_swap_chain(&self, swap_chain: &IDXGISwapChain1, dpi: f32) -> Result<(), String> {
@@ -1032,6 +1224,15 @@ impl D2dRenderer {
         let page = pdf.raw_page(page_index)?;
         let (src_w, src_h) = pdf.page_size(page_index)?;
 
+        let mut pipe_slot = self.pdf_pipe.borrow_mut();
+        if pipe_slot.is_none() {
+            let context =
+                unsafe { self.device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }.ok()?;
+            let renderer = unsafe { PdfCreateRenderer(&self.dxgi_device) }.ok()?;
+            *pipe_slot = Some(PdfPipe { context, renderer });
+        }
+        let pipe = pipe_slot.as_ref()?;
+
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1044,7 +1245,7 @@ impl D2dRenderer {
         };
 
         let bitmap = unsafe {
-            self.pdf_context.CreateBitmap(
+            pipe.context.CreateBitmap(
                 D2D_SIZE_U {
                     width: width_px,
                     height: height_px,
@@ -1082,17 +1283,18 @@ impl D2dRenderer {
 
         let identity = Matrix3x2::identity();
         unsafe {
-            self.pdf_context.SetTarget(&bitmap);
-            self.pdf_context.SetDpi(96.0, 96.0);
-            self.pdf_context.SetTransform(&identity);
-            self.pdf_context.BeginDraw();
-            self.pdf_context.Clear(Some(&white));
-            let _ = self
-                .pdf_renderer
-                .RenderPageToDeviceContext(&page, &self.pdf_context, Some(&params));
-            let _ = self.pdf_context.EndDraw(None, None);
-            self.pdf_context.SetTarget(None);
+            pipe.context.SetTarget(&bitmap);
+            pipe.context.SetDpi(96.0, 96.0);
+            pipe.context.SetTransform(&identity);
+            pipe.context.BeginDraw();
+            pipe.context.Clear(Some(&white));
+            let _ = pipe
+                .renderer
+                .RenderPageToDeviceContext(&page, &pipe.context, Some(&params));
+            let _ = pipe.context.EndDraw(None, None);
+            pipe.context.SetTarget(None);
         }
+        let _ = page.Close();
 
         Some(bitmap)
     }

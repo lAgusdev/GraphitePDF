@@ -1,9 +1,9 @@
 use std::{collections::HashSet, path::Path};
 
 use graphite_core::{
-    BLANK_PAGE_SIZE, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PointData, ShapeData,
-    StrokeData, TEXT_PAD, TextBoxData, is_uniform_width, pen_alpha, pen_pressure_factor,
-    pen_width_multiplier, text_wrap_width, variable_width_outline,
+    BLANK_PAGE_SIZE, ImageData, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PointData,
+    ShapeData, StrokeData, TEXT_PAD, TextBoxData, is_uniform_width, pen_alpha,
+    pen_pressure_factor, pen_width_multiplier, text_wrap_width, variable_width_outline,
 };
 use lopdf::{
     Dictionary, Document as LoDoc, Object, ObjectId, Stream,
@@ -65,8 +65,9 @@ pub fn export_notebook_to_pdf(
     let pages_id = doc.new_object_id();
     let mut kids = Vec::with_capacity(options.pages.len());
     let mut used_src: HashSet<ObjectId> = HashSet::new();
-    // Páginas cuyo diccionario de recursos hay que completar al final (cuando se sabe qué fuentes se usaron)
-    let mut touched: Vec<ObjectId> = Vec::new();
+    // Páginas cuyo diccionario de recursos hay que completar al final (fuentes, estados e imágenes)
+    let mut touched: Vec<(ObjectId, Vec<(String, ObjectId)>)> = Vec::new();
+    let mut next_img_idx: usize = 1;
 
     for info in &options.pages {
         let src_page = info
@@ -86,10 +87,21 @@ pub fn export_notebook_to_pdf(
             };
             let (crop, rotate) = page_box_and_rotation(&dict);
             let cm = units_to_user_matrix(crop, rotate, info.width, info.height);
-            let ops = overlay_ops(snap, info, options, &mut fonts, cm, false);
+            let mut page_xobjs = Vec::new();
+            let ops = overlay_ops(
+                &mut doc,
+                snap,
+                info,
+                options,
+                &mut fonts,
+                &mut page_xobjs,
+                &mut next_img_idx,
+                cm,
+                false,
+            );
             if !ops.is_empty() {
                 append_overlay(&mut doc, id, ops)?;
-                touched.push(id);
+                touched.push((id, page_xobjs));
             }
             id
         } else {
@@ -97,7 +109,18 @@ pub fn export_notebook_to_pdf(
             let k = blank_points_per_unit(info);
             let (w_pt, h_pt) = (info.width * k, info.height * k);
             let cm = [k, 0.0, 0.0, -k, 0.0, h_pt];
-            let ops = overlay_ops(snap, info, options, &mut fonts, cm, true);
+            let mut page_xobjs = Vec::new();
+            let ops = overlay_ops(
+                &mut doc,
+                snap,
+                info,
+                options,
+                &mut fonts,
+                &mut page_xobjs,
+                &mut next_img_idx,
+                cm,
+                true,
+            );
             let bytes = Content { operations: ops }
                 .encode()
                 .map_err(|e| format!("Error codificando página PDF: {e}"))?;
@@ -111,16 +134,16 @@ pub fn export_notebook_to_pdf(
                 "Resources" => dictionary! {},
                 "Contents" => content_id,
             });
-            touched.push(id);
+            touched.push((id, page_xobjs));
             id
         };
         kids.push(Object::Reference(page_id));
     }
 
-    // Recursos compartidos: fuentes (solo las usadas) y estados gráficos de transparencia
+    // Recursos compartidos: fuentes (solo las usadas), estados gráficos e imágenes pegadas
     let font_ids = fonts.write_used(&mut doc);
-    for id in touched {
-        add_resources(&mut doc, id, &font_ids, &gstates);
+    for (id, xobjs) in touched {
+        add_resources(&mut doc, id, &font_ids, &gstates, &xobjs);
     }
 
     doc.objects.insert(
@@ -285,12 +308,13 @@ fn append_overlay(doc: &mut LoDoc, page_id: ObjectId, ops: Vec<Operation>) -> Re
     Ok(())
 }
 
-/// Agrega fuentes y estados gráficos al diccionario de recursos de la página (directo o referenciado).
+/// Agrega fuentes, estados gráficos e imágenes XObject al diccionario de recursos de la página.
 fn add_resources(
     doc: &mut LoDoc,
     page_id: ObjectId,
     fonts: &[(&'static str, ObjectId)],
     gstates: &[(&'static str, ObjectId)],
+    xobjects: &[(String, ObjectId)],
 ) {
     let res = doc
         .get_dictionary(page_id)
@@ -310,10 +334,18 @@ fn add_resources(
         if let Ok(page) = doc.get_dictionary_mut(page_id) {
             page.set("Resources", id);
         }
-        return add_resources(doc, page_id, fonts, gstates);
+        return add_resources(doc, page_id, fonts, gstates, xobjects);
     }
     let res_id = res_id.unwrap();
-    for (category, entries) in [(&b"Font"[..], fonts), (&b"ExtGState"[..], gstates)] {
+    let fonts_owned: Vec<(String, ObjectId)> =
+        fonts.iter().map(|(n, id)| ((*n).to_string(), *id)).collect();
+    let gs_owned: Vec<(String, ObjectId)> =
+        gstates.iter().map(|(n, id)| ((*n).to_string(), *id)).collect();
+    for (category, entries) in [
+        (&b"Font"[..], fonts_owned.as_slice()),
+        (&b"ExtGState"[..], gs_owned.as_slice()),
+        (&b"XObject"[..], xobjects),
+    ] {
         if entries.is_empty() {
             continue;
         }
@@ -428,16 +460,25 @@ fn gs(name: &str) -> Operation {
 }
 
 /// Contenido de una página en unidades de pantalla (la matriz `cm` hace la conversión a puntos).
+#[allow(clippy::too_many_arguments)]
 fn overlay_ops(
+    doc: &mut LoDoc,
     snap: &NotebookSnapshot,
     info: &PageInfo,
     options: &ExportOptions,
     fonts: &mut FontSet,
+    page_xobjs: &mut Vec<(String, ObjectId)>,
+    next_img_idx: &mut usize,
     cm: [f32; 6],
     blank: bool,
 ) -> Vec<Operation> {
     let rev = snap.current_rev;
     let page = info.id;
+    let images: Vec<&ImageData> = snap
+        .images
+        .iter()
+        .filter(|im| im.page_index == page && visible(im.created_rev, im.deleted_rev, rev))
+        .collect();
     let strokes: Vec<&StrokeData> = snap
         .strokes
         .iter()
@@ -453,7 +494,7 @@ fn overlay_ops(
         .iter()
         .filter(|t| t.page_index == page && visible(t.created_rev, t.deleted_rev, rev) && !t.text.trim().is_empty())
         .collect();
-    if !blank && strokes.is_empty() && shapes.is_empty() && texts.is_empty() {
+    if !blank && images.is_empty() && strokes.is_empty() && shapes.is_empty() && texts.is_empty() {
         return Vec::new();
     }
 
@@ -488,6 +529,42 @@ fn overlay_ops(
                 ellipse_path(&mut ops, x, y, 1.1, 1.1);
             }
             ops.push(op("f", vec![]));
+        }
+    }
+
+    // Imágenes pegadas primero para que las anotaciones queden por encima
+    for img in images {
+        if let Some((px_w, px_h, rgb_bytes)) = platform::decode_png_rgb(&img.png_bytes) {
+            let mut stream = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => px_w as i64,
+                    "Height" => px_h as i64,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                rgb_bytes,
+            );
+            let _ = stream.compress();
+            let obj_id = doc.add_object(stream);
+            let name = format!("GPImg{}", *next_img_idx);
+            *next_img_idx += 1;
+            page_xobjs.push((name.clone(), obj_id));
+            ops.push(op("q", vec![]));
+            ops.push(op(
+                "cm",
+                vec![
+                    f(img.w),
+                    f(0.0),
+                    f(0.0),
+                    f(-img.h),
+                    f(img.x),
+                    f(img.y + img.h),
+                ],
+            ));
+            ops.push(op("Do", vec![Object::Name(name.into_bytes())]));
+            ops.push(op("Q", vec![]));
         }
     }
 
@@ -696,6 +773,29 @@ fn text_ops(ops: &mut Vec<Operation>, tb: &TextBoxData, fonts: &mut FontSet, pri
             ops.push(op("Tj", vec![hex_string(bytes)]));
         }
         ops.push(op("ET", vec![]));
+
+        if tb.underline || tb.strikethrough {
+            let line_w = platform::measure_text(text, tb.font_size, tb.bold, 0.0).width;
+            if line_w > 0.5 {
+                let lw = (tb.font_size * 0.065).max(0.7);
+                ops.push(op("q", vec![]));
+                ops.push(op("RG", vec![f(r), f(g), f(b)]));
+                ops.push(op("w", vec![f(lw)]));
+                if tb.underline {
+                    let uy = y + tb.font_size * 0.14;
+                    ops.push(op("m", vec![f(x), f(uy)]));
+                    ops.push(op("l", vec![f(x + line_w), f(uy)]));
+                    ops.push(op("S", vec![]));
+                }
+                if tb.strikethrough {
+                    let sy = y - tb.font_size * 0.30;
+                    ops.push(op("m", vec![f(x), f(sy)]));
+                    ops.push(op("l", vec![f(x + line_w), f(sy)]));
+                    ops.push(op("S", vec![]));
+                }
+                ops.push(op("Q", vec![]));
+            }
+        }
     }
 }
 
@@ -738,6 +838,8 @@ mod tests {
                 color_hex: 0,
                 font_size: 16.0,
                 bold: false,
+                underline: true,
+                strikethrough: false,
                 width: 0.0,
                 created_rev: 1,
                 deleted_rev: None,

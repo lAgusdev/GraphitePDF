@@ -86,6 +86,8 @@ enum HoverTarget {
     Tool(Tool),
     UndoBtn,
     RedoBtn,
+    PasteBtn,
+    CaptureBtn,
     Color(usize),
     ColorDelete(usize),
     CustomColorBtn,
@@ -135,6 +137,8 @@ enum HoverTarget {
     PageAct(PageAction),
     PageLabel,
     TextBold,
+    TextUnderline,
+    TextStrikethrough,
     TextSizeUp,
     TextSizeDown,
     EraserMode(bool),
@@ -237,6 +241,15 @@ enum ExportRange {
     Custom,
 }
 
+/// Recorte rectangular en curso sobre una página PDF.
+#[derive(Debug, Clone, Copy)]
+struct CaptureDrag {
+    page_id: u32,
+    source_page: u32,
+    start: (f32, f32),
+    end: (f32, f32),
+}
+
 /// Diálogo de exportación a PDF (rango de páginas y modo impresión).
 #[derive(Debug, Clone)]
 struct PdfExportDialog {
@@ -276,6 +289,7 @@ pub struct UiState {
     pub default_paper: PagePaper,
     pub active_tool: Tool,
     last_left_tool: Tool,
+    last_aux_tool: Tool,
     pub active_pen_style: PenStyle,
     pub active_shape: ShapeKind,
     pub stroke_widths: Vec<f32>,
@@ -306,6 +320,11 @@ pub struct UiState {
     select_gesture: Option<SelectGesture>,
     /// Portapapeles interno de anotaciones (se comparte entre pestañas).
     clipboard: ClipboardContent,
+    internal_clip_seq: u32,
+    capture_mode: bool,
+    capture_drag: Option<CaptureDrag>,
+    /// Herramienta temporal activada por un botón físico del lápiz durante el gesto en curso.
+    pen_override_tool: Option<Tool>,
     /// Página (id) en la que se está seleccionando texto arrastrando.
     text_drag_page: Option<u32>,
     /// Borrador parcial (corta trazos) en vez de borrar trazos completos.
@@ -313,6 +332,8 @@ pub struct UiState {
     shape_fill: bool,
     shape_dashed: bool,
     text_bold: bool,
+    text_underline: bool,
+    text_strikethrough: bool,
     text_size: f32,
     sidebar_open: bool,
     side_tab: SideTab,
@@ -336,11 +357,13 @@ pub struct UiState {
     touch_moved_far: bool,
     last_click: Option<(Instant, HoverTarget)>,
     left_anim: f32,
+    aux_anim: f32,
     right_anim: f32,
     picker_anim: f32,
     next_notebook_num: usize,
     tab_scroll_start: usize,
     pending_open_paths: Vec<PathBuf>,
+    pdf_cache_prune_needed: bool,
     status_hint: Option<String>,
     hover: Option<HoverTarget>,
     last_width: f32,
@@ -437,6 +460,8 @@ impl UiState {
         let shape_fill = flag("tool_shape_fill", false);
         let shape_dashed = flag("tool_shape_dashed", false);
         let text_bold = flag("tool_text_bold", false);
+        let text_underline = flag("tool_text_underline", false);
+        let text_strikethrough = flag("tool_text_strikethrough", false);
         let sidebar_open = flag("ui_sidebar", false);
         let auto_straighten_enabled = flag("tool_auto_straighten", true);
         let scribble_erase_enabled = flag("tool_scribble_erase", true);
@@ -460,6 +485,7 @@ impl UiState {
             default_paper,
             active_tool: Tool::Pen,
             last_left_tool: Tool::Pen,
+            last_aux_tool: Tool::Text,
             active_pen_style,
             active_shape,
             stroke_widths,
@@ -488,11 +514,17 @@ impl UiState {
             selection: None,
             select_gesture: None,
             clipboard: ClipboardContent::default(),
+            internal_clip_seq: 0,
+            capture_mode: false,
+            capture_drag: None,
+            pen_override_tool: None,
             text_drag_page: None,
             partial_eraser,
             shape_fill,
             shape_dashed,
             text_bold,
+            text_underline,
+            text_strikethrough,
             text_size,
             sidebar_open,
             side_tab: SideTab::Pages,
@@ -516,11 +548,13 @@ impl UiState {
             touch_moved_far: false,
             last_click: None,
             left_anim: 1.0,
+            aux_anim: 0.0,
             right_anim: 1.0,
             picker_anim: 0.0,
             next_notebook_num: 2,
             tab_scroll_start: 0,
             pending_open_paths: Vec::new(),
+            pdf_cache_prune_needed: false,
             status_hint: None,
             hover: None,
             last_width: 1280.0,
@@ -561,15 +595,19 @@ impl UiState {
         lib.set_pref("tool_shape_fill", b(self.shape_fill));
         lib.set_pref("tool_shape_dashed", b(self.shape_dashed));
         lib.set_pref("tool_text_bold", b(self.text_bold));
+        lib.set_pref("tool_text_underline", b(self.text_underline));
+        lib.set_pref("tool_text_strikethrough", b(self.text_strikethrough));
         lib.set_pref("tool_text_size", &format!("{:.0}", self.text_size));
         lib.set_pref("ui_sidebar", b(self.sidebar_open));
     }
 
     pub fn has_active_animation(&self) -> bool {
         let left_target = if self.show_left_panel() { 1.0 } else { 0.0 };
+        let aux_target = if self.show_aux_panel() { 1.0 } else { 0.0 };
         let right_target = if self.show_right_colors() { 1.0 } else { 0.0 };
         let picker_target = if self.color_picker.open { 1.0 } else { 0.0 };
         (self.left_anim - left_target).abs() > 0.01
+            || (self.aux_anim - aux_target).abs() > 0.01
             || (self.right_anim - right_target).abs() > 0.01
             || (self.picker_anim - picker_target).abs() > 0.01
     }
@@ -592,9 +630,11 @@ impl UiState {
         };
 
         let left_target = if self.show_left_panel() { 1.0 } else { 0.0 };
+        let aux_target = if self.show_aux_panel() { 1.0 } else { 0.0 };
         let right_target = if self.show_right_colors() { 1.0 } else { 0.0 };
         let picker_target = if self.color_picker.open { 1.0 } else { 0.0 };
         advance(&mut self.left_anim, left_target);
+        advance(&mut self.aux_anim, aux_target);
         advance(&mut self.right_anim, right_target);
         advance(&mut self.picker_anim, picker_target);
         changed
@@ -671,9 +711,23 @@ impl UiState {
             }
     }
 
-    fn aux_items(&self) -> Vec<HoverTarget> {
-        match self.active_tool {
-            Tool::Text => vec![HoverTarget::TextBold, HoverTarget::TextSizeUp, HoverTarget::TextSizeDown],
+    fn aux_panel_tool(&self) -> Tool {
+        if self.show_aux_panel() {
+            self.active_tool
+        } else {
+            self.last_aux_tool
+        }
+    }
+
+    fn aux_items_for(&self, tool: Tool) -> Vec<HoverTarget> {
+        match tool {
+            Tool::Text => vec![
+                HoverTarget::TextBold,
+                HoverTarget::TextUnderline,
+                HoverTarget::TextStrikethrough,
+                HoverTarget::TextSizeUp,
+                HoverTarget::TextSizeDown,
+            ],
             Tool::Eraser => vec![HoverTarget::EraserMode(false), HoverTarget::EraserMode(true)],
             Tool::Select => {
                 let mut v = Vec::new();
@@ -694,9 +748,14 @@ impl UiState {
         }
     }
 
+    fn aux_items(&self) -> Vec<HoverTarget> {
+        self.aux_items_for(self.aux_panel_tool())
+    }
+
     fn aux_panel_rect(&self) -> Rect {
-        let n = self.aux_items().len().max(1);
-        let extra = if self.active_tool == Tool::Text { 22.0 } else { 0.0 };
+        let tool = self.aux_panel_tool();
+        let n = self.aux_items_for(tool).len().max(1);
+        let extra = if tool == Tool::Text { 22.0 } else { 0.0 };
         let h = 14.0 + n as f32 * 36.0 + extra;
         Rect {
             x: 16.0 + self.doc_x(),
@@ -707,9 +766,10 @@ impl UiState {
     }
 
     fn aux_item_rect(&self, i: usize) -> Rect {
+        let tool = self.aux_panel_tool();
         let p = self.aux_panel_rect();
-        // En Texto, el tamaño se muestra entre A+ y A−
-        let extra = if self.active_tool == Tool::Text && i >= 2 { 22.0 } else { 0.0 };
+        // En Texto, el tamaño se muestra entre A+ (índice 3) y A− (índice 4)
+        let extra = if tool == Tool::Text && i >= 4 { 22.0 } else { 0.0 };
         Rect { x: p.x + 7.0, y: p.y + 8.0 + i as f32 * 36.0 + extra, w: 34.0, h: 32.0 }
     }
 
@@ -790,7 +850,7 @@ impl UiState {
     }
 
     fn sidebar_visible(&self) -> bool {
-        self.sidebar_open && !self.presentation_mode && matches!(self.screen, Screen::Notebook(_))
+        self.sidebar_open && !self.presentation_mode && self.active_tab_is_pdf()
     }
 
     /// Borde izquierdo del área de páginas (a la derecha del panel lateral si está abierto).
@@ -854,10 +914,15 @@ impl UiState {
         }
         self.selection = None;
         self.select_gesture = None;
+        self.capture_mode = false;
+        self.capture_drag = None;
         self.search_hits.clear();
         self.screen = Screen::Notebook(idx);
         self.color_picker.open = false;
         self.hover = None;
+        if self.sidebar_visible() && self.side_tab != SideTab::Pages {
+            self.ensure_pdf_info(idx);
+        }
     }
 
     fn refresh_library(&mut self) {
@@ -914,15 +979,27 @@ impl UiState {
         })
     }
 
-    /// Calcula en segundo plano el hash del PDF y su índice/texto (no bloquea la interfaz).
-    fn spawn_pdf_jobs(&self, tab_key: u64, path: PathBuf, want_hash: bool) {
+    /// Calcula en segundo plano solo el hash `blake3` del PDF (en streaming, 64 KB de RAM).
+    fn spawn_pdf_hash(&self, tab_key: u64, path: PathBuf) {
         let tx = self.bg_tx.clone();
         std::thread::spawn(move || {
-            if want_hash {
-                let hash = graphite_core::hash_file_blake3(&path).ok();
-                let _ = tx.send(BgResult::PdfHash { tab_key, hash });
-                platform::wake_ui();
-            }
+            let hash = graphite_core::hash_file_blake3(&path).ok();
+            let _ = tx.send(BgResult::PdfHash { tab_key, hash });
+            platform::wake_ui();
+        });
+    }
+
+    /// Carga índice y texto buscable del PDF bajo demanda (solo al abrir Índice o Buscar).
+    fn ensure_pdf_info(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get_mut(idx) else { return };
+        if tab.pdf_info.is_some() || tab.pdf_info_loading {
+            return;
+        }
+        let Some(path) = tab.pdf.as_ref().map(|d| d.path().to_path_buf()) else { return };
+        tab.pdf_info_loading = true;
+        let tab_key = tab.key;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
             let info = pdf::read_pdf_info(&path);
             let _ = tx.send(BgResult::PdfInfo { tab_key, info });
             platform::wake_ui();
@@ -947,7 +1024,7 @@ impl UiState {
                 self.restore_view_state(&mut tab, path);
                 let key = tab.key;
                 self.push_tab(tab);
-                self.spawn_pdf_jobs(key, path.to_path_buf(), true);
+                self.spawn_pdf_hash(key, path.to_path_buf());
                 self.refresh_library();
             }
             Err(err) => {
@@ -1001,7 +1078,7 @@ impl UiState {
         self.push_tab(tab);
         if let Some(p) = pdf_path {
             // Se recalcula el hash para avisar si el PDF original cambió
-            self.spawn_pdf_jobs(key, p, true);
+            self.spawn_pdf_hash(key, p);
         }
         if !warnings.is_empty() {
             self.toast(warnings.join(" · "));
@@ -1211,8 +1288,17 @@ impl UiState {
             match res {
                 BgResult::PdfHash { tab_key, hash } => self.on_pdf_hash(tab_key, hash),
                 BgResult::PdfInfo { tab_key, info } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.key == tab_key) {
-                        tab.pdf_info = info.ok().map(Arc::new);
+                    if let Some(idx) = self.tabs.iter().position(|t| t.key == tab_key) {
+                        self.tabs[idx].pdf_info_loading = false;
+                        self.tabs[idx].pdf_info = Some(Arc::new(info.unwrap_or_default()));
+                        if self.active_idx() == Some(idx)
+                            && self.sidebar_visible()
+                            && self.side_tab == SideTab::Search
+                            && !self.search_query.trim().is_empty()
+                            && self.search_hits.is_empty()
+                        {
+                            self.run_search();
+                        }
                     }
                 }
                 BgResult::Exported(result) => {
@@ -1467,7 +1553,10 @@ impl UiState {
             return;
         }
         self.remember_view_state(idx);
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        if removed.pdf.is_some() {
+            self.pdf_cache_prune_needed = true;
+        }
         self.selection = None;
         self.select_gesture = None;
         self.screen = match self.screen {
@@ -1660,15 +1749,44 @@ impl UiState {
         // Los campos de texto de la interfaz pierden el foco al tocar las páginas
         if event.phase == PointerPhase::Down {
             self.text_focus = None;
+            self.pen_override_tool = if event.is_eraser {
+                Some(Tool::Eraser)
+            } else if event.is_barrel {
+                Some(Tool::Select)
+            } else {
+                None
+            };
         }
 
-        let tool = if event.is_eraser { Tool::Eraser } else { self.active_tool };
-        match tool {
+        if self.capture_mode && self.active_tab_is_pdf() && self.pen_override_tool.is_none() {
+            return self.pointer_capture(tab_idx, &event);
+        }
+
+        let override_tool = self.pen_override_tool;
+        let tool = override_tool.unwrap_or(self.active_tool);
+        let result = match tool {
             Tool::Select => self.pointer_select(tab_idx, &event),
             Tool::Text => self.pointer_text(tab_idx, &event),
             Tool::Eraser => self.pointer_eraser(tab_idx, &event),
             Tool::Pen | Tool::Shapes => self.pointer_draw(tab_idx, &event, tool),
+        };
+        if event.phase == PointerPhase::Up {
+            self.pen_override_tool = None;
+            // Si el 2.º botón del lápiz seleccionó algo, pasamos a Selector para ver el marco y mover/editar
+            if override_tool == Some(Tool::Select)
+                && self.selection.is_some()
+                && self.active_tool != Tool::Select
+            {
+                let prev_right = self.show_right_colors();
+                self.active_tool = Tool::Select;
+                self.left_anim = 0.0;
+                self.aux_anim = 0.0;
+                if self.show_right_colors() && !prev_right {
+                    self.right_anim = 0.0;
+                }
+            }
         }
+        result
     }
 
     fn on_touch(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
@@ -1785,12 +1903,107 @@ impl UiState {
     }
 
     /// Si la selección es exactamente una línea/flecha, devuelve `(uid, (x1, y1), (x2, y2))`.
+    fn pointer_capture(&mut self, tab_idx: usize, event: &PointerEvent) -> PointerResult {
+        match event.phase {
+            PointerPhase::Down => {
+                if self.is_over_ui(tab_idx, event.x, event.y) {
+                    return PointerResult::Ignored;
+                }
+                let Some((index, px, py)) = self.screen_to_page(tab_idx, event.x, event.y) else {
+                    return PointerResult::Ignored;
+                };
+                let Some(info) = self.tabs[tab_idx].page_info(index) else {
+                    return PointerResult::Ignored;
+                };
+                let Some(source_page) = info.source else {
+                    self.toast(self.lang.tr(
+                        "La captura se realiza sobre páginas del PDF",
+                        "Capture works on PDF pages",
+                    ));
+                    return PointerResult::Consumed;
+                };
+                let clamped = (px.clamp(0.0, info.width), py.clamp(0.0, info.height));
+                self.capture_drag = Some(CaptureDrag {
+                    page_id: info.id,
+                    source_page,
+                    start: clamped,
+                    end: clamped,
+                });
+                PointerResult::Consumed
+            }
+            PointerPhase::Move => {
+                let Some(drag) = &mut self.capture_drag else {
+                    return PointerResult::Ignored;
+                };
+                let page_id = drag.page_id;
+                let Some(index) = self.tabs[tab_idx].index_of_page_id(page_id) else {
+                    return PointerResult::Ignored;
+                };
+                let Some(info) = self.tabs[tab_idx].page_info(index) else {
+                    return PointerResult::Ignored;
+                };
+                if let Some((px, py)) = self.screen_to_page_index(tab_idx, index, event.x, event.y)
+                    && let Some(drag) = &mut self.capture_drag
+                {
+                    drag.end = (px.clamp(0.0, info.width), py.clamp(0.0, info.height));
+                }
+                PointerResult::Consumed
+            }
+            PointerPhase::Up => {
+                let Some(drag) = self.capture_drag.take() else {
+                    return PointerResult::Ignored;
+                };
+                let x = drag.start.0.min(drag.end.0);
+                let y = drag.start.1.min(drag.end.1);
+                let w = (drag.end.0 - drag.start.0).abs();
+                let h = (drag.end.1 - drag.start.1).abs();
+                if w < 8.0 || h < 8.0 {
+                    self.toast(self.lang.tr(
+                        "Arrastrá un rectángulo más grande para capturar",
+                        "Drag a larger rectangle to capture",
+                    ));
+                    return PointerResult::Consumed;
+                }
+                let crop = Rect { x, y, w, h };
+                let result = self.tabs[tab_idx]
+                    .pdf
+                    .as_ref()
+                    .ok_or_else(|| "No hay un PDF abierto".to_string())
+                    .and_then(|doc| doc.native().render_crop_png(drag.source_page, crop, 2.0));
+                match result {
+                    Ok(png) => {
+                        if platform::set_clipboard_image_png(&png) {
+                            self.clipboard = ClipboardContent::default();
+                            self.capture_mode = false;
+                            self.toast(self.lang.tr(
+                                "Captura copiada · Pegala en un cuaderno (Ctrl+V)",
+                                "Capture copied · Paste it in a notebook (Ctrl+V)",
+                            ));
+                        } else {
+                            self.toast(self.lang.tr(
+                                "No se pudo copiar la captura al portapapeles",
+                                "Could not copy capture to clipboard",
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.toast(format!(
+                            "{}: {err}",
+                            self.lang.tr("Error al capturar", "Capture error")
+                        ));
+                    }
+                }
+                PointerResult::Consumed
+            }
+        }
+    }
+
     fn single_selected_line(
         &self,
         tab: &NotebookTab,
         sel: &Selection,
     ) -> Option<(u64, (f32, f32), (f32, f32))> {
-        if !sel.strokes.is_empty() || !sel.texts.is_empty() || sel.shapes.len() != 1 {
+        if !sel.strokes.is_empty() || !sel.texts.is_empty() || !sel.images.is_empty() || sel.shapes.len() != 1 {
             return None;
         }
         let uid = sel.shapes[0];
@@ -2042,19 +2255,40 @@ impl UiState {
 
                 self.finish_active_text();
                 let color = self.active_color_hex;
-                let (size, bold) = (self.text_size, self.text_bold);
+                let (size, bold, underline, strikethrough) = (
+                    self.text_size,
+                    self.text_bold,
+                    self.text_underline,
+                    self.text_strikethrough,
+                );
                 let tab = &mut self.tabs[tab_idx];
                 if let Some(uid) = hit {
                     // Editar un cuadro existente (copia en una revisión nueva: Ctrl+Z vuelve al texto previo)
                     let rev = tab.begin_new_revision();
                     if !tab.text_boxes.begin_edit(uid, rev, &mut tab.next_uid, Some((px, py))) {
                         tab.discard_revision(rev);
+                    } else if let Some(b) = tab.text_boxes.active_box() {
+                        self.text_bold = b.bold;
+                        self.text_underline = b.underline;
+                        self.text_strikethrough = b.strikethrough;
+                        self.text_size = b.font_size;
                     }
                 } else {
                     let rev = tab.begin_new_revision();
                     let uid = tab.next_uid;
                     tab.next_uid += 1;
-                    tab.text_boxes.new_box(page_id, px, py, color, size, bold, rev, uid);
+                    tab.text_boxes.new_box(
+                        page_id,
+                        px,
+                        py,
+                        color,
+                        size,
+                        bold,
+                        underline,
+                        strikethrough,
+                        rev,
+                        uid,
+                    );
                 }
                 self.text_drag_page = Some(page_id);
                 self.refresh_spell_check();
@@ -2319,14 +2553,25 @@ impl UiState {
         true
     }
 
+    /// Margen horizontal total para "Ajustar al ancho" respetando los paneles laterales flotantes.
+    fn fit_width_margin(&self) -> f32 {
+        if self.presentation_mode {
+            return 80.0;
+        }
+        let left: f32 = if self.show_left_panel() || self.show_aux_panel() { 84.0 } else { 40.0 };
+        let right: f32 = if self.show_right_colors() { 84.0 } else { 40.0 };
+        2.0 * left.max(right)
+    }
+
     fn fit_width(&mut self) -> bool {
         let Some(idx) = self.active_idx() else {
             return false;
         };
         let (w, h) = (self.doc_w(), self.last_height);
+        let margin = self.fit_width_margin();
         let tab = &mut self.tabs[idx];
         let page = tab.current_page;
-        let target_zoom = tab.layout.fit_width_zoom(page, w, h);
+        let target_zoom = tab.layout.fit_width_zoom_with_margin(page, w, h, margin);
         tab.zoom = target_zoom;
         tab.scroll_x = 0.0;
         tab.scroll_y = tab.layout.scroll_y_for_page(page, w, h, target_zoom);
@@ -2463,6 +2708,7 @@ impl UiState {
         let Some(idx) = self.active_idx() else { return };
         let Some(info) = self.tabs[idx].pdf_info.clone() else {
             if self.tabs[idx].pdf.is_some() {
+                self.ensure_pdf_info(idx);
                 self.toast(self.lang.tr("Todavía se está leyendo el texto del PDF…", "Still reading the PDF text…"));
             }
             return;
@@ -2552,17 +2798,24 @@ impl UiState {
         let step = if self.text_size >= 24.0 { 4.0 } else { 2.0 };
         self.text_size = (self.text_size + if up { step } else { -step }).clamp(8.0, 96.0);
         let size = self.text_size;
-        self.style_active_text(None, Some(size), None);
+        self.style_active_text(None, None, None, Some(size), None);
         self.save_tool_prefs();
         true
     }
 
     /// Cambia el estilo del texto que se está editando, o de los cuadros seleccionados.
-    fn style_active_text(&mut self, bold: Option<bool>, size: Option<f32>, color: Option<u32>) {
+    fn style_active_text(
+        &mut self,
+        bold: Option<bool>,
+        underline: Option<bool>,
+        strikethrough: Option<bool>,
+        size: Option<f32>,
+        color: Option<u32>,
+    ) {
         let Some(idx) = self.active_idx() else { return };
         let tab = &mut self.tabs[idx];
         if tab.text_boxes.is_editing() {
-            if tab.text_boxes.style_active(bold, size, color) {
+            if tab.text_boxes.style_active(bold, underline, strikethrough, size, color) {
                 tab.mark_changed();
             }
             return;
@@ -2571,7 +2824,16 @@ impl UiState {
             && !sel.texts.is_empty()
         {
             let rev = tab.begin_new_revision();
-            let texts = tab.text_boxes.restyle(&sel.texts, color, bold, size, rev, &mut tab.next_uid);
+            let texts = tab.text_boxes.restyle(
+                &sel.texts,
+                color,
+                bold,
+                underline,
+                strikethrough,
+                size,
+                rev,
+                &mut tab.next_uid,
+            );
             self.selection = Some(Selection { texts, ..sel });
             self.autosave_tab(idx);
         }
@@ -2583,7 +2845,7 @@ impl UiState {
         self.save_tool_prefs();
         let Some(idx) = self.active_idx() else { return };
         if self.tabs[idx].text_boxes.is_editing() {
-            self.style_active_text(None, None, Some(hex));
+            self.style_active_text(None, None, None, None, Some(hex));
             return;
         }
         if self.active_tool == Tool::Select
@@ -2601,6 +2863,14 @@ impl UiState {
             SelAction::Copy | SelAction::Cut => {
                 let Some(sel) = self.selection.clone() else { return false };
                 self.clipboard = self.tabs[idx].copy_selection(&sel);
+                if self.clipboard.images.len() == 1
+                    && self.clipboard.strokes.is_empty()
+                    && self.clipboard.shapes.is_empty()
+                    && self.clipboard.texts.is_empty()
+                {
+                    let _ = platform::set_clipboard_image_png(&self.clipboard.images[0].png_bytes);
+                }
+                self.internal_clip_seq = platform::clipboard_seq();
                 if action == SelAction::Cut {
                     self.tabs[idx].delete_selection(&sel);
                     self.selection = None;
@@ -2842,10 +3112,10 @@ impl UiState {
         }
     }
 
-    // --- Layout de la isla flotante (pill) centrada: 5 herramientas + separador + Deshacer / Rehacer ---
+    // --- Layout de la isla flotante (pill) centrada: 5 herramientas + separador + Deshacer / Rehacer + Pegar o Capturar ---
 
     fn pill_rect(&self) -> Rect {
-        let pill_w = 672.0;
+        let pill_w = 712.0;
         Rect {
             x: (self.doc_x() + (self.doc_w() - pill_w) / 2.0).max(16.0),
             y: STRIP_H + 14.0,
@@ -2878,6 +3148,17 @@ impl UiState {
         let pill = self.pill_rect();
         Rect {
             x: pill.x + 626.0,
+            y: pill.y + 6.0,
+            w: 36.0,
+            h: 38.0,
+        }
+    }
+
+    /// Botón contextual a la derecha de Deshacer/Rehacer: Capturar recorte en PDFs, Pegar en cuadernos.
+    fn pill_extra_btn_rect(&self) -> Rect {
+        let pill = self.pill_rect();
+        Rect {
+            x: pill.x + 666.0,
             y: pill.y + 6.0,
             w: 36.0,
             h: 38.0,
@@ -3105,10 +3386,10 @@ impl UiState {
         self.color_center(self.preset_colors.len())
     }
 
-    // --- Layout de la píldora inferior de navegación PDF ---
+    // --- Layout de la píldora inferior de navegación ---
 
     fn nav_pill_rect(&self) -> Rect {
-        let w = 458.0;
+        let w = if self.active_tab_is_pdf() { 458.0 } else { 422.0 };
         Rect {
             x: (self.doc_x() + (self.doc_w() - w) / 2.0).max(16.0),
             y: (self.last_height - 54.0).max(140.0),
@@ -3117,7 +3398,11 @@ impl UiState {
         }
     }
 
-    /// Botón que abre/cierra el panel de páginas, índice y búsqueda.
+    fn nav_x_shift(&self) -> f32 {
+        if self.active_tab_is_pdf() { 0.0 } else { -36.0 }
+    }
+
+    /// Botón que abre/cierra el panel de páginas, índice y búsqueda (solo en PDFs).
     fn nav_sidebar_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
         Rect { x: n.x + 6.0, y: n.y + 5.0, w: 30.0, h: 28.0 }
@@ -3125,38 +3410,38 @@ impl UiState {
 
     fn nav_prev_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 44.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 44.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     /// Indicador de página: clic para escribir a qué página ir (también `Ctrl+G`).
     fn nav_page_label_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 74.0, y: n.y + 5.0, w: 92.0, h: 28.0 }
+        Rect { x: n.x + 74.0 + self.nav_x_shift(), y: n.y + 5.0, w: 92.0, h: 28.0 }
     }
 
     fn nav_next_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 168.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 168.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_out_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 214.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 214.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_zoom_in_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 296.0, y: n.y + 5.0, w: 28.0, h: 28.0 }
+        Rect { x: n.x + 296.0 + self.nav_x_shift(), y: n.y + 5.0, w: 28.0, h: 28.0 }
     }
 
     fn nav_fit_width_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 340.0, y: n.y + 5.0, w: 54.0, h: 28.0 }
+        Rect { x: n.x + 340.0 + self.nav_x_shift(), y: n.y + 5.0, w: 54.0, h: 28.0 }
     }
 
     fn nav_fit_height_rect(&self) -> Rect {
         let n = self.nav_pill_rect();
-        Rect { x: n.x + 398.0, y: n.y + 5.0, w: 52.0, h: 28.0 }
+        Rect { x: n.x + 398.0 + self.nav_x_shift(), y: n.y + 5.0, w: 52.0, h: 28.0 }
     }
 
     // --- Panel lateral de páginas / índice / búsqueda ---
@@ -3506,7 +3791,7 @@ impl UiState {
                 if self.sidebar_visible() && x < SIDEBAR_W {
                     return self.sidebar_hit(x, y);
                 }
-                if self.nav_sidebar_rect().contains(x, y) {
+                if self.active_tab_is_pdf() && self.nav_sidebar_rect().contains(x, y) {
                     return Some(HoverTarget::SidebarToggle);
                 }
                 if self.nav_page_label_rect().contains(x, y) {
@@ -3606,6 +3891,13 @@ impl UiState {
                 }
                 if self.redo_btn_rect().contains(x, y) {
                     return Some(HoverTarget::RedoBtn);
+                }
+                if self.pill_extra_btn_rect().contains(x, y) {
+                    return Some(if self.active_tab_is_pdf() {
+                        HoverTarget::CaptureBtn
+                    } else {
+                        HoverTarget::PasteBtn
+                    });
                 }
                 if self.show_right_colors() {
                     for i in 0..self.preset_colors.len() {
@@ -3943,10 +4235,16 @@ impl UiState {
                 }
                 Some(HoverTarget::ExportPdfBtn) => self.export_current_pdf(),
                 Some(HoverTarget::SidebarToggle) => {
+                    if !self.active_tab_is_pdf() {
+                        return false;
+                    }
                     self.sidebar_open = !self.sidebar_open;
                     self.sidebar_scroll = 0.0;
                     if let Some(idx) = self.active_idx() {
                         self.clamp_tab_scroll(idx);
+                        if self.sidebar_visible() && self.side_tab != SideTab::Pages {
+                            self.ensure_pdf_info(idx);
+                        }
                     }
                     self.save_tool_prefs();
                     true
@@ -3955,6 +4253,11 @@ impl UiState {
                     self.side_tab = t;
                     self.sidebar_scroll = 0.0;
                     self.text_focus = (t == SideTab::Search).then_some(TextFocus::Search);
+                    if t != SideTab::Pages
+                        && let Some(idx) = self.active_idx()
+                    {
+                        self.ensure_pdf_info(idx);
+                    }
                     true
                 }
                 Some(HoverTarget::SidebarThumb(i)) => self.go_to_page(i),
@@ -3983,7 +4286,21 @@ impl UiState {
                 Some(HoverTarget::TextBold) => {
                     self.text_bold = !self.text_bold;
                     let bold = self.text_bold;
-                    self.style_active_text(Some(bold), None, None);
+                    self.style_active_text(Some(bold), None, None, None, None);
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::TextUnderline) => {
+                    self.text_underline = !self.text_underline;
+                    let underline = self.text_underline;
+                    self.style_active_text(None, Some(underline), None, None, None);
+                    self.save_tool_prefs();
+                    true
+                }
+                Some(HoverTarget::TextStrikethrough) => {
+                    self.text_strikethrough = !self.text_strikethrough;
+                    let strikethrough = self.text_strikethrough;
+                    self.style_active_text(None, None, Some(strikethrough), None, None);
                     self.save_tool_prefs();
                     true
                 }
@@ -4248,16 +4565,29 @@ impl UiState {
                     self.finish_active_text();
                     self.selection = None;
                     self.select_gesture = None;
+                    self.capture_mode = false;
+                    self.capture_drag = None;
                     let prev_left = self.show_left_panel();
+                    let prev_aux = self.show_aux_panel();
                     let prev_right = self.show_right_colors();
                     let prev_tool = self.active_tool;
                     if matches!(tool, Tool::Pen | Tool::Shapes) {
                         self.last_left_tool = tool;
+                    } else if matches!(tool, Tool::Text | Tool::Eraser) {
+                        self.last_aux_tool = tool;
                     }
                     self.active_tool = tool;
                     self.color_picker.open = false;
-                    // Dispara animación de entrada suave al aparecer o cambiar el panel contextual
-                    if self.show_left_panel() && (!prev_left || prev_tool != tool) {
+                    // Dispara animación de entrada suave al aparecer o cambiar el panel izquierdo/auxiliar
+                    if self.show_left_panel() {
+                        if !prev_left || prev_tool != tool {
+                            self.left_anim = 0.0;
+                        }
+                        self.aux_anim = 0.0;
+                    } else if self.show_aux_panel() {
+                        if !prev_aux || prev_tool != tool {
+                            self.aux_anim = 0.0;
+                        }
                         self.left_anim = 0.0;
                     }
                     if self.show_right_colors() && !prev_right {
@@ -4267,6 +4597,32 @@ impl UiState {
                 }
                 Some(HoverTarget::UndoBtn) => self.undo_active(),
                 Some(HoverTarget::RedoBtn) => self.redo_active(),
+                Some(HoverTarget::PasteBtn) => {
+                    if !self.paste_any() {
+                        self.toast(self.lang.tr(
+                            "No hay nada en el portapapeles para pegar",
+                            "Nothing in clipboard to paste",
+                        ));
+                    }
+                    true
+                }
+                Some(HoverTarget::CaptureBtn) => {
+                    if !self.active_tab_is_pdf() {
+                        return false;
+                    }
+                    self.finish_active_text();
+                    self.selection = None;
+                    self.select_gesture = None;
+                    self.capture_drag = None;
+                    self.capture_mode = !self.capture_mode;
+                    if self.capture_mode {
+                        self.toast(self.lang.tr(
+                            "Arrastrá sobre el PDF para capturar un recorte (Esc para salir)",
+                            "Drag over the PDF to capture a snip (Esc to cancel)",
+                        ));
+                    }
+                    true
+                }
                 Some(HoverTarget::Color(idx)) => {
                     if let Some(&hex) = self.preset_colors.get(idx) {
                         self.apply_color(hex);
@@ -4834,18 +5190,26 @@ impl UiState {
                     }
                 }
                 Key::F => {
-                    if self.active_idx().is_some() {
+                    if self.active_tab_is_pdf()
+                        && let Some(idx) = self.active_idx()
+                    {
                         self.sidebar_open = true;
                         self.side_tab = SideTab::Search;
                         self.text_focus = Some(TextFocus::Search);
+                        self.ensure_pdf_info(idx);
                         true
                     } else {
                         false
                     }
                 }
                 Key::B => {
-                    if self.active_idx().is_some() {
+                    if self.active_tab_is_pdf()
+                        && let Some(idx) = self.active_idx()
+                    {
                         self.sidebar_open = !self.sidebar_open;
+                        if self.sidebar_visible() && self.side_tab != SideTab::Pages {
+                            self.ensure_pdf_info(idx);
+                        }
                         self.save_tool_prefs();
                         true
                     } else {
@@ -4887,7 +5251,11 @@ impl UiState {
             Key::F3 => self.step_search(!mods.shift),
             Key::Delete | Key::Backspace => self.sel_action(SelAction::Delete),
             Key::Escape => {
-                if self.color_picker.open {
+                if self.capture_mode || self.capture_drag.is_some() {
+                    self.capture_mode = false;
+                    self.capture_drag = None;
+                    true
+                } else if self.color_picker.open {
                     self.color_picker.open = false;
                     true
                 } else if self.selection.is_some() {
@@ -4941,7 +5309,17 @@ impl UiState {
             Key::B if mods.ctrl => {
                 let bold = !tb.active_box().is_some_and(|b| b.bold);
                 self.text_bold = bold;
-                (true, self.tabs[idx].text_boxes.style_active(Some(bold), None, None))
+                (true, self.tabs[idx].text_boxes.style_active(Some(bold), None, None, None, None))
+            }
+            Key::U if mods.ctrl => {
+                let underline = !tb.active_box().is_some_and(|b| b.underline);
+                self.text_underline = underline;
+                (true, self.tabs[idx].text_boxes.style_active(None, Some(underline), None, None, None))
+            }
+            Key::X if mods.ctrl && mods.shift => {
+                let strike = !tb.active_box().is_some_and(|b| b.strikethrough);
+                self.text_strikethrough = strike;
+                (true, self.tabs[idx].text_boxes.style_active(None, None, Some(strike), None, None))
             }
             Key::Escape | Key::Tab => {
                 self.finish_active_text();
@@ -4976,10 +5354,50 @@ impl UiState {
         true
     }
 
-    /// `Ctrl+V`: pega anotaciones copiadas o, si el portapapeles de Windows tiene texto, crea un cuadro.
+    /// Pega una imagen PNG centrada en la página actual y la deja seleccionada para mover/escalar.
+    fn paste_image_png(&mut self, png: Vec<u8>) -> bool {
+        let Some((px_w, px_h)) = platform::png_dimensions(&png) else {
+            return false;
+        };
+        let Some(idx) = self.active_idx() else { return false };
+        let tab = &mut self.tabs[idx];
+        let Some(info) = tab.page_info(tab.current_page) else { return false };
+        let (pw, ph) = (info.width.max(100.0), info.height.max(100.0));
+        // Las capturas de PDF se renderizan a 2×: arrancamos a mitad de píxeles para respetar tamaño real
+        let mut w = (px_w as f32 * 0.5).max(48.0);
+        let mut h = (px_h as f32 * 0.5).max(48.0);
+        let max_w = (pw - 48.0).max(80.0);
+        let max_h = (ph - 48.0).max(80.0);
+        let fit = (max_w / w).min(max_h / h).min(1.0);
+        w *= fit;
+        h *= fit;
+        let x = ((pw - w) * 0.5).max(16.0);
+        let y = 64.0_f32.min((ph - h - 24.0).max(16.0));
+        let rev = tab.begin_new_revision();
+        let uid = tab.next_uid;
+        tab.next_uid += 1;
+        tab.images.add_image(info.id, x, y, w, h, Arc::new(png), rev, uid);
+        self.capture_mode = false;
+        self.capture_drag = None;
+        self.selection = Some(Selection {
+            page_id: info.id,
+            images: vec![uid],
+            ..Default::default()
+        });
+        self.active_tool = Tool::Select;
+        self.left_anim = 0.0;
+        self.aux_anim = 0.0;
+        self.autosave_tab(idx);
+        true
+    }
+
+    /// `Ctrl+V` / botón Pegar: pega selección interna, captura/imagen del portapapeles de Windows o texto.
     fn paste_any(&mut self) -> bool {
-        if !self.clipboard.is_empty() && (self.active_tool == Tool::Select || platform::clipboard_text().is_none()) {
+        if !self.clipboard.is_empty() && platform::clipboard_seq() == self.internal_clip_seq {
             return self.sel_action(SelAction::Paste);
+        }
+        if let Some(png) = platform::clipboard_image_png() {
+            return self.paste_image_png(png);
         }
         let Some(text) = platform::clipboard_text().filter(|t| !t.trim().is_empty()) else {
             return self.sel_action(SelAction::Paste);
@@ -5233,6 +5651,9 @@ impl UiState {
             return if self.hit_test(x, y).is_some() { CursorKind::Hand } else { CursorKind::Arrow };
         }
         let Some((index, px, py)) = self.screen_to_page(idx, x, y) else { return CursorKind::Arrow };
+        if self.capture_mode && self.active_tab_is_pdf() {
+            return CursorKind::Cross;
+        }
         let tab = &self.tabs[idx];
         match self.active_tool {
             Tool::Pen | Tool::Shapes | Tool::Eraser => CursorKind::Cross,
@@ -5264,12 +5685,13 @@ impl UiState {
 
         // Ajustar al ancho automáticamente la primera vez que se muestra cualquier cuaderno o PDF
         let doc_w = self.doc_w();
+        let fit_margin = self.fit_width_margin();
         if let Some(idx) = self.active_idx() {
             let tab = &mut self.tabs[idx];
             tab.sync_layout();
             if tab.needs_fit_width {
                 let page = tab.current_page;
-                tab.zoom = tab.layout.fit_width_zoom(page, doc_w, h);
+                tab.zoom = tab.layout.fit_width_zoom_with_margin(page, doc_w, h, fit_margin);
                 tab.scroll_x = 0.0;
                 tab.scroll_y = tab.layout.scroll_y_for_page(page, doc_w, h, tab.zoom);
                 tab.needs_fit_width = false;
@@ -5282,10 +5704,22 @@ impl UiState {
             t.bg_canvas
         });
 
+        if self.pdf_cache_prune_needed {
+            self.pdf_cache_prune_needed = false;
+            let open_pdfs: Vec<&platform::NativePdf> = self
+                .tabs
+                .iter()
+                .filter_map(|tb| tb.pdf.as_ref().map(|d| d.native()))
+                .collect();
+            painter.retain_pdf_cache(&open_pdfs);
+        }
+
         match self.screen {
             Screen::Notebook(idx) => {
                 if self.tabs.get(idx).is_some_and(|tb| tb.pdf.is_none()) {
                     painter.clear_pdf_cache();
+                } else if !self.sidebar_visible() || self.side_tab != SideTab::Pages {
+                    painter.clear_thumb_cache();
                 }
                 if self.presentation_mode {
                     self.draw_presentation_view(painter, idx);
@@ -5753,6 +6187,7 @@ impl UiState {
             }
         }
         let rev = tab.current_rev;
+        tab.images.draw_page(painter, info.id, rect, src_w, src_h, rev);
         tab.ink.draw_page(painter, info.id, rect, src_w, src_h, rev, view);
         tab.shapes.draw_page(painter, info.id, rect, src_w, src_h, rev);
         tab.text_boxes
@@ -5799,6 +6234,17 @@ impl UiState {
                 painter.fill_polygon(&pts, t.accent.with_alpha(0.08));
             }
             painter.stroke_polyline(&pts, 1.5, t.accent, true, true);
+        }
+
+        // Recorte rectangular de captura PDF en curso
+        if let Some(drag) = self.capture_drag
+            && drag.page_id == info.id
+        {
+            let (sx0, sy0) = to_screen(drag.start.0.min(drag.end.0), drag.start.1.min(drag.end.1));
+            let (sx1, sy1) = to_screen(drag.start.0.max(drag.end.0), drag.start.1.max(drag.end.1));
+            let r = Rect { x: sx0, y: sy0, w: (sx1 - sx0).max(1.0), h: (sy1 - sy0).max(1.0) };
+            painter.fill_rect(r, t.accent.with_alpha(0.14));
+            painter.stroke_rect_styled(r, t.accent, 2.0, true);
         }
     }
 
@@ -5915,6 +6361,40 @@ impl UiState {
             rr,
             if can_redo { t.text_primary } else { t.separator },
         );
+
+        // Botón contextual a la derecha de Deshacer/Rehacer: Capturar recorte en PDFs o Pegar en cuadernos
+        let er = self.pill_extra_btn_rect();
+        let is_pdf = self.active_tab_is_pdf();
+        let extra_active = is_pdf && self.capture_mode;
+        let extra_hover = self.hover == Some(if is_pdf { HoverTarget::CaptureBtn } else { HoverTarget::PasteBtn });
+        if extra_active {
+            painter.fill_rounded_rect(er, 18.0, t.btn_active);
+        } else if extra_hover {
+            painter.fill_rounded_rect(er, 18.0, t.btn_hover);
+        }
+        let extra_fg = if extra_active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+        draw_icon(painter, if is_pdf { Icon::Capture } else { Icon::Paste }, er, extra_fg);
+
+        let pill_tip = match self.hover {
+            Some(HoverTarget::UndoBtn) => Some((ur, self.lang.tr("Deshacer (Ctrl+Z)", "Undo (Ctrl+Z)"))),
+            Some(HoverTarget::RedoBtn) => Some((rr, self.lang.tr("Rehacer (Ctrl+Y)", "Redo (Ctrl+Y)"))),
+            Some(HoverTarget::CaptureBtn) => Some((er, self.lang.tr("Capturar recorte del PDF", "Capture PDF snip"))),
+            Some(HoverTarget::PasteBtn) => Some((er, self.lang.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)"))),
+            _ => None,
+        };
+        if let Some((btn, text)) = pill_tip {
+            let tw = (text.chars().count() as f32 * 6.4 + 20.0).clamp(80.0, 220.0);
+            let tr = Rect {
+                x: (btn.x + (btn.w - tw) * 0.5).clamp(8.0, (w - tw - 8.0).max(8.0)),
+                y: pill.y + pill.h + 8.0,
+                w: tw,
+                h: 26.0,
+            };
+            draw_soft_shadow(painter, tr, 8.0, t.is_dark);
+            painter.fill_rounded_rect(tr, 8.0, t.pill_bg);
+            painter.stroke_rounded_rect(tr, 8.0, t.border, 1.0);
+            painter.draw_text(text, tr, 11.0, false, TextAlign::Center, t.text_primary);
+        }
 
         // 3. Panel lateral IZQUIERDO ultra-compacto solo íconos con animación simétrica de entrada y salida
         if self.show_left_panel() || self.left_anim > 0.01 {
@@ -6204,75 +6684,96 @@ impl UiState {
             }
         }
 
-        // 3.5 Panel auxiliar: texto (negrita/tamaño), borrador (modo) o acciones de selección
-        if self.show_aux_panel() {
-            let p = self.aux_panel_rect();
-            draw_soft_shadow(painter, p, 24.0, t.is_dark);
-            painter.fill_rounded_rect(p, 24.0, t.pill_bg);
-            painter.stroke_rounded_rect(p, 24.0, t.border, 1.0);
-            let mut tooltip: Option<(f32, String)> = None;
-            let l = self.lang;
-            for (i, item) in self.aux_items().into_iter().enumerate() {
-                let r = self.aux_item_rect(i);
-                let active = match item {
-                    HoverTarget::TextBold => self.text_bold,
-                    HoverTarget::EraserMode(partial) => self.partial_eraser == partial,
-                    _ => false,
-                };
-                let hover = self.hover == Some(item);
-                if active {
-                    painter.fill_rounded_rect(r, 15.0, t.btn_active);
-                } else if hover {
-                    painter.fill_rounded_rect(r, 15.0, t.btn_hover);
-                }
-                let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
-                let (glyph, icon, tip) = match item {
-                    HoverTarget::TextBold => ("B", None, l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
-                    HoverTarget::TextSizeUp => ("A+", None, l.tr("Texto más grande", "Larger text")),
-                    HoverTarget::TextSizeDown => ("A−", None, l.tr("Texto más chico", "Smaller text")),
-                    HoverTarget::EraserMode(false) => {
-                        ("", Some(Icon::EraserWhole), l.tr("Borrar trazos completos", "Erase whole strokes"))
+        // 3.5 Panel auxiliar: texto (negrita/subrayado/tachado/tamaño), borrador (modo) o acciones de selección
+        if self.show_aux_panel() || self.aux_anim > 0.01 {
+            let panel_tool = self.aux_panel_tool();
+            let items = self.aux_items_for(panel_tool);
+            if !items.is_empty() {
+                let ease = ease_out_cubic(self.aux_anim);
+                let slide_x = -68.0 * (1.0 - ease);
+                let mut p = self.aux_panel_rect();
+                p.x += slide_x;
+                draw_soft_shadow(painter, p, 24.0, t.is_dark);
+                painter.fill_rounded_rect(p, 24.0, t.pill_bg);
+                painter.stroke_rounded_rect(p, 24.0, t.border, 1.0);
+                let mut tooltip: Option<(f32, String)> = None;
+                let l = self.lang;
+                for (i, item) in items.into_iter().enumerate() {
+                    let mut r = self.aux_item_rect(i);
+                    r.x += slide_x;
+                    let active = match item {
+                        HoverTarget::TextBold => self.text_bold,
+                        HoverTarget::TextUnderline => self.text_underline,
+                        HoverTarget::TextStrikethrough => self.text_strikethrough,
+                        HoverTarget::EraserMode(partial) => self.partial_eraser == partial,
+                        _ => false,
+                    };
+                    let hover = self.hover == Some(item);
+                    if active {
+                        painter.fill_rounded_rect(r, 15.0, t.btn_active);
+                    } else if hover {
+                        painter.fill_rounded_rect(r, 15.0, t.btn_hover);
                     }
-                    HoverTarget::EraserMode(true) => (
-                        "",
-                        Some(Icon::EraserPartial),
-                        l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)"),
-                    ),
-                    HoverTarget::Sel(SelAction::Copy) => ("", Some(Icon::Copy), l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
-                    HoverTarget::Sel(SelAction::Cut) => ("", Some(Icon::Cut), l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
-                    HoverTarget::Sel(SelAction::Paste) => ("", Some(Icon::Paste), l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
-                    HoverTarget::Sel(SelAction::Duplicate) => {
-                        ("", Some(Icon::Duplicate), l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)"))
+                    let fg = if active { Color::from_hex(0xFFFFFF) } else { t.text_primary };
+                    let (glyph, icon, tip) = match item {
+                        HoverTarget::TextBold => ("B", None, l.tr("Negrita (Ctrl+B)", "Bold (Ctrl+B)")),
+                        HoverTarget::TextUnderline => ("U", None, l.tr("Subrayado (Ctrl+U)", "Underline (Ctrl+U)")),
+                        HoverTarget::TextStrikethrough => ("S", None, l.tr("Tachado (Ctrl+Shift+X)", "Strikethrough (Ctrl+Shift+X)")),
+                        HoverTarget::TextSizeUp => ("A+", None, l.tr("Texto más grande", "Larger text")),
+                        HoverTarget::TextSizeDown => ("A−", None, l.tr("Texto más chico", "Smaller text")),
+                        HoverTarget::EraserMode(false) => {
+                            ("", Some(Icon::EraserWhole), l.tr("Borrar trazos completos", "Erase whole strokes"))
+                        }
+                        HoverTarget::EraserMode(true) => (
+                            "",
+                            Some(Icon::EraserPartial),
+                            l.tr("Borrador parcial (corta trazos)", "Partial eraser (cuts strokes)"),
+                        ),
+                        HoverTarget::Sel(SelAction::Copy) => ("", Some(Icon::Copy), l.tr("Copiar (Ctrl+C)", "Copy (Ctrl+C)")),
+                        HoverTarget::Sel(SelAction::Cut) => ("", Some(Icon::Cut), l.tr("Cortar (Ctrl+X)", "Cut (Ctrl+X)")),
+                        HoverTarget::Sel(SelAction::Paste) => ("", Some(Icon::Paste), l.tr("Pegar (Ctrl+V)", "Paste (Ctrl+V)")),
+                        HoverTarget::Sel(SelAction::Duplicate) => {
+                            ("", Some(Icon::Duplicate), l.tr("Duplicar (Ctrl+D)", "Duplicate (Ctrl+D)"))
+                        }
+                        HoverTarget::Sel(SelAction::Delete) => ("", Some(Icon::Trash), l.tr("Borrar (Supr)", "Delete (Del)")),
+                        _ => ("", None, ""),
+                    };
+                    match icon {
+                        Some(icon) => draw_icon(painter, icon, r, fg),
+                        None => {
+                            painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg);
+                            if item == HoverTarget::TextUnderline {
+                                let y = r.y + r.h * 0.5 + 7.5;
+                                painter.draw_line_round(r.x + 11.5, y, r.x + r.w - 11.5, y, 1.4, fg);
+                            } else if item == HoverTarget::TextStrikethrough {
+                                let y = r.y + r.h * 0.5 + 0.5;
+                                painter.draw_line_round(r.x + 10.5, y, r.x + r.w - 10.5, y, 1.4, fg);
+                            }
+                        }
                     }
-                    HoverTarget::Sel(SelAction::Delete) => ("", Some(Icon::Trash), l.tr("Borrar (Supr)", "Delete (Del)")),
-                    _ => ("", None, ""),
-                };
-                match icon {
-                    Some(icon) => draw_icon(painter, icon, r, fg),
-                    None => painter.draw_text(glyph, r, 13.0, true, TextAlign::Center, fg),
+                    if hover {
+                        tooltip = Some((r.y + r.h * 0.5, tip.to_string()));
+                    }
                 }
-                if hover {
-                    tooltip = Some((r.y + r.h * 0.5, tip.to_string()));
+                if panel_tool == Tool::Text {
+                    let r3 = self.aux_item_rect(3);
+                    painter.draw_text(
+                        &format!("{:.0}", self.text_size),
+                        Rect { x: p.x, y: r3.y + r3.h + 1.0, w: p.w, h: 20.0 },
+                        10.5,
+                        true,
+                        TextAlign::Center,
+                        t.text_muted,
+                    );
                 }
-            }
-            if self.active_tool == Tool::Text {
-                let r1 = self.aux_item_rect(1);
-                painter.draw_text(
-                    &format!("{:.0}", self.text_size),
-                    Rect { x: p.x, y: r1.y + r1.h + 1.0, w: p.w, h: 20.0 },
-                    10.5,
-                    true,
-                    TextAlign::Center,
-                    t.text_muted,
-                );
-            }
-            if let Some((ty, text)) = tooltip {
-                let tip_w = (text.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, 260.0);
-                let tip_rect = Rect { x: p.x + p.w + 10.0, y: ty - 14.0, w: tip_w, h: 28.0 };
-                draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
-                painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
-                painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
-                painter.draw_text(&text, tip_rect, 11.5, false, TextAlign::Center, t.text_primary);
+                if let Some((ty, text)) = tooltip {
+                    let tip_w = (text.chars().count() as f32 * 6.8 + 22.0).clamp(76.0, 260.0);
+                    let tip_rect = Rect { x: p.x + p.w + 10.0, y: ty - 14.0, w: tip_w, h: 28.0 };
+                    draw_soft_shadow(painter, tip_rect, 8.0, t.is_dark);
+                    painter.fill_rounded_rect(tip_rect, 8.0, t.pill_bg);
+                    painter.stroke_rounded_rect(tip_rect, 8.0, t.border, 1.0);
+                    painter.draw_text(&text, tip_rect, 11.5, false, TextAlign::Center, t.text_primary);
+                }
             }
         }
 
@@ -6374,23 +6875,26 @@ impl UiState {
         // 6. Sombra sutil en la píldora inferior de navegación
         if let Some(tab) = tab {
             let nav = self.nav_pill_rect();
+            let shift = self.nav_x_shift();
             draw_soft_shadow(painter, nav, 19.0, t.is_dark);
             painter.fill_rounded_rect(nav, 19.0, t.pill_bg);
             painter.stroke_rounded_rect(nav, 19.0, t.border, 1.0);
 
             let sb_r = self.nav_sidebar_rect();
-            if self.sidebar_open {
-                painter.fill_rounded_rect(sb_r, 14.0, t.btn_active);
-            } else if self.hover == Some(HoverTarget::SidebarToggle) {
-                painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
+            if self.active_tab_is_pdf() {
+                if self.sidebar_open {
+                    painter.fill_rounded_rect(sb_r, 14.0, t.btn_active);
+                } else if self.hover == Some(HoverTarget::SidebarToggle) {
+                    painter.fill_rounded_rect(sb_r, 14.0, t.btn_hover);
+                }
+                draw_icon_sized(
+                    painter,
+                    Icon::Sidebar,
+                    sb_r,
+                    18.0,
+                    if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
+                );
             }
-            draw_icon_sized(
-                painter,
-                Icon::Sidebar,
-                sb_r,
-                18.0,
-                if self.sidebar_open { Color::from_hex(0xFFFFFF) } else { t.text_primary },
-            );
 
             let prev_r = self.nav_prev_rect();
             if self.hover == Some(HoverTarget::PrevPage) {
@@ -6422,7 +6926,7 @@ impl UiState {
             draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 204.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 204.0 + shift, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );
@@ -6437,7 +6941,7 @@ impl UiState {
             painter.draw_text(
                 &zoom_label,
                 Rect {
-                    x: nav.x + 242.0,
+                    x: nav.x + 242.0 + shift,
                     y: nav.y,
                     w: 54.0,
                     h: nav.h,
@@ -6455,7 +6959,7 @@ impl UiState {
             draw_icon_sized(painter, Icon::Plus, zin_r, 16.0, t.text_primary);
 
             painter.fill_rounded_rect(
-                Rect { x: nav.x + 331.0, y: nav.y + 9.0, w: 1.0, h: 20.0 },
+                Rect { x: nav.x + 331.0 + shift, y: nav.y + 9.0, w: 1.0, h: 20.0 },
                 0.0,
                 t.separator,
             );

@@ -18,7 +18,7 @@ pub use library::{
     allocate_unique_path, internal_notebooks_dir,
 };
 pub use model::{
-    BLANK_PAGE_SIZE, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PageVersion, PointData,
+    BLANK_PAGE_SIZE, ImageData, NotebookSnapshot, PageInfo, PagePaper, PageTemplate, PageVersion, PointData,
     ShapeData, StrokeData, TEXT_AUTO_MAX_WIDTH, TemplateGeometry, TEXT_MIN_WIDTH, TEXT_PAD, TextBoxData, pages_at,
     text_wrap_width,
 };

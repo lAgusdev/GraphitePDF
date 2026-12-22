@@ -79,6 +79,18 @@ impl WindowHandler for GraphiteApp {
     fn wants_close(&self) -> bool {
         self.ui.wants_close
     }
+
+    fn title_bar_height(&self) -> f32 {
+        self.ui.title_bar_height()
+    }
+
+    fn caption_buttons_width(&self) -> f32 {
+        self.ui.caption_buttons_width()
+    }
+
+    fn is_dark_theme(&self) -> bool {
+        self.ui.theme.is_dark
+    }
 }
 
 /// Guarda los cierres inesperados en la carpeta de registros para poder diagnosticarlos.

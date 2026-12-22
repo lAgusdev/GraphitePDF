@@ -20,9 +20,37 @@ pub struct PdfInfo {
     pub page_texts: Vec<String>,
 }
 
+/// Filtra flujos pesados que no aportan ni texto ni índice (imágenes, fuentes binarias, metadatos)
+/// para evitar que `lopdf` multiplique el consumo de RAM en PDFs escaneados o con muchas fotos.
+fn filter_for_text_and_outline(id: ObjectId, obj: &mut Object) -> Option<(ObjectId, Object)> {
+    if let Object::Stream(stream) = obj {
+        let skip_subtype = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|v| v.as_name().ok())
+            .is_some_and(|n| matches!(n, b"Image" | b"Type1C" | b"CIDFontType0C" | b"OpenType" | b"XML"));
+        let skip_type = stream
+            .dict
+            .get(b"Type")
+            .ok()
+            .and_then(|v| v.as_name().ok())
+            .is_some_and(|n| n == b"Metadata");
+        let skip_font_binary = stream.dict.has(b"Length1");
+        if skip_subtype || skip_type || skip_font_binary {
+            return None;
+        }
+        // Los streams no pueden existir dentro de `ObjStm` (PDF §7.5.7); fuera de `ObjStm`
+        // `lopdf` descarta el valor devuelto y conserva `obj` sin necesidad de clonar el buffer.
+        return Some((id, Object::Null));
+    }
+    Some((id, obj.clone()))
+}
+
 /// Lee índice y texto del PDF (lento en PDFs grandes: llamar desde un hilo de fondo).
 pub fn read_pdf_info(path: &Path) -> Result<PdfInfo, String> {
-    let doc = LoDoc::load(path).map_err(|e| format!("No se pudo leer el PDF: {e}"))?;
+    let doc = LoDoc::load_filtered(path, filter_for_text_and_outline)
+        .map_err(|e| format!("No se pudo leer el PDF: {e}"))?;
     let pages = doc.get_pages();
     let page_of: HashMap<ObjectId, u32> = pages.iter().map(|(n, id)| (*id, n - 1)).collect();
     let outline = read_outline(&doc, &page_of);
@@ -250,5 +278,81 @@ mod tests {
         let hits = search_pages(&pages, "fisica", 10);
         assert_eq!(hits.iter().map(|h| h.page).collect::<Vec<_>>(), vec![0, 2]);
         assert!(hits[0].snippet.contains("Física"));
+    }
+
+    #[test]
+    fn filtered_load_skips_images_and_keeps_text_and_outline() {
+        use lopdf::{Stream, content::{Content, Operation}, dictionary};
+
+        let mut doc = LoDoc::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+            },
+            vec![0xFF; 64 * 1024],
+        ));
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => img_id },
+        });
+        let content = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec!["F1".into(), 12.into()]),
+                Operation::new("Tj", vec![Object::string_literal("Hola Graphite")]),
+                Operation::new("ET", vec![]),
+            ],
+        };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Contents" => content_id,
+            "Resources" => resources_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let outline_item_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Capitulo 1"),
+            "Dest" => vec![page_id.into(), Object::Name(b"Fit".to_vec())],
+        });
+        let outlines_id = doc.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => outline_item_id,
+            "Last" => outline_item_id,
+            "Count" => 1,
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Outlines" => outlines_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let tmp = std::env::temp_dir().join("graphite_test_filtered_pdf.pdf");
+        doc.save(&tmp).unwrap();
+        let info = read_pdf_info(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(info.outline.len(), 1);
+        assert_eq!(info.outline[0].title, "Capitulo 1");
+        assert_eq!(info.outline[0].page, 0);
+        assert!(info.page_texts.first().is_some_and(|t| t.contains("Hola Graphite")));
     }
 }

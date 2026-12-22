@@ -58,8 +58,24 @@ pub struct TextBoxData {
     pub color_hex: u32,
     pub font_size: f32,
     pub bold: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
     /// Ancho de ajuste de línea en unidades de página (`0` = automático).
     pub width: f32,
+    pub created_rev: u64,
+    pub deleted_rev: Option<u64>,
+}
+
+/// Imagen pegada (captura de PDF o imagen del portapapeles), compartida con `Arc` para no duplicar bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageData {
+    pub uid: u64,
+    pub page_index: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub png_bytes: Arc<Vec<u8>>,
     pub created_rev: u64,
     pub deleted_rev: Option<u64>,
 }
@@ -224,6 +240,7 @@ pub struct NotebookSnapshot {
     pub strokes: Vec<StrokeData>,
     pub shapes: Vec<ShapeData>,
     pub text_boxes: Vec<TextBoxData>,
+    pub images: Vec<ImageData>,
     /// Problemas no fatales encontrados al abrir (p. ej. trazos dañados que se omitieron).
     pub load_warnings: Vec<String>,
 }
@@ -234,7 +251,8 @@ impl NotebookSnapshot {
         let max_s = self.strokes.iter().map(|s| s.uid).max().unwrap_or(0);
         let max_sh = self.shapes.iter().map(|s| s.uid).max().unwrap_or(0);
         let max_t = self.text_boxes.iter().map(|s| s.uid).max().unwrap_or(0);
-        max_s.max(max_sh).max(max_t) + 1
+        let max_i = self.images.iter().map(|s| s.uid).max().unwrap_or(0);
+        max_s.max(max_sh).max(max_t).max(max_i) + 1
     }
 }
 

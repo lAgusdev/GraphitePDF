@@ -30,6 +30,7 @@ pub fn draw_soft_shadow(painter: &Painter, rect: Rect, radius: f32, is_dark: boo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     Brush,
+    Capture,
     Check,
     ChevronDown,
     ChevronLeft,
@@ -81,6 +82,7 @@ impl Icon {
     fn source(self) -> &'static str {
         match self {
             Icon::Brush => include_str!("../../../app/resources/icons/ui/brush.svg"),
+            Icon::Capture => include_str!("../../../app/resources/icons/ui/capture.svg"),
             Icon::Check => include_str!("../../../app/resources/icons/ui/check.svg"),
             Icon::ChevronDown => include_str!("../../../app/resources/icons/ui/chevron-down.svg"),
             Icon::ChevronLeft => include_str!("../../../app/resources/icons/ui/chevron-left.svg"),

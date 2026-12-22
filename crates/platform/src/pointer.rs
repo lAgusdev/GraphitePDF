@@ -42,6 +42,8 @@ pub struct PointerEvent {
     pub pressure: f32,
     /// `true` si el usuario está usando el botón borrador o la goma trasera del lápiz.
     pub is_eraser: bool,
+    /// `true` si está presionado el botón lateral secundario (barrel) del lápiz (modo Selector/lazo).
+    pub is_barrel: bool,
     /// `true` si `Shift` está presionado (para restringir líneas/formas a 45° / 1:1).
     pub shift: bool,
     /// Marca de tiempo del evento en milisegundos (reloj del sistema, para filtros de suavizado).
@@ -55,9 +57,12 @@ pub enum PointerResult {
     Consumed,
 }
 
-/// Bits de `POINTER_PEN_INFO.penFlags`: goma trasera invertida (en rango) y borrador presionado.
+/// Bits de `POINTER_PEN_INFO.penFlags`: botón lateral (barrel), goma trasera invertida y borrador.
+const PEN_FLAG_BARREL: u32 = 0x0000_0001;
 const PEN_FLAG_INVERTED: u32 = 0x0000_0002;
 const PEN_FLAG_ERASER: u32 = 0x0000_0004;
+/// Bit de `POINTER_INFO.pointerFlags` usado por algunos drivers de lápiz para el 2.º botón lateral.
+const POINTER_FLAG_SECONDBUTTON: u32 = 0x0000_0020;
 /// Tope de puntos históricos por mensaje (los digitalizadores de 240 Hz agrupan pocos por cuadro).
 const MAX_HISTORY: u32 = 64;
 
@@ -127,6 +132,9 @@ fn pen_event(
         0.5
     };
     let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
+    let is_barrel = !is_eraser
+        && ((pen.penFlags & PEN_FLAG_BARREL) != 0
+            || (pen.pointerInfo.pointerFlags.0 & POINTER_FLAG_SECONDBUTTON) != 0);
     let (sx, sy) = precise_screen_point(&pen.pointerInfo);
     PointerEvent {
         pointer_id,
@@ -136,6 +144,7 @@ fn pen_event(
         y: (sy - origin.1) / scale,
         pressure,
         is_eraser,
+        is_barrel,
         shift,
         time_ms: pen.pointerInfo.dwTime,
     }
@@ -202,6 +211,7 @@ pub(crate) fn read_pointer_events(
         y: (info.ptPixelLocation.y as f32 - origin.1) / scale,
         pressure: 0.5,
         is_eraser: false,
+        is_barrel: false,
         shift,
         time_ms: info.dwTime,
     }]

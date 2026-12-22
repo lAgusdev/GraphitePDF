@@ -7,9 +7,15 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-            MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+        Graphics::{
+            Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+                DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+            },
+            Gdi::{
+                BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+            },
         },
         System::{
             Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
@@ -17,33 +23,38 @@ use windows::{
             LibraryLoader::GetModuleHandleW,
         },
         UI::{
+            Controls::MARGINS,
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
-                SetProcessDpiAwarenessContext,
+                GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                GetKeyState, ReleaseCapture, SetCapture, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE,
-                VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F11, VK_HOME, VK_LEFT,
-                VK_MENU, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT,
-                VK_SHIFT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
+                GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VK_ADD, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
+                VK_ESCAPE, VK_F2, VK_F3, VK_F5, VK_F11, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+                VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE,
+                VK_SUBTRACT, VK_TAB, VK_UP,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::{
                 CS_DBLCLKS, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
                 DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetMessageTime,
-                GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HTCLIENT, IDC_ARROW,
-                IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENWSE, KillTimer,
-                LoadCursorW, LoadIconW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-                RegisterClassW, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW,
-                SetWindowPlacement, SetWindowPos, TranslateMessage, WINDOW_EX_STYLE,
-                WINDOWPLACEMENT, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA,
-                WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-                WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POINTERDOWN,
-                WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
-                WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
-                WS_VISIBLE,
+                GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM,
+                HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
+                HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
+                IDC_SIZENWSE, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
+                NCCALCSIZE_PARAMS, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED,
+                SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
+                SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+                WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+                WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+                WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+                WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
+                WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
+                WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
     },
@@ -74,6 +85,56 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 pub(crate) fn main_hwnd() -> Option<HWND> {
     let raw = MAIN_HWND.load(Ordering::Acquire);
     (raw != 0).then_some(HWND(raw as *mut _))
+}
+
+/// Comandos de control de la ventana desde la barra de título personalizada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCommand {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+/// `true` si la ventana principal está maximizada.
+pub fn window_is_maximized() -> bool {
+    main_hwnd().is_some_and(|hwnd| unsafe { IsZoomed(hwnd).as_bool() })
+}
+
+/// Ejecuta minimizar, maximizar/restaurar o cerrar sobre la ventana principal.
+pub fn send_window_command(cmd: WindowCommand) {
+    let Some(hwnd) = main_hwnd() else { return };
+    unsafe {
+        match cmd {
+            WindowCommand::Minimize => {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            WindowCommand::ToggleMaximize => {
+                let sw = if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE };
+                let _ = ShowWindow(hwnd, sw);
+            }
+            WindowCommand::Close => {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Ajusta el borde DWM de Windows 11 al tema claro u oscuro de la app.
+pub fn set_window_dark_mode(dark: bool) {
+    let Some(hwnd) = main_hwnd() else { return };
+    apply_dwm_dark_mode(hwnd, dark);
+}
+
+fn apply_dwm_dark_mode(hwnd: HWND, dark: bool) {
+    let val: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &val as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 /// Despierta el hilo de UI desde cualquier hilo (p. ej. al terminar un guardado o una apertura en
@@ -116,6 +177,7 @@ pub enum Key {
     O,
     P,
     S,
+    U,
     V,
     W,
     X,
@@ -245,13 +307,27 @@ pub trait WindowHandler {
     fn wants_close(&self) -> bool {
         false
     }
+    /// Altura en DIPs de la barra de título personalizada (`0.0` en pantalla completa).
+    fn title_bar_height(&self) -> f32 {
+        0.0
+    }
+    /// Ancho en DIPs reservado a la derecha para los botones Minimizar/Maximizar/Cerrar.
+    fn caption_buttons_width(&self) -> f32 {
+        0.0
+    }
+    /// Tema inicial/actual para sincronizar el borde DWM de Windows 11.
+    fn is_dark_theme(&self) -> bool {
+        true
+    }
 }
 
 const HOLD_TIMER_ID: usize = 1;
 const ANIM_TIMER_ID: usize = 2;
 const APP_TIMER_ID: usize = 3;
 const REFINE_TIMER_ID: usize = 4;
+const IDLE_TRIM_TIMER_ID: usize = 5;
 const REFINE_DELAY_MS: u32 = 40;
+const IDLE_TRIM_DELAY_MS: u32 = 3000;
 const MIN_WINDOW_W: f32 = 760.0;
 const MIN_WINDOW_H: f32 = 520.0;
 
@@ -308,6 +384,7 @@ struct WindowState {
     ink_trail_gen: Option<u32>,
     mouse_drawing: bool,
     mouse_captured: bool,
+    tracking_mouse_leave: bool,
     last_mouse: (f32, f32),
     anim_timer_running: bool,
     app_timer_running: bool,
@@ -448,6 +525,7 @@ impl WindowState {
         self.d2d.clear_cache();
         self.d2d.detach_target();
         let _ = self.d2d.attach_swap_chain(&self.gpu.swap_chain, dpi);
+        self.gpu.trim();
     }
 
     /// Recrea D3D11 + Direct2D tras perder el dispositivo (driver actualizado, GPU desconectada).
@@ -459,7 +537,14 @@ impl WindowState {
         let Ok(gpu) = GpuContext::new(hwnd, self.width_px, self.height_px) else {
             return;
         };
-        let Ok(d2d) = D2dRenderer::new(&self.factory, &gpu.dxgi_device, &gpu.swap_chain, self.dpi, self.icon)
+        let Ok(d2d) = D2dRenderer::new(
+            &self.factory,
+            &gpu.dxgi_device,
+            &gpu.swap_chain,
+            self.dpi,
+            self.icon,
+            gpu.shared_memory_gpu,
+        )
         else {
             return;
         };
@@ -493,6 +578,10 @@ impl WindowState {
             self.recover_device(hwnd);
             return;
         }
+        if self.d2d.take_needs_trim() {
+            self.d2d.clear_device_resources();
+            self.gpu.trim();
+        }
         // Quedaron páginas PDF por rasterizar en alta resolución: las refinamos en breve
         if self.d2d.take_pending() && !self.refine_timer_running {
             unsafe {
@@ -500,12 +589,17 @@ impl WindowState {
             }
             self.refine_timer_running = true;
         }
+        // Temporizador de un solo disparo: 3 s sin interacción libera cachés fuera de pantalla y RAM de GPU
+        unsafe {
+            let _ = SetTimer(Some(hwnd), IDLE_TRIM_TIMER_ID, IDLE_TRIM_DELAY_MS, None);
+        }
         self.sync_anim_timer(hwnd);
         self.sync_app_timer(hwnd);
     }
 
     fn on_minimize(&mut self) {
         self.d2d.clear_cache();
+        crate::text::clear_caches();
         self.gpu.trim();
     }
 
@@ -526,6 +620,7 @@ impl WindowState {
             y,
             pressure: 0.5,
             is_eraser: false,
+            is_barrel: false,
             shift: current_modifiers().shift,
             time_ms: unsafe { GetMessageTime() } as u32,
         }
@@ -552,6 +647,17 @@ impl WindowState {
     fn handle_mouse(&mut self, hwnd: HWND, msg: u32, lparam: LPARAM) {
         let (x, y) = self.logical_from_lparam(lparam);
         self.last_mouse = (x, y);
+        if msg == WM_MOUSEMOVE && !self.tracking_mouse_leave {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut tme).is_ok() } {
+                self.tracking_mouse_leave = true;
+            }
+        }
 
         // Doble clic: la interfaz decide si lo usa (p. ej. seleccionar una palabra);
         // si no, se trata como un clic normal (así también se puede dibujar o tocar botones)
@@ -752,6 +858,13 @@ impl WindowState {
                 self.refine_timer_running = false;
                 Self::invalidate(hwnd);
             }
+            IDLE_TRIM_TIMER_ID => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDLE_TRIM_TIMER_ID);
+                }
+                self.d2d.trim_idle();
+                self.gpu.trim();
+            }
             _ => {}
         }
     }
@@ -802,6 +915,7 @@ impl WindowState {
             0x4F => Key::O,
             0x50 => Key::P,
             0x53 => Key::S,
+            0x55 => Key::U,
             0x56 => Key::V,
             0x57 => Key::W,
             0x58 => Key::X,
@@ -895,6 +1009,65 @@ impl WindowState {
         true
     }
 
+    fn handle_nchittest(&self, hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+        if self.is_fullscreen {
+            return Some(LRESULT(HTCLIENT as isize));
+        }
+        let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+        let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let scale = self.dpi / 96.0;
+
+        // En ventana restaurada, bordes de 6 DIPs para redimensionar en las 8 direcciones
+        if !unsafe { IsZoomed(hwnd).as_bool() } {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() } {
+                let border = (6.0 * scale).round() as i32;
+                let left = sx < wr.left + border;
+                let right = sx >= wr.right - border;
+                let top = sy < wr.top + border;
+                let bottom = sy >= wr.bottom - border;
+                let hit = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(HTTOPLEFT),
+                    (_, true, true, _) => Some(HTTOPRIGHT),
+                    (true, _, _, true) => Some(HTBOTTOMLEFT),
+                    (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                    (true, _, _, _) => Some(HTLEFT),
+                    (_, true, _, _) => Some(HTRIGHT),
+                    (_, _, true, _) => Some(HTTOP),
+                    (_, _, _, true) => Some(HTBOTTOM),
+                    _ => None,
+                };
+                if let Some(h) = hit {
+                    return Some(LRESULT(h as isize));
+                }
+            }
+        }
+
+        let title_h = self.handler.title_bar_height();
+        if title_h > 0.0 {
+            let mut pt = POINT { x: sx, y: sy };
+            if unsafe { ScreenToClient(hwnd, &mut pt).as_bool() } {
+                let lx = pt.x as f32 / scale;
+                let ly = pt.y as f32 / scale;
+                if ly >= 0.0 && ly < title_h {
+                    let logical_w = self.width_px as f32 / scale;
+                    let btns_w = self.handler.caption_buttons_width();
+                    if lx >= logical_w - btns_w {
+                        return Some(LRESULT(HTCLIENT as isize));
+                    }
+                    return Some(LRESULT(HTCAPTION as isize));
+                }
+            }
+        }
+        Some(LRESULT(HTCLIENT as isize))
+    }
+
+    fn handle_mouse_leave(&mut self, hwnd: HWND) {
+        self.tracking_mouse_leave = false;
+        let changed = self.handler.on_mouse(MouseEvent::Move { x: -1.0, y: -1.0 });
+        self.after_event(hwnd, changed);
+    }
+
     fn handle_setcursor(&self, hwnd: HWND) -> bool {
         let mut pt = POINT::default();
         unsafe {
@@ -985,7 +1158,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
             WINDOW_EX_STYLE::default(),
             WINDOW_CLASS,
             PCWSTR(title_wide.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
@@ -997,6 +1170,35 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         )
     }
     .map_err(|e| e.to_string())?;
+
+    // Marco DWM moderno sin barra de título nativa (mantiene sombra y esquinas redondeadas de Win11)
+    let initial_dark = handler.is_dark_theme();
+    unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 1,
+            cyBottomHeight: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        apply_dwm_dark_mode(hwnd, initial_dark);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
 
     // Medimos el área cliente real y el DPI inicial de la ventana
     let mut rect = RECT::default();
@@ -1010,7 +1212,14 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
     // Inicializamos GPU + Direct2D (pasando el ícono incrustado para dibujarlo en la UI)
     let factory = create_factory()?;
     let gpu = GpuContext::new(hwnd, width_px, height_px)?;
-    let d2d = D2dRenderer::new(&factory, &gpu.dxgi_device, &gpu.swap_chain, dpi, icon)?;
+    let d2d = D2dRenderer::new(
+        &factory,
+        &gpu.dxgi_device,
+        &gpu.swap_chain,
+        dpi,
+        icon,
+        gpu.shared_memory_gpu,
+    )?;
 
     // Guardamos un puntero al estado en GWLP_USERDATA (clásico patrón de Win32 en C)
     let mut state = Box::new(WindowState {
@@ -1026,6 +1235,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         ink_trail_gen: None,
         mouse_drawing: false,
         mouse_captured: false,
+        tracking_mouse_leave: false,
         last_mouse: (0.0, 0.0),
         anim_timer_running: false,
         app_timer_running: false,
@@ -1100,6 +1310,41 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         // Evita que Windows pinte un flash blanco antes de Direct2D
         WM_ERASEBKGND => LRESULT(1),
+
+        // Elimina la barra de título clásica de Win32 dejando solo nuestra barra moderna Direct2D
+        WM_NCCALCSIZE if wparam.0 != 0 => {
+            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+            if !params.is_null() {
+                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+                let has_caption = (style & WS_CAPTION.0) != 0;
+                if has_caption && unsafe { IsZoomed(hwnd).as_bool() } {
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                    let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
+                    let fx = unsafe { GetSystemMetricsForDpi(SM_CXFRAME, dpi) } + pad;
+                    let fy = unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) } + pad;
+                    unsafe {
+                        let r = &mut (*params).rgrc[0];
+                        r.left += fx;
+                        r.right -= fx;
+                        r.top += fy;
+                        r.bottom -= fy;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_NCHITTEST => {
+            if let Some(Some(hit)) = with_state(hwnd, |s| s.handle_nchittest(hwnd, lparam)) {
+                return hit;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        WM_MOUSELEAVE => {
+            with_state(hwnd, |s| s.handle_mouse_leave(hwnd));
+            LRESULT(0)
+        }
 
         WM_GETMINMAXINFO => {
             let info = lparam.0 as *mut MINMAXINFO;

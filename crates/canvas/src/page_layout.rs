@@ -99,12 +99,24 @@ impl ContinuousLayout {
 
     /// Calcula el factor `zoom` necesario para ajustar la página actual al ancho de pantalla.
     pub fn fit_width_zoom(&self, page_index: u32, viewport_w: f32, viewport_h: f32) -> f32 {
+        self.fit_width_zoom_with_margin(page_index, viewport_w, viewport_h, 80.0)
+    }
+
+    /// Igual que [`fit_width_zoom`](Self::fit_width_zoom), descontando un margen horizontal total
+    /// (por ejemplo para no quedar debajo de los paneles laterales flotantes).
+    pub fn fit_width_zoom_with_margin(
+        &self,
+        page_index: u32,
+        viewport_w: f32,
+        viewport_h: f32,
+        horizontal_margin: f32,
+    ) -> f32 {
         let (src_w, _) = self
             .page_sizes
             .get(page_index as usize)
             .copied()
             .unwrap_or((595.0, 842.0));
-        let avail_w = (viewport_w - 80.0).max(200.0);
+        let avail_w = (viewport_w - horizontal_margin).max(200.0);
         let base = self.base_scale(viewport_w, viewport_h);
         ((avail_w / src_w) / base).clamp(0.5, 3.0)
     }

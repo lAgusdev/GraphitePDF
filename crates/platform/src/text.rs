@@ -7,8 +7,8 @@ use windows::{
             DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-            DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
-            IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+            DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+            DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
         },
     },
     core::w,
@@ -40,11 +40,11 @@ pub struct TextRangeRect {
 
 /// Clave de caché de formatos: tamaño (en centésimas), negrita, alineación, multilínea.
 type FormatKey = (u32, bool, TextAlign, bool);
-/// Clave de caché de layouts: texto, tamaño, negrita, ancho máximo (en centésimas).
-type LayoutKey = (String, u32, bool, u32);
+/// Clave de caché de layouts: texto, tamaño, flags (negrita/subrayado/tachado), ancho máximo.
+type LayoutKey = (String, u32, u8, u32);
 
-const MAX_CACHED_FORMATS: usize = 96;
-const MAX_CACHED_LAYOUTS: usize = 256;
+const MAX_CACHED_FORMATS: usize = 48;
+const MAX_CACHED_LAYOUTS: usize = 96;
 
 /// Motor DirectWrite encapsulado en `platform`, con cachés de formatos y layouts.
 pub(crate) struct TextEngine {
@@ -60,6 +60,14 @@ thread_local! {
 /// Ejecuta `f` con el motor de texto del hilo actual (hilo de UI).
 pub(crate) fn with_engine<R>(f: impl FnOnce(&TextEngine) -> R) -> Option<R> {
     ENGINE.with(|e| e.as_ref().map(f))
+}
+
+/// Libera las cachés de formatos y layouts de DirectWrite (al minimizar o limpiar memoria).
+pub(crate) fn clear_caches() {
+    let _ = with_engine(|e| {
+        e.formats.borrow_mut().clear();
+        e.layouts.borrow_mut().clear();
+    });
 }
 
 impl TextEngine {
@@ -126,10 +134,24 @@ impl TextEngine {
 
     /// Devuelve un layout multilínea cacheado (salto de línea automático si `max_width > 0`).
     pub fn layout(&self, text: &str, size: f32, bold: bool, max_width: f32) -> Option<IDWriteTextLayout> {
+        self.layout_styled(text, size, bold, false, false, max_width)
+    }
+
+    /// Devuelve un layout multilínea cacheado con estilos tipográficos (negrita, subrayado, tachado).
+    pub fn layout_styled(
+        &self,
+        text: &str,
+        size: f32,
+        bold: bool,
+        underline: bool,
+        strikethrough: bool,
+        max_width: f32,
+    ) -> Option<IDWriteTextLayout> {
+        let flags = (bold as u8) | ((underline as u8) << 1) | ((strikethrough as u8) << 2);
         let key: LayoutKey = (
             text.to_string(),
             (size * 100.0).round() as u32,
-            bold,
+            flags,
             (max_width.max(0.0) * 100.0).round() as u32,
         );
         if let Some(l) = self.layouts.borrow().get(&key) {
@@ -141,6 +163,18 @@ impl TextEngine {
         let layout = unsafe { self.factory.CreateTextLayout(&utf16, &format, width, 100_000.0) }.ok()?;
         unsafe {
             let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            if !utf16.is_empty() {
+                let range = DWRITE_TEXT_RANGE {
+                    startPosition: 0,
+                    length: utf16.len() as u32,
+                };
+                if underline {
+                    let _ = layout.SetUnderline(true, range);
+                }
+                if strikethrough {
+                    let _ = layout.SetStrikethrough(true, range);
+                }
+            }
         }
         let mut cache = self.layouts.borrow_mut();
         if cache.len() >= MAX_CACHED_LAYOUTS {
