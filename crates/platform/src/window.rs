@@ -54,7 +54,7 @@ use windows::{
                 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
                 WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
                 WM_POINTERUP, WM_POINTERUPDATE,
-                WM_RBUTTONDOWN, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
                 WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
@@ -387,7 +387,8 @@ struct WindowState {
     ink_trail: Option<(u32, InkTrailStyle)>,
     /// Última generación de puntos agregada al rastro y aún no retirada.
     ink_trail_gen: Option<u32>,
-    mouse_drawing: bool,
+    /// Botón del mouse que está dibujando/borrando en el lienzo (`false` = izquierdo, `true` = derecho/borrador).
+    mouse_drawing_eraser: Option<bool>,
     mouse_captured: bool,
     tracking_mouse_leave: bool,
     last_mouse: (f32, f32),
@@ -616,7 +617,7 @@ impl WindowState {
         (raw_x / scale, raw_y / scale)
     }
 
-    fn mouse_pointer_event(&self, phase: PointerPhase, x: f32, y: f32) -> PointerEvent {
+    fn mouse_pointer_event(&self, phase: PointerPhase, x: f32, y: f32, is_eraser: bool) -> PointerEvent {
         PointerEvent {
             pointer_id: 0,
             kind: PointerKind::Mouse,
@@ -624,7 +625,7 @@ impl WindowState {
             x,
             y,
             pressure: 0.5,
-            is_eraser: false,
+            is_eraser,
             is_barrel: false,
             shift: current_modifiers().shift,
             time_ms: unsafe { GetMessageTime() } as u32,
@@ -674,12 +675,12 @@ impl WindowState {
             return self.handle_mouse(hwnd, WM_LBUTTONDOWN, lparam);
         }
 
-        // Permitir dibujar también con mouse si no estamos sobre la UI
+        // Permitir dibujar/borrar también con mouse si no estamos sobre la UI
         match msg {
-            WM_LBUTTONDOWN => {
-                let pe = self.mouse_pointer_event(PointerPhase::Down, x, y);
+            WM_LBUTTONDOWN if self.mouse_drawing_eraser.is_none() => {
+                let pe = self.mouse_pointer_event(PointerPhase::Down, x, y, false);
                 if self.handler.on_pointer(pe) == PointerResult::Consumed {
-                    self.mouse_drawing = true;
+                    self.mouse_drawing_eraser = Some(false);
                     self.capture(hwnd);
                     unsafe {
                         let _ = SetTimer(Some(hwnd), HOLD_TIMER_ID, 80, None);
@@ -688,14 +689,28 @@ impl WindowState {
                     return;
                 }
             }
-            WM_MOUSEMOVE if self.mouse_drawing => {
-                let pe = self.mouse_pointer_event(PointerPhase::Move, x, y);
+            WM_RBUTTONDOWN if self.mouse_drawing_eraser.is_none() => {
+                let pe = self.mouse_pointer_event(PointerPhase::Down, x, y, true);
+                if self.handler.on_pointer(pe) == PointerResult::Consumed {
+                    self.mouse_drawing_eraser = Some(true);
+                    self.capture(hwnd);
+                    self.after_event(hwnd, true);
+                    return;
+                }
+            }
+            WM_MOUSEMOVE if self.mouse_drawing_eraser.is_some() => {
+                let is_eraser = self.mouse_drawing_eraser == Some(true);
+                let pe = self.mouse_pointer_event(PointerPhase::Move, x, y, is_eraser);
                 if self.handler.on_pointer(pe) == PointerResult::Consumed {
                     Self::invalidate(hwnd);
                 }
                 return;
             }
-            WM_LBUTTONUP if self.mouse_drawing => {
+            WM_LBUTTONUP if self.mouse_drawing_eraser == Some(false) => {
+                self.finish_mouse_drawing(hwnd, x, y);
+                return;
+            }
+            WM_RBUTTONUP if self.mouse_drawing_eraser == Some(true) => {
                 self.finish_mouse_drawing(hwnd, x, y);
                 return;
             }
@@ -721,9 +736,9 @@ impl WindowState {
     }
 
     fn finish_mouse_drawing(&mut self, hwnd: HWND, x: f32, y: f32) {
-        self.mouse_drawing = false;
+        let is_eraser = self.mouse_drawing_eraser.take() == Some(true);
         self.release_capture();
-        let pe = self.mouse_pointer_event(PointerPhase::Up, x, y);
+        let pe = self.mouse_pointer_event(PointerPhase::Up, x, y, is_eraser);
         let _ = self.handler.on_pointer(pe);
         unsafe {
             let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
@@ -736,11 +751,10 @@ impl WindowState {
             return;
         }
         self.mouse_captured = false;
-        if self.mouse_drawing {
+        if let Some(is_eraser) = self.mouse_drawing_eraser.take() {
             // Cerramos el trazo en el último punto conocido para no dejarlo "colgado"
-            self.mouse_drawing = false;
             let (lx, ly) = self.last_mouse;
-            let pe = self.mouse_pointer_event(PointerPhase::Up, lx, ly);
+            let pe = self.mouse_pointer_event(PointerPhase::Up, lx, ly, is_eraser);
             let _ = self.handler.on_pointer(pe);
             unsafe {
                 let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
@@ -1273,7 +1287,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         touch_ui_pointer: None,
         ink_trail: None,
         ink_trail_gen: None,
-        mouse_drawing: false,
+        mouse_drawing_eraser: None,
         mouse_captured: false,
         tracking_mouse_leave: false,
         last_mouse: (0.0, 0.0),
@@ -1511,7 +1525,7 @@ unsafe extern "system" fn wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
             with_state(hwnd, |s| s.handle_mouse(hwnd, msg, lparam));
             LRESULT(0)
         }

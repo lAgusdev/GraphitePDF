@@ -112,8 +112,6 @@ enum HoverTarget {
     ZoomIn,
     FitWidth,
     FitHeight,
-    PresentPenToggle,
-    PresentEraserToggle,
     PresentExit,
     HomeNewNotebook,
     HomeOpenPdf,
@@ -1004,6 +1002,11 @@ impl UiState {
         self.presentation_mode = !self.presentation_mode;
         self.color_picker.open = false;
         self.hover = None;
+        if self.presentation_mode {
+            self.finish_active_text();
+            self.selection = None;
+            self.select_gesture = None;
+        }
         true
     }
 
@@ -1974,10 +1977,17 @@ impl UiState {
             return self.on_touch(tab_idx, &event);
         }
 
+        // Fuera de Modo Presentación, el clic derecho del mouse se maneja como acción de UI (no borrador)
+        if !self.presentation_mode && event.kind == PointerKind::Mouse && event.is_eraser {
+            return PointerResult::Ignored;
+        }
+
         // Los campos de texto de la interfaz pierden el foco al tocar las páginas
         if event.phase == PointerPhase::Down {
             self.text_focus = None;
-            self.pen_override_tool = if event.is_eraser {
+            self.pen_override_tool = if self.presentation_mode {
+                Some(if event.is_eraser { Tool::Eraser } else { Tool::Pen })
+            } else if event.is_eraser {
                 Some(Tool::Eraser)
             } else if event.is_barrel {
                 Some(Tool::Select)
@@ -1986,7 +1996,11 @@ impl UiState {
             };
         }
 
-        if self.capture_mode && self.active_tab_is_pdf() && self.pen_override_tool.is_none() {
+        if !self.presentation_mode
+            && self.capture_mode
+            && self.active_tab_is_pdf()
+            && self.pen_override_tool.is_none()
+        {
             return self.pointer_capture(tab_idx, &event);
         }
 
@@ -1998,6 +2012,9 @@ impl UiState {
             Tool::Eraser => self.pointer_eraser(tab_idx, &event),
             Tool::Pen | Tool::Shapes => self.pointer_draw(tab_idx, &event, tool),
         };
+        if event.phase == PointerPhase::Down && result == PointerResult::Ignored {
+            self.pen_override_tool = None;
+        }
         if event.phase == PointerPhase::Up {
             self.pen_override_tool = None;
             // Si el 2.º botón del lápiz seleccionó algo, pasamos a Selector para ver el marco y mover/editar
@@ -3942,7 +3959,7 @@ impl UiState {
     // --- Layout de la barra discreta en Modo Presentación ---
 
     fn present_bar_rect(&self) -> Rect {
-        let w = 392.0;
+        let w = 226.0;
         Rect {
             x: ((self.last_width - w) * 0.5).max(16.0),
             y: (self.last_height - 48.0).max(100.0),
@@ -3961,19 +3978,9 @@ impl UiState {
         Rect { x: b.x + 108.0, y: b.y + 4.0, w: 28.0, h: 28.0 }
     }
 
-    fn present_pen_rect(&self) -> Rect {
-        let b = self.present_bar_rect();
-        Rect { x: b.x + 148.0, y: b.y + 4.0, w: 68.0, h: 28.0 }
-    }
-
-    fn present_eraser_rect(&self) -> Rect {
-        let b = self.present_bar_rect();
-        Rect { x: b.x + 222.0, y: b.y + 4.0, w: 78.0, h: 28.0 }
-    }
-
     fn present_exit_rect(&self) -> Rect {
         let b = self.present_bar_rect();
-        Rect { x: b.x + 306.0, y: b.y + 4.0, w: 78.0, h: 28.0 }
+        Rect { x: b.x + 150.0, y: b.y + 4.0, w: 68.0, h: 28.0 }
     }
 
     fn color_center(&self, idx: usize) -> (f32, f32) {
@@ -4454,12 +4461,6 @@ impl UiState {
             }
             if self.present_next_rect().contains(x, y) {
                 return Some(HoverTarget::NextPage);
-            }
-            if self.present_pen_rect().contains(x, y) {
-                return Some(HoverTarget::PresentPenToggle);
-            }
-            if self.present_eraser_rect().contains(x, y) {
-                return Some(HoverTarget::PresentEraserToggle);
             }
             if self.present_exit_rect().contains(x, y) {
                 return Some(HoverTarget::PresentExit);
@@ -5118,22 +5119,6 @@ impl UiState {
                 Some(HoverTarget::SaveBtn) => self.save_current_notebook(),
                 Some(HoverTarget::PresentBtn) | Some(HoverTarget::PresentExit) => {
                     self.toggle_presentation_mode()
-                }
-                Some(HoverTarget::PresentPenToggle) => {
-                    self.active_tool = if self.active_tool == Tool::Pen {
-                        Tool::Select
-                    } else {
-                        Tool::Pen
-                    };
-                    true
-                }
-                Some(HoverTarget::PresentEraserToggle) => {
-                    self.active_tool = if self.active_tool == Tool::Eraser {
-                        Tool::Select
-                    } else {
-                        Tool::Eraser
-                    };
-                    true
                 }
                 Some(HoverTarget::TabScrollLeft) => {
                     if self.tab_scroll_start > 0 {
@@ -6498,6 +6483,13 @@ impl UiState {
                 | Some(HoverTarget::PagesPanel | HoverTarget::Picker(PickerPart::Body))
                 | None => CursorKind::Arrow,
                 Some(_) => CursorKind::Hand,
+            };
+        }
+        if self.presentation_mode {
+            return if self.screen_to_page(idx, x, y).is_some() {
+                CursorKind::Cross
+            } else {
+                CursorKind::Arrow
             };
         }
         let tab = &self.tabs[idx];
@@ -8357,36 +8349,9 @@ impl UiState {
         }
         draw_icon_sized(painter, Icon::ChevronRight, next_r, 16.0, Color::from_hex(0xF4F4F5));
 
-        let pen_r = self.present_pen_rect();
-        let pen_on = self.active_tool == Tool::Pen;
-        if pen_on {
-            painter.fill_rounded_rect(pen_r, 14.0, t.btn_active);
-        } else if self.hover == Some(HoverTarget::PresentPenToggle) {
-            painter.fill_rounded_rect(pen_r, 14.0, Color::from_hex(0x323240));
-        }
-        painter.draw_text(
-            self.lang.tr("Lápiz", "Pen"),
-            pen_r,
-            12.5,
-            pen_on,
-            TextAlign::Center,
-            Color::from_hex(0xF4F4F5),
-        );
-
-        let eraser_r = self.present_eraser_rect();
-        let eraser_on = self.active_tool == Tool::Eraser;
-        if eraser_on {
-            painter.fill_rounded_rect(eraser_r, 14.0, t.btn_active);
-        } else if self.hover == Some(HoverTarget::PresentEraserToggle) {
-            painter.fill_rounded_rect(eraser_r, 14.0, Color::from_hex(0x323240));
-        }
-        painter.draw_text(
-            self.lang.tr("Borrador", "Eraser"),
-            eraser_r,
-            12.5,
-            eraser_on,
-            TextAlign::Center,
-            Color::from_hex(0xF4F4F5),
+        painter.fill_rect(
+            Rect { x: bar.x + 142.0, y: bar.y + 9.0, w: 1.0, h: 18.0 },
+            Color::from_hex(0x363646),
         );
 
         let exit_r = self.present_exit_rect();
