@@ -5,8 +5,8 @@ use windows::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LPARAM, WPARAM},
         System::{DataExchange::COPYDATASTRUCT, Threading::CreateMutexW},
         UI::WindowsAndMessaging::{
-            FindWindowW, IsIconic, SW_RESTORE, SendMessageW, SetForegroundWindow, ShowWindow,
-            WM_COPYDATA,
+            FindWindowW, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW, SetForegroundWindow,
+            ShowWindow, WM_COPYDATA,
         },
     },
     core::w,
@@ -49,11 +49,15 @@ pub fn forward_to_running_instance(paths: &[PathBuf]) -> bool {
             };
             unsafe {
                 if !paths.is_empty() {
-                    SendMessageW(
+                    // Con límite: si la otra instancia está colgada, este proceso no se cuelga con ella
+                    SendMessageTimeoutW(
                         hwnd,
                         WM_COPYDATA,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(&cds as *const _ as isize)),
+                        WPARAM(0),
+                        LPARAM(&cds as *const _ as isize),
+                        SMTO_ABORTIFHUNG,
+                        10_000,
+                        None,
                     );
                 }
                 if IsIconic(hwnd).as_bool() {

@@ -1,4 +1,9 @@
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -113,18 +118,55 @@ fn read_schema_version(conn: &Connection) -> Option<u32> {
     .and_then(|v| v.trim().parse().ok())
 }
 
+/// Lo que quedó escrito en disco de un trazo.
+#[derive(Debug, Clone)]
+struct SavedStroke {
+    page_index: u32,
+    color_hex: u32,
+    base_width: u32,
+    style: u8,
+    created_rev: u64,
+    deleted_rev: Option<u64>,
+    /// Identifica el buffer de puntos sin retenerlo: mientras exista este `Weak`, la dirección no
+    /// se reutiliza, así que dos punteros iguales son siempre los mismos puntos.
+    points: Weak<Vec<PointData>>,
+}
+
+impl SavedStroke {
+    fn of(s: &StrokeData) -> Self {
+        Self {
+            page_index: s.page_index,
+            color_hex: s.color_hex,
+            base_width: s.base_width.to_bits(),
+            style: s.style,
+            created_rev: s.created_rev,
+            deleted_rev: s.deleted_rev,
+            points: Arc::downgrade(&s.points),
+        }
+    }
+
+    /// `true` si en disco ya están los mismos puntos y el mismo aspecto (solo pudo cambiar el historial).
+    fn same_content(&self, s: &StrokeData) -> bool {
+        std::ptr::eq(self.points.as_ptr(), Arc::as_ptr(&s.points))
+            && self.page_index == s.page_index
+            && self.color_hex == s.color_hex
+            && self.base_width == s.base_width.to_bits()
+            && self.style == s.style
+    }
+
+    fn same_revs(&self, s: &StrokeData) -> bool {
+        self.created_rev == s.created_rev && self.deleted_rev == s.deleted_rev
+    }
+}
+
 /// Lo que quedó escrito en disco en el último guardado (para escribir solo las diferencias).
 #[derive(Debug, Default, Clone)]
 pub struct SavedState {
-    strokes: HashMap<u64, (u32, u64, Option<u64>, usize)>,
+    strokes: HashMap<u64, SavedStroke>,
     shapes: HashMap<u64, ShapeData>,
     text_boxes: HashMap<u64, TextBoxData>,
     images: HashMap<u64, (u32, u32, u32, u32, u32, u32, u64, Option<u64>, usize)>,
     pages: Vec<PageVersion>,
-}
-
-fn stroke_key(s: &StrokeData) -> (u32, u64, Option<u64>, usize) {
-    (s.page_index, s.created_rev, s.deleted_rev, s.points.len())
 }
 
 fn image_key(img: &ImageData) -> (u32, u32, u32, u32, u32, u32, u64, Option<u64>, usize) {
@@ -378,10 +420,9 @@ pub fn save_notebook_incremental(
     let mut next = SavedState::default();
 
     for s in &snap.strokes {
-        let key = stroke_key(s);
         match prev.strokes.get(&s.uid) {
-            Some(old) if *old == key => {}
-            Some(old) if old.3 == key.3 && old.0 == key.0 => {
+            Some(old) if old.same_content(s) && old.same_revs(s) => {}
+            Some(old) if old.same_content(s) => {
                 // Solo cambió el estado de borrado: no reescribimos los puntos
                 tx.prepare_cached("UPDATE strokes SET created_rev = ?1, deleted_rev = ?2 WHERE uid = ?3")
                     .and_then(|mut st| {
@@ -395,7 +436,7 @@ pub fn save_notebook_incremental(
             }
             _ => insert_stroke(&tx, s)?,
         }
-        next.strokes.insert(s.uid, key);
+        next.strokes.insert(s.uid, SavedStroke::of(s));
     }
     for uid in prev.strokes.keys() {
         if !next.strokes.contains_key(uid) {
@@ -754,7 +795,7 @@ pub fn load_notebook_with_state(path: &Path) -> Result<(NotebookSnapshot, SavedS
     // y no se omitió nada (si se omitió algo, el próximo guardado reescribe todo).
     let state = if is_v2 && corrupt == 0 {
         SavedState {
-            strokes: snap.strokes.iter().map(|s| (s.uid, stroke_key(s))).collect(),
+            strokes: snap.strokes.iter().map(|s| (s.uid, SavedStroke::of(s))).collect(),
             shapes: snap.shapes.iter().map(|s| (s.uid, s.clone())).collect(),
             text_boxes: snap.text_boxes.iter().map(|t| (t.uid, t.clone())).collect(),
             images: snap.images.iter().map(|im| (im.uid, image_key(im))).collect(),
@@ -901,6 +942,33 @@ mod tests {
         assert_eq!(loaded.page_versions.len(), 2);
         // Guardar sin cambios no debe fallar
         save_notebook_incremental(&p, &snap, Some(&state2)).unwrap();
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn incremental_save_notices_moved_or_recolored_strokes() {
+        let p = temp_path("moved");
+        let mut snap = sample();
+        save_notebook(&p, &snap).unwrap();
+        let (_, state) = {
+            // Mismo recorrido que la app: abrir y seguir guardando sobre ese estado
+            let (loaded, state) = load_notebook_with_state(&p).unwrap();
+            snap = loaded.clone();
+            (loaded, state)
+        };
+        // Un arrastre conserva uid, revisión y cantidad de puntos: solo cambian las posiciones
+        let moved: Vec<PointData> = snap.strokes[0].points.iter().map(|q| PointData { x: q.x + 50.0, ..*q }).collect();
+        snap.strokes[0].points = Arc::new(moved);
+        snap.strokes[1].color_hex = 0x00AA00;
+        let state = save_notebook_incremental(&p, &snap, Some(&state)).unwrap();
+        let (loaded, _) = load_notebook_with_state(&p).unwrap();
+        assert_eq!(loaded.strokes, snap.strokes);
+        // Marcar como borrado sin tocar los puntos sigue siendo un cambio menor
+        snap.strokes[0].deleted_rev = Some(9);
+        assert!(state.strokes[&1].same_content(&snap.strokes[0]));
+        save_notebook_incremental(&p, &snap, Some(&state)).unwrap();
+        let (loaded, _) = load_notebook_with_state(&p).unwrap();
+        assert_eq!(loaded.strokes, snap.strokes);
         let _ = std::fs::remove_file(&p);
     }
 

@@ -238,11 +238,16 @@ pub fn search_pages(page_texts: &[String], query: &str, max_hits: usize) -> Vec<
         return Vec::new();
     }
     let mut hits = Vec::new();
+    let qn: Vec<char> = q.chars().collect();
     for (page, text) in page_texts.iter().enumerate() {
-        let folded: Vec<char> = fold(text).chars().collect();
+        let folded = fold(text);
+        // Se busca con cada tecla: la mayoría de las páginas se descarta sin armar las listas
+        if !folded.contains(&q) {
+            continue;
+        }
+        let folded: Vec<char> = folded.chars().collect();
         let original: Vec<char> = text.chars().collect();
         // `fold` conserva la cantidad de caracteres salvo minúsculas expandidas (raro): usamos el menor
-        let qn: Vec<char> = q.chars().collect();
         let mut i = 0;
         while i + qn.len() <= folded.len() {
             if folded[i..i + qn.len()] == qn[..] {

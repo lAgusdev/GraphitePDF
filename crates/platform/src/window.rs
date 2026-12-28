@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     sync::atomic::{AtomicIsize, Ordering},
 };
@@ -49,12 +49,12 @@ use windows::{
                 SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement,
                 SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
                 WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
-                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
-                WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+                WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_ERASEBKGND,
+                WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
                 WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
                 WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE,
                 WM_POINTERUP, WM_POINTERUPDATE,
-                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
+                WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
                 WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
             },
         },
@@ -309,6 +309,17 @@ pub trait WindowHandler {
     fn on_wake(&mut self) -> bool {
         false
     }
+    /// La ventana ganó o perdió el foco del teclado.
+    fn on_focus_change(&mut self, _focused: bool) -> bool {
+        false
+    }
+    /// La ventana se minimizó (`true`) o volvió a mostrarse (`false`).
+    fn on_minimized(&mut self, _minimized: bool) {}
+    /// Los dedos apoyados dejaron de valer (palma rechazada, gesto que se quedó Windows): hay que
+    /// olvidarlos sin interpretarlos como un toque.
+    fn on_touch_cancel(&mut self) -> bool {
+        false
+    }
     /// Archivos soltados sobre la ventana o enviados por una segunda instancia de la app.
     fn on_files_dropped(&mut self, _paths: Vec<PathBuf>) -> bool {
         false
@@ -349,6 +360,8 @@ const APP_TIMER_ID: usize = 3;
 const REFINE_TIMER_ID: usize = 4;
 const IDLE_TRIM_TIMER_ID: usize = 5;
 const REFINE_DELAY_MS: u32 = 40;
+/// Espera antes de volver a intentar crear la GPU si no se pudo recuperar.
+const RECOVER_RETRY_MS: u32 = 1000;
 const IDLE_TRIM_DELAY_MS: u32 = 3000;
 const MIN_WINDOW_W: f32 = 480.0;
 const MIN_WINDOW_H: f32 = 400.0;
@@ -370,6 +383,7 @@ struct Deferred {
     size: Option<(u32, u32)>,
     minimized: bool,
     dpi: Option<f32>,
+    focus: Option<bool>,
     paint: bool,
     wake: bool,
     close: bool,
@@ -379,6 +393,11 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
     static DEFERRED: Cell<Deferred> = Cell::new(Deferred::default());
     static HIGH_SURROGATE: Cell<Option<u16>> = const { Cell::new(None) };
+    /// Rechazo de palma: mientras el lápiz esté en rango (hover o apoyado), se ignoran toques.
+    /// Vive fuera del estado para poder actualizarlo aunque la app esté ocupada (diálogo abierto).
+    static PEN_IN_RANGE: Cell<bool> = const { Cell::new(false) };
+    /// Archivos enviados por otra instancia mientras había un diálogo abierto.
+    static DEFERRED_PATHS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
 fn defer(f: impl FnOnce(&mut Deferred)) {
@@ -398,8 +417,8 @@ struct WindowState {
     dpi: f32,
     width_px: u32,
     height_px: u32,
-    /// Rechazo de palma: mientras el lápiz esté en rango (hover o apoyado), se ignoran toques.
-    pen_in_range: bool,
+    /// Lápiz y dedos apoyados que la app está siguiendo (último evento de cada uno).
+    contacts: Vec<PointerEvent>,
     /// Puntero táctil (`pointer_id`) que comenzó sobre la UI y se traduce directo a click/arrastre.
     touch_ui_pointer: Option<u32>,
     /// Rastro de tinta delegada en curso (puntero y estilo).
@@ -498,7 +517,7 @@ impl WindowState {
     }
 
     fn sync_anim_timer(&mut self, hwnd: HWND) {
-        let want = self.handler.has_active_animation();
+        let want = !self.minimized && self.handler.has_active_animation();
         if want && !self.anim_timer_running {
             unsafe {
                 let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, 16, None);
@@ -555,13 +574,23 @@ impl WindowState {
     }
 
     /// Recrea D3D11 + Direct2D tras perder el dispositivo (driver actualizado, GPU desconectada).
+    /// Si todavía no se puede (driver a medio reiniciar), vuelve a intentarlo en un rato.
     fn recover_device(&mut self, hwnd: HWND) {
+        if !self.try_recover_device(hwnd) {
+            unsafe {
+                let _ = SetTimer(Some(hwnd), REFINE_TIMER_ID, RECOVER_RETRY_MS, None);
+            }
+            self.refine_timer_running = true;
+        }
+    }
+
+    fn try_recover_device(&mut self, hwnd: HWND) -> bool {
         // La ventana admite un solo árbol de composición: soltamos el anterior antes de crear otro
         self.gpu.release_composition();
         self.ink_trail = None;
         self.ink_trail_gen = None;
         let Ok(gpu) = GpuContext::new(hwnd, self.width_px, self.height_px) else {
-            return;
+            return false;
         };
         let Ok(d2d) = D2dRenderer::new(
             &self.factory,
@@ -572,12 +601,13 @@ impl WindowState {
             gpu.shared_memory_gpu,
         )
         else {
-            return;
+            return false;
         };
         // Primero D2D (depende del dispositivo viejo), después la GPU
         self.d2d = d2d;
         self.gpu = gpu;
         Self::invalidate(hwnd);
+        true
     }
 
     fn paint(&mut self, hwnd: HWND) {
@@ -642,6 +672,9 @@ impl WindowState {
         self.anim_timer_running = false;
         self.app_timer_running = false;
         self.refine_timer_running = false;
+        // Lo que esté por guardarse se guarda ya, y se sueltan los recursos que solo sirven a la vista
+        self.handler.on_minimized(true);
+        self.sync_app_timer(hwnd);
 
         // Liberamos cachés Direct2D, texto y el backbuffer del swap chain (1x1 ahorra 16–32 MB de VRAM/RAM)
         self.d2d.clear_cache();
@@ -660,6 +693,7 @@ impl WindowState {
         if was_minimized {
             self.minimized = false;
             crate::system::set_process_eco_qos(false);
+            self.handler.on_minimized(false);
         }
         self.resize(width, height);
         if was_minimized {
@@ -863,9 +897,22 @@ impl WindowState {
             return PointerResult::Ignored;
         };
 
-        // Rechazo de palma: si el lápiz está cerca o apoyado, descartamos contactos táctiles
-        if first.kind == PointerKind::Touch && self.pen_in_range {
-            return PointerResult::Consumed;
+        if first.kind == PointerKind::Touch {
+            let known = self.contacts.iter().any(|c| c.pointer_id == first.pointer_id);
+            // Rechazo de palma: si el lápiz está cerca o apoyado, descartamos contactos táctiles.
+            // Los que ya estaban apoyados se cancelan: si solo se ignoraran, la app nunca se
+            // enteraría de que se levantaron y el próximo dedo contaría como el segundo de un zoom
+            if PEN_IN_RANGE.get() {
+                if known {
+                    self.cancel_touch(hwnd);
+                }
+                return PointerResult::Consumed;
+            }
+            // Resto de un contacto rechazado o cancelado
+            if first.phase != PointerPhase::Down && !known {
+                return PointerResult::Consumed;
+            }
+            self.track_contact(events.last().unwrap_or(&first));
         }
         if first.kind == PointerKind::Mouse {
             return PointerResult::Ignored;
@@ -917,6 +964,11 @@ impl WindowState {
             self.after_event(hwnd, c1 || c2);
             return PointerResult::Consumed;
         }
+        if first.kind == PointerKind::Pen
+            && (res == PointerResult::Consumed || first.phase != PointerPhase::Down)
+        {
+            self.track_contact(events.last().unwrap_or(&first));
+        }
         if res == PointerResult::Consumed {
             if first.kind == PointerKind::Pen {
                 unsafe {
@@ -938,6 +990,56 @@ impl WindowState {
             }
         }
         res
+    }
+
+    /// Anota el último evento de un contacto en curso (`Up` lo quita; un `Move` suelto no lo agrega).
+    fn track_contact(&mut self, ev: &PointerEvent) {
+        let slot = self.contacts.iter().position(|c| c.pointer_id == ev.pointer_id);
+        match (ev.phase, slot) {
+            (PointerPhase::Up, Some(i)) => {
+                self.contacts.swap_remove(i);
+            }
+            (PointerPhase::Down | PointerPhase::Move, Some(i)) => self.contacts[i] = *ev,
+            (PointerPhase::Down, None) => self.contacts.push(*ev),
+            _ => {}
+        }
+    }
+
+    /// Descarta los dedos apoyados sin que cuenten como toque.
+    fn cancel_touch(&mut self, hwnd: HWND) {
+        self.contacts.retain(|c| c.kind != PointerKind::Touch);
+        let mut changed = self.handler.on_touch_cancel();
+        if self.touch_ui_pointer.take().is_some() {
+            changed |= self.handler.on_mouse(MouseEvent::Cancel);
+            changed |= self.handler.on_mouse(MouseEvent::Move { x: -1.0, y: -1.0 });
+        }
+        self.after_event(hwnd, changed);
+    }
+
+    /// Windows se quedó con un contacto en curso (gesto del sistema, diálogo): no va a llegar su `Up`.
+    fn handle_pointer_capture_lost(&mut self, hwnd: HWND, pointer_id: u32) {
+        let Some(i) = self.contacts.iter().position(|c| c.pointer_id == pointer_id) else {
+            return;
+        };
+        if self.contacts[i].kind == PointerKind::Touch {
+            self.cancel_touch(hwnd);
+            return;
+        }
+        // Cerramos el trazo en el último punto conocido para no dejarlo "colgado"
+        let last = self.contacts.swap_remove(i);
+        let _ = self.handler.on_pointer(PointerEvent { phase: PointerPhase::Up, ..last });
+        if self.ink_trail.is_some_and(|(id, _)| id == pointer_id) {
+            self.ink_trail = None;
+        }
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
+        }
+        self.after_event(hwnd, true);
+    }
+
+    fn handle_focus(&mut self, hwnd: HWND, focused: bool) {
+        let changed = self.handler.on_focus_change(focused);
+        self.after_event(hwnd, changed);
     }
 
     fn handle_timer(&mut self, hwnd: HWND, wparam: WPARAM) {
@@ -1043,7 +1145,9 @@ impl WindowState {
             x if x == VK_F11.0 => Key::F11,
             _ => return,
         };
-        let mods = current_modifiers();
+        let mut mods = current_modifiers();
+        // AltGr llega como Ctrl+Alt: escribir `]` o `~` no es un atajo (Ctrl y + haría zoom)
+        mods.ctrl &= !mods.alt;
         let changed = self.handler.on_key(key, mods);
         self.after_event(hwnd, changed);
     }
@@ -1097,26 +1201,9 @@ impl WindowState {
         }
     }
 
-    fn handle_copydata(&mut self, hwnd: HWND, lparam: LPARAM) -> bool {
-        let cds = lparam.0 as *const COPYDATASTRUCT;
-        if cds.is_null() {
-            return false;
-        }
-        let cds = unsafe { &*cds };
-        if cds.dwData != COPYDATA_OPEN_PATHS || cds.lpData.is_null() {
-            return false;
-        }
-        let units = cds.cbData as usize / 2;
-        let data = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, units) };
-        let paths: Vec<PathBuf> = data
-            .split(|&c| c == 0)
-            .filter(|s| !s.is_empty())
-            .map(|s| PathBuf::from(String::from_utf16_lossy(s)))
-            .collect();
-        let changed = self.handler.on_files_dropped(paths);
-        let _ = changed;
+    fn open_paths(&mut self, hwnd: HWND, paths: Vec<PathBuf>) {
+        let _ = self.handler.on_files_dropped(paths);
         self.after_event(hwnd, true);
-        true
     }
 
     fn handle_nchittest(&self, hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
@@ -1212,6 +1299,13 @@ impl WindowState {
         let d = DEFERRED.with(|d| d.replace(Deferred::default()));
         if let Some(dpi) = d.dpi {
             self.set_dpi(dpi);
+        }
+        if let Some(focused) = d.focus {
+            self.handle_focus(hwnd, focused);
+        }
+        let paths = DEFERRED_PATHS.take();
+        if !paths.is_empty() {
+            self.open_paths(hwnd, paths);
         }
         if d.minimized {
             self.on_minimize(hwnd);
@@ -1342,7 +1436,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         dpi,
         width_px,
         height_px,
-        pen_in_range: false,
+        contacts: Vec::new(),
         touch_ui_pointer: None,
         ink_trail: None,
         ink_trail_gen: None,
@@ -1399,16 +1493,41 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R>
     // crear una segunda referencia mutable desde mensajes reentrantes.
     let result = f(unsafe { &mut *ptr });
     BUSY.with(|b| b.set(false));
-    let has_deferred = DEFERRED.with(|d| {
+    let has_deferred = || DEFERRED.with(|d| {
         let v = d.get();
-        v.size.is_some() || v.dpi.is_some() || v.paint || v.wake || v.close || v.minimized
-    });
-    if has_deferred {
+        v.size.is_some() || v.dpi.is_some() || v.focus.is_some() || v.paint || v.wake || v.close || v.minimized
+    }) || DEFERRED_PATHS.with_borrow(|p| !p.is_empty());
+    // Aplicar lo pendiente puede dejar algo nuevo pendiente (un cambio de tamaño pide pintar)
+    for _ in 0..4 {
+        if !has_deferred() {
+            break;
+        }
         BUSY.with(|b| b.set(true));
         unsafe { &mut *ptr }.apply_deferred(hwnd);
         BUSY.with(|b| b.set(false));
     }
     Some(result)
+}
+
+/// Rutas que manda otra instancia de la app por `WM_COPYDATA`.
+fn read_copydata_paths(lparam: LPARAM) -> Option<Vec<PathBuf>> {
+    let cds = lparam.0 as *const COPYDATASTRUCT;
+    if cds.is_null() {
+        return None;
+    }
+    // SAFETY: Windows garantiza la estructura y su buffer mientras se procesa el mensaje.
+    let cds = unsafe { &*cds };
+    if cds.dwData != COPYDATA_OPEN_PATHS || cds.lpData.is_null() {
+        return None;
+    }
+    let units = cds.cbData as usize / 2;
+    let data = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, units) };
+    Some(
+        data.split(|&c| c == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(String::from_utf16_lossy(s)))
+            .collect(),
+    )
 }
 
 fn is_busy() -> bool {
@@ -1479,7 +1598,9 @@ unsafe extern "system" fn wnd_proc(
             if is_busy() {
                 defer(|d| {
                     if minimized {
+                        // Lo último que pasó es minimizarse: un tamaño anterior la daría por restaurada
                         d.minimized = true;
+                        d.size = None;
                     } else {
                         d.size = Some((width, height));
                     }
@@ -1556,25 +1677,13 @@ unsafe extern "system" fn wnd_proc(
 
         WM_POINTERENTER | WM_POINTERLEAVE => {
             if pointer_type_from_wparam(wparam) == Some(PointerKind::Pen) {
-                let entering = msg == WM_POINTERENTER;
-                // Campo simple: lo actualizamos aunque la app esté ocupada
-                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
-                if !ptr.is_null() && !is_busy() {
-                    unsafe {
-                        (*ptr).pen_in_range = entering;
-                    }
-                }
+                PEN_IN_RANGE.set(msg == WM_POINTERENTER);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
 
         WM_POINTERCAPTURECHANGED => {
-            with_state(hwnd, |s| {
-                if s.touch_ui_pointer.take().is_some() {
-                    let changed = s.handler.on_mouse(MouseEvent::Cancel);
-                    s.after_event(hwnd, changed);
-                }
-            });
+            with_state(hwnd, |s| s.handle_pointer_capture_lost(hwnd, (wparam.0 & 0xFFFF) as u32));
             LRESULT(0)
         }
 
@@ -1624,8 +1733,32 @@ unsafe extern "system" fn wnd_proc(
         }
 
         WM_COPYDATA => {
-            let handled = with_state(hwnd, |s| s.handle_copydata(hwnd, lparam)).unwrap_or(false);
-            LRESULT(handled as isize)
+            let Some(paths) = read_copydata_paths(lparam) else { return LRESULT(0) };
+            if is_busy() {
+                // Hay un diálogo abierto: se abren al cerrarlo
+                DEFERRED_PATHS.with_borrow_mut(|p| p.extend(paths));
+            } else {
+                with_state(hwnd, |s| s.open_paths(hwnd, paths));
+            }
+            LRESULT(1)
+        }
+
+        WM_SETFOCUS | WM_KILLFOCUS => {
+            let focused = msg == WM_SETFOCUS;
+            if is_busy() {
+                defer(|d| d.focus = Some(focused));
+            } else {
+                with_state(hwnd, |s| s.handle_focus(hwnd, focused));
+            }
+            LRESULT(0)
+        }
+
+        // Windows se apaga o cierra la sesión: después de esto el proceso termina sin más aviso
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                with_state(hwnd, |s| s.handler.on_close_request());
+            }
+            LRESULT(0)
         }
 
         WM_APP_WAKE => {

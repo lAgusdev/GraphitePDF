@@ -86,6 +86,7 @@ impl LibraryStore {
         let _ = c.execute_batch(
             "
             PRAGMA journal_mode = DELETE;
+            PRAGMA synchronous = NORMAL;
             CREATE TABLE IF NOT EXISTS folders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
@@ -470,6 +471,23 @@ impl LibraryStore {
         );
     }
 
+    /// Guarda varias preferencias en una sola transacción, escribiendo solo las que cambiaron
+    /// (si no cambió ninguna, no toca el disco).
+    pub fn set_prefs(&self, prefs: &[(&str, String)]) {
+        let changed: Vec<_> = prefs
+            .iter()
+            .filter(|(k, v)| self.get_pref(k).as_deref() != Some(v.as_str()))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        let Ok(tx) = self.conn.unchecked_transaction() else { return };
+        for (k, v) in changed {
+            self.set_pref(k, v);
+        }
+        let _ = tx.commit();
+    }
+
     /// Cuaderno de anotaciones asociado a un PDF (por contenido, aunque el PDF se haya movido).
     pub fn annotation_for_pdf(&self, pdf_hash: &str) -> Option<PathBuf> {
         let path: String = self
@@ -627,6 +645,20 @@ mod tests {
         assert_eq!(lib.list_recents(None, Some(6)).len(), 6);
         assert_eq!(lib.remove_missing_recents(), 30);
         assert!(lib.list_recents(None, None).is_empty());
+    }
+
+    #[test]
+    fn set_prefs_writes_only_what_changed() {
+        let lib = LibraryStore::open_in_memory().unwrap();
+        lib.set_prefs(&[("a", "1".into()), ("b", "2".into())]);
+        assert_eq!(lib.get_pref("a").as_deref(), Some("1"));
+        assert_eq!(lib.get_pref("b").as_deref(), Some("2"));
+        let before = lib.conn.total_changes();
+        lib.set_prefs(&[("a", "1".into()), ("b", "2".into())]);
+        assert_eq!(lib.conn.total_changes(), before);
+        lib.set_prefs(&[("a", "1".into()), ("b", "3".into())]);
+        assert_eq!(lib.conn.total_changes(), before + 1);
+        assert_eq!(lib.get_pref("b").as_deref(), Some("3"));
     }
 
     #[test]

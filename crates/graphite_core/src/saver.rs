@@ -38,6 +38,7 @@ pub struct SaveOutcome {
 enum Msg {
     Save(Box<SaveJob>),
     Seed(PathBuf, SavedState),
+    Forget(PathBuf),
     Flush(Sender<()>),
     Stop,
 }
@@ -92,6 +93,12 @@ impl SaveWorker {
     /// Informa lo que hay en disco tras abrir un archivo (el primer guardado ya es incremental).
     pub fn seed_state(&self, path: &Path, state: SavedState) {
         let _ = self.tx.send(Msg::Seed(path.to_path_buf(), state));
+    }
+
+    /// Olvida lo que se sabe del archivo (pestaña cerrada). Si se vuelve a guardar sin abrirlo de
+    /// nuevo, se reescribe completo.
+    pub fn forget(&self, path: &Path) {
+        let _ = self.tx.send(Msg::Forget(path.to_path_buf()));
     }
 
     pub fn take_results(&self) -> Vec<SaveOutcome> {
@@ -158,6 +165,9 @@ fn worker_loop(
                 Msg::Seed(path, state) => {
                     states.insert(path_key(&path), state);
                 }
+                Msg::Forget(path) => {
+                    states.remove(&path_key(&path));
+                }
                 Msg::Flush(reply) => flushes.push(reply),
                 Msg::Stop => stop = true,
             }
@@ -168,19 +178,21 @@ fn worker_loop(
             let key = path_key(&job.path);
             let prev = if job.full { None } else { states.get(&key) };
             let result = save_notebook_incremental(&job.path, &job.snapshot, prev);
-            match &result {
+            let result = match result {
                 Ok(state) => {
-                    states.insert(key, state.clone());
+                    states.insert(key, state);
+                    Ok(())
                 }
-                Err(_) => {
+                Err(e) => {
                     states.remove(&key);
+                    Err(e)
                 }
-            }
+            };
             outcomes.push(SaveOutcome {
                 key: job.key,
                 path: job.path,
                 generation: job.generation,
-                result: result.map(|_| ()),
+                result,
             });
         }
         let done = outcomes.len() + superseded;

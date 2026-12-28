@@ -1,4 +1,7 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{Arc, Weak},
+};
 
 use windows::{
     Foundation::Numerics::{Matrix3x2, Vector2},
@@ -47,7 +50,7 @@ use windows::{
 };
 
 use crate::{
-    image::load_png_bitmap,
+    image::{load_png_bitmap, png_dimensions},
     pdf_native::NativePdf,
     text::{TextAlign, with_engine},
 };
@@ -98,7 +101,11 @@ struct CachedPage {
 }
 
 struct CachedImage {
-    key: u64,
+    /// Buffer PNG de origen. Guardar el `Weak` impide que otra imagen reciba la misma dirección
+    /// mientras exista la entrada, sin retener los bytes si la imagen se borra.
+    source: Weak<Vec<u8>>,
+    /// Cada lado del bitmap está dividido por `2^level`.
+    level: u32,
     bitmap: ID2D1Bitmap1,
     bytes: usize,
     last_frame: u64,
@@ -1130,27 +1137,48 @@ impl<'a> Painter<'a> {
     }
 
     /// Dibuja una imagen PNG pegada en el cuaderno usando caché LRU en GPU (`ID2D1Bitmap1`).
-    pub fn draw_png(&self, cache_key: u64, png_bytes: &[u8], dest: Rect) -> bool {
+    /// Se decodifica a la resolución que hace falta para `dest`, no a la original.
+    pub fn draw_png(&self, png: &Arc<Vec<u8>>, dest: Rect) -> bool {
         let r = self.renderer;
         let frame = r.frame.get();
-        let cached = {
+        let level = image_level(png, dest, self.dpi / 96.0);
+        // La mejor es la más chica que alcanza; si no hay, una borrosa sirve mientras tanto
+        let (cached, sharp) = {
             let mut cache = r.image_cache.borrow_mut();
-            cache.iter_mut().find(|e| e.key == cache_key).map(|e| {
-                e.last_frame = frame;
-                e.bitmap.clone()
-            })
+            let best = cache
+                .iter_mut()
+                .filter(|e| std::ptr::eq(e.source.as_ptr(), Arc::as_ptr(png)))
+                .min_by_key(|e| (e.level > level, e.level.abs_diff(level)));
+            match best {
+                Some(e) => {
+                    e.last_frame = frame;
+                    (Some(e.bitmap.clone()), e.level <= level)
+                }
+                None => (None, false),
+            }
         };
+        let busy = r.defer.get() || r.renders_this_frame.get() >= MAX_REFINES_PER_FRAME;
         let bitmap = match cached {
-            Some(b) => b,
-            None => {
-                let Some(bmp) = load_png_bitmap(&r.context, png_bytes) else {
+            Some(b) if sharp => b,
+            Some(b) if busy => {
+                r.pending.set(true);
+                b
+            }
+            _ => {
+                let Some(bmp) = load_png_bitmap(&r.context, png, level) else {
                     return false;
                 };
+                r.renders_this_frame.set(r.renders_this_frame.get() + 1);
                 let sz = unsafe { bmp.GetPixelSize() };
                 let bytes = (sz.width as usize).saturating_mul(sz.height as usize).saturating_mul(4);
                 let mut cache = r.image_cache.borrow_mut();
+                // Afuera las versiones más chicas de esta imagen y las imágenes que ya no existen
+                cache.retain(|e| {
+                    e.source.strong_count() > 0 && !std::ptr::eq(e.source.as_ptr(), Arc::as_ptr(png))
+                });
                 cache.push(CachedImage {
-                    key: cache_key,
+                    source: Arc::downgrade(png),
+                    level,
                     bitmap: bmp.clone(),
                     bytes,
                     last_frame: frame,
@@ -1217,6 +1245,17 @@ impl<'a> Painter<'a> {
         }
         true
     }
+}
+
+/// Cuántas veces se puede dividir por 2 cada lado de la imagen sin perder nitidez en `dest`.
+fn image_level(png: &[u8], dest: Rect, scale: f32) -> u32 {
+    let Some((w, h)) = png_dimensions(png) else { return 0 };
+    let (need_w, need_h) = (dest.w * scale, dest.h * scale);
+    let mut level = 0;
+    while level < 8 && (w >> (level + 1)) as f32 >= need_w && (h >> (level + 1)) as f32 >= need_h {
+        level += 1;
+    }
+    level
 }
 
 /// Expulsa entradas LRU hasta quedar dentro del presupuesto, sin tocar las usadas en el cuadro actual.
@@ -1489,9 +1528,12 @@ impl D2dRenderer {
         self.static_layer.borrow_mut().take();
         self.realizations.borrow_mut().retain(|_, e| e.last_frame == last);
         self.icon_context.borrow_mut().take();
-        if self.shared_memory_gpu {
+        let shared = self.shared_memory_gpu;
+        self.image_cache
+            .borrow_mut()
+            .retain(|e| e.source.strong_count() > 0 && (!shared || e.last_frame == last));
+        if shared {
             self.page_cache.borrow_mut().retain(|e| e.last_frame == last);
-            self.image_cache.borrow_mut().retain(|e| e.last_frame == last);
             // En reposo soltamos el renderizador PDF interno (se recrea en <1 ms al volver a rasterizar)
             self.pdf_pipe.borrow_mut().take();
         }
@@ -2054,6 +2096,47 @@ mod tests {
             assert!(diff(&direct, &got).0 <= 2);
         }
         assert_eq!(r.icon_cache.borrow().len(), 1);
+    }
+
+    #[test]
+    fn images_are_decoded_at_display_size_and_never_mixed_up() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let solid = |b: u8, g: u8, rr: u8| {
+            let bgra: Vec<u8> = std::iter::repeat_n([b, g, rr, 255], 800 * 600).flatten().collect();
+            Arc::new(crate::image::encode_bgra_to_png(800, 600, &bgra).unwrap())
+        };
+        let r = renderer(true);
+        let show = |img: &Arc<Vec<u8>>, w: f32| {
+            let px = frame(&r, |p| {
+                p.clear(Color::from_hex(0xFFFFFF));
+                assert!(p.draw_png(img, Rect { x: 0.0, y: 0.0, w, h: w * 0.75 }));
+            });
+            let at = (10 * W as usize + 10) * 4;
+            [px[at], px[at + 1], px[at + 2]]
+        };
+        let cached = || {
+            let c = r.image_cache.borrow();
+            c.iter().map(|e| unsafe { e.bitmap.GetPixelSize() }.width).collect::<Vec<_>>()
+        };
+        let red = solid(0, 0, 255);
+        assert_eq!(show(&red, 100.0), [0, 0, 255]);
+        assert_eq!(cached(), [100]);
+        assert_eq!(show(&red, 400.0), [0, 0, 255]);
+        assert_eq!(cached(), [400]);
+        // Más chica: alcanza con la que ya está
+        show(&red, 90.0);
+        assert_eq!(cached(), [400]);
+        // Otra imagen, aunque el sistema le dé la memoria de la anterior, no hereda su textura
+        drop(red);
+        for (b, g, rr) in [(255, 0, 0), (0, 255, 0), (255, 255, 0)] {
+            assert_eq!(show(&solid(b, g, rr), 200.0), [b, g, rr]);
+            assert_eq!(cached().len(), 1);
+        }
     }
 
     #[test]

@@ -375,6 +375,13 @@ impl InkLayer {
         self.active_stroke.is_some()
     }
 
+    /// Suelta las geometrías ya armadas (se rehacen solas al volver a dibujar cada trazo).
+    pub fn release_geometry(&self) {
+        for s in &self.strokes {
+            *s.render.borrow_mut() = StrokeRender::default();
+        }
+    }
+
     pub fn stroke_serial(&self) -> u64 {
         self.stroke_serial
     }
@@ -669,7 +676,11 @@ impl InkLayer {
                 continue;
             }
             let cut_r = radius + s.base_width * s.style.width_multiplier() * 0.35;
-            let pieces = split_outside_circle(&s.points, x, y, cut_r);
+            let Some(pieces) = split_outside_circle(&s.points, x, y, cut_r) else {
+                // La goma roza el trazo pero no llega a cortarlo: queda como está
+                i += 1;
+                continue;
+            };
             changed = true;
             let template = s.clone();
             if s.created_rev == rev {
@@ -1044,24 +1055,28 @@ fn draw_active(painter: &Painter, s: &ActiveStroke, xf: Transform2D, scale: f32)
 }
 
 /// Parte una polilínea en los tramos que quedan fuera del círculo `(cx, cy, r)`,
-/// interpolando los puntos de corte en el borde.
-fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Vec<Vec<InkPoint>> {
+/// interpolando los puntos de corte en el borde. `None` si el círculo no toca la polilínea.
+fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Option<Vec<Vec<InkPoint>>> {
     let inside = |p: &InkPoint| (p.x - cx).powi(2) + (p.y - cy).powi(2) <= r * r;
     let mut pieces: Vec<Vec<InkPoint>> = Vec::new();
     let mut current: Vec<InkPoint> = Vec::new();
+    let mut touched = false;
+    let lerp = |a: &InkPoint, b: &InkPoint, t: f32| InkPoint {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        pressure: a.pressure + (b.pressure - a.pressure) * t,
+    };
     for (i, p) in points.iter().enumerate() {
         let p_in = inside(p);
+        touched |= p_in;
         if i > 0 {
             let prev = points[i - 1];
             let prev_in = inside(&prev);
             if prev_in != p_in {
                 // Punto de cruce con el borde del círculo
-                if let Some(t) = segment_circle_t(&prev, p, cx, cy, r, prev_in) {
-                    let cut = InkPoint {
-                        x: prev.x + (p.x - prev.x) * t,
-                        y: prev.y + (p.y - prev.y) * t,
-                        pressure: prev.pressure + (p.pressure - prev.pressure) * t,
-                    };
+                if let Some((t_in, t_out)) = segment_circle_ts(&prev, p, cx, cy, r) {
+                    // Saliendo del círculo usamos la raíz mayor; entrando, la menor
+                    let cut = lerp(&prev, p, if prev_in { t_out } else { t_in }.clamp(0.0, 1.0));
                     if p_in {
                         current.push(cut);
                         pieces.push(std::mem::take(&mut current));
@@ -1069,8 +1084,17 @@ fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Vec<Ve
                         current.push(cut);
                     }
                 }
-            } else if prev_in && p_in {
-                // Ambos dentro: nada
+            } else if !p_in
+                && let Some((t_in, t_out)) = segment_circle_ts(&prev, p, cx, cy, r)
+                && t_in > 0.0
+                && t_out < 1.0
+            {
+                // Los dos extremos quedan afuera pero la goma pasa por el medio (rectas de dos
+                // puntos, trazos rápidos con puntos muy separados)
+                touched = true;
+                current.push(lerp(&prev, p, t_in));
+                pieces.push(std::mem::take(&mut current));
+                current.push(lerp(&prev, p, t_out));
             }
         }
         if !p_in {
@@ -1080,6 +1104,9 @@ fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Vec<Ve
     if !current.is_empty() {
         pieces.push(current);
     }
+    if !touched {
+        return None;
+    }
     // Pedacitos de un solo punto casi invisibles: fuera
     pieces.retain(|p| {
         p.len() >= 2 && {
@@ -1088,11 +1115,11 @@ fn split_outside_circle(points: &[InkPoint], cx: f32, cy: f32, r: f32) -> Vec<Ve
             p.len() > 2 || (a.x - b.x).abs() + (a.y - b.y).abs() > 0.5
         }
     });
-    pieces
+    Some(pieces)
 }
 
-/// Parámetro `t` (0..1) donde el segmento `a → b` cruza el círculo.
-fn segment_circle_t(a: &InkPoint, b: &InkPoint, cx: f32, cy: f32, r: f32, a_inside: bool) -> Option<f32> {
+/// Parámetros `t` (entrada, salida) donde la recta `a → b` cruza el círculo.
+fn segment_circle_ts(a: &InkPoint, b: &InkPoint, cx: f32, cy: f32, r: f32) -> Option<(f32, f32)> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let fx = a.x - cx;
@@ -1108,11 +1135,7 @@ fn segment_circle_t(a: &InkPoint, b: &InkPoint, cx: f32, cy: f32, r: f32, a_insi
         return None;
     }
     let sq = disc.sqrt();
-    let t1 = (-qb - sq) / (2.0 * qa);
-    let t2 = (-qb + sq) / (2.0 * qa);
-    // Saliendo del círculo usamos la raíz mayor; entrando, la menor
-    let t = if a_inside { t2 } else { t1 };
-    Some(t.clamp(0.0, 1.0))
+    Some(((-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)))
 }
 
 /// Si la línea está a menos de ~6° de ser horizontal o vertical exacta, la imanta al eje.
@@ -1173,6 +1196,26 @@ mod tests {
         l.truncate_after(1);
         assert_eq!(l.strokes.len(), 1);
         assert!(l.strokes[0].deleted_rev.is_none());
+    }
+
+    #[test]
+    fn partial_erase_cuts_a_two_point_line_and_ignores_grazes() {
+        let ends = vec![
+            InkPoint { x: 0.0, y: 0.0, pressure: 0.5 },
+            InkPoint { x: 100.0, y: 0.0, pressure: 0.5 },
+        ];
+        let mut l = InkLayer::new();
+        l.strokes.push(Stroke::new(1, 0, 0, 2.0, PenStyle::Pen, ends, 1));
+        let mut next = 10;
+        assert!(l.erase_partial_at(0, 50.0, 0.0, 6.0, 2, &mut next));
+        let visible: Vec<_> = l.strokes.iter().filter(|s| s.is_visible(2)).collect();
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|s| s.points.iter().all(|p| (p.x - 50.0).abs() >= 5.0)));
+        // Lejos del trazo: ni cambia ni gasta identificadores
+        let before = next;
+        assert!(!l.erase_partial_at(0, 50.0, 40.0, 6.0, 3, &mut next));
+        assert_eq!(next, before);
+        assert!(split_outside_circle(&line(3), 10.0, 30.0, 5.0).is_none());
     }
 
     #[test]

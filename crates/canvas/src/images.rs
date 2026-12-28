@@ -71,11 +71,6 @@ impl CanvasImage {
         rotated_rect_bounds(self.raw_bounds(), self.rotation)
     }
 
-    /// Clave estable por buffer PNG (mover o redimensionar comparte la misma textura en GPU).
-    fn cache_key(&self) -> u64 {
-        Arc::as_ptr(&self.png_bytes) as usize as u64
-    }
-
     fn apply_xform(&mut self, xf: &Xform) {
         let (x0, y0) = xf.apply(self.x, self.y);
         let (x1, y1) = xf.apply(self.x + self.w, self.y + self.h);
@@ -187,7 +182,7 @@ impl ImageLayer {
     }
 
     fn copy_on_write(&mut self, uid: u64, rev: u64, next_uid: &mut u64) -> Option<usize> {
-        let i = self.images.iter().position(|im| im.uid == uid)?;
+        let i = self.images.iter().position(|im| im.uid == uid && im.is_visible(rev))?;
         if self.images[i].created_rev == rev {
             return Some(i);
         }
@@ -293,6 +288,8 @@ impl ImageLayer {
         self.images.retain(|im| im.deleted_rev.is_none_or(|d| d > min_rev));
     }
 
+    /// `view` es el área visible: lo que queda afuera ni se decodifica.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_page(
         &self,
         painter: &Painter,
@@ -301,6 +298,7 @@ impl ImageLayer {
         src_w: f32,
         src_h: f32,
         rev: u64,
+        view: Rect,
     ) {
         if src_w <= 0.0 || src_h <= 0.0 {
             return;
@@ -317,8 +315,11 @@ impl ImageLayer {
                 w: im.w * sx,
                 h: im.h * sy,
             };
+            if !rotated_rect_bounds(dest, im.rotation).intersects(&view) {
+                continue;
+            }
             painter.with_rotation(dest.x + dest.w * 0.5, dest.y + dest.h * 0.5, im.rotation, || {
-                painter.draw_png(im.cache_key(), &im.png_bytes, dest);
+                painter.draw_png(&im.png_bytes, dest);
             });
         }
     }

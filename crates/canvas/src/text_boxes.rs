@@ -903,6 +903,7 @@ impl TextBoxLayer {
         accent: Color,
         rev: u64,
         caret_visible: bool,
+        view: Rect,
     ) {
         if src_w <= 0.0 || src_h <= 0.0 {
             return;
@@ -917,6 +918,10 @@ impl TextBoxLayer {
                 continue;
             }
             let is_editing = editing.is_some_and(|e| e.uid == tb.uid);
+            // Debajo de lo visible: ni siquiera hace falta medirlo
+            if !is_editing && tb.rotation == 0.0 && page_rect.y + tb.y * scale_y > view.y + view.h {
+                continue;
+            }
             let b = tb.raw_bounds();
             let screen_box = Rect {
                 x: page_rect.x + b.x * scale_x,
@@ -924,6 +929,10 @@ impl TextBoxLayer {
                 w: b.w * scale_x,
                 h: b.h * scale_y,
             };
+            let reach = rotated_rect_bounds(screen_box, tb.rotation).inflate(tb.font_size * scale);
+            if !is_editing && !reach.intersects(&view) {
+                continue;
+            }
             let origin_x = screen_box.x + TEXT_PAD * scale_x;
             let origin_y = screen_box.y + TEXT_PAD * scale_y;
             let wrap = tb.wrap_width();

@@ -651,6 +651,7 @@ impl ShapeLayer {
         self.insert_copies(&sources, to_page, &Xform::identity(), rev, next_uid);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_page(
         &self,
         painter: &Painter,
@@ -659,6 +660,7 @@ impl ShapeLayer {
         src_w: f32,
         src_h: f32,
         rev: u64,
+        view: Rect,
     ) {
         if src_w <= 0.0 || src_h <= 0.0 {
             return;
@@ -670,6 +672,13 @@ impl ShapeLayer {
 
         let draw_one = |s: &Shape| {
             if s.page_index != page_index {
+                return;
+            }
+            let b = s.bounds();
+            let (bx, by) = to_screen(b.x, b.y);
+            // El margen cubre el grosor mínimo de 1 px y las puntas de flecha con poco zoom
+            let on_screen = Rect { x: bx, y: by, w: b.w * scale_x, h: b.h * scale_y }.inflate(16.0);
+            if !on_screen.intersects(&view) {
                 return;
             }
             let (sx1, sy1) = to_screen(s.x1, s.y1);

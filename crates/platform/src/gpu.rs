@@ -3,7 +3,7 @@ use windows::{
         Foundation::{HMODULE, HWND},
         Graphics::{
             Direct2D::Common::D2D1_COLOR_F,
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FEATURE_D3D11_OPTIONS2,
                 D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_SDK_VERSION, D3D11CreateDevice,
@@ -52,26 +52,10 @@ pub(crate) struct GpuContext {
 
 impl GpuContext {
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self, String> {
-        // 1. Crear dispositivo Direct3D 11 con soporte BGRA (obligatorio para Direct2D)
-        let mut d3d_device: Option<ID3D11Device> = None;
-        let mut d3d_context: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                Some(&mut d3d_context),
-            )
-        }
-        .map_err(|e| format!("D3D11CreateDevice falló: {e}"))?;
-
-        let d3d_device = d3d_device.ok_or("D3D11CreateDevice devolvió None")?;
-        let d3d_context = d3d_context.ok_or("D3D11CreateDevice no devolvió contexto")?;
+        // 1. Crear dispositivo Direct3D 11. Sin GPU utilizable (sin driver, máquina virtual,
+        // escritorio remoto) se dibuja por software con WARP en vez de no abrir
+        let (d3d_device, d3d_context) = Self::create_device(D3D_DRIVER_TYPE_HARDWARE)
+            .or_else(|e| Self::create_device(D3D_DRIVER_TYPE_WARP).map_err(|_| e))?;
 
         // Detecta GPUs con arquitectura de memoria unificada (Intel UHD/Iris, AMD APU, ARM)
         let mut opts2 = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
@@ -129,6 +113,30 @@ impl GpuContext {
             _composition: None,
             ink_trail: None,
         })
+    }
+
+    /// Dispositivo con soporte BGRA (obligatorio para Direct2D).
+    fn create_device(kind: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                kind,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|e| format!("D3D11CreateDevice falló: {e}"))?;
+        Ok((
+            device.ok_or("D3D11CreateDevice devolvió None")?,
+            context.ok_or("D3D11CreateDevice no devolvió contexto")?,
+        ))
     }
 
     fn swap_chain_desc(

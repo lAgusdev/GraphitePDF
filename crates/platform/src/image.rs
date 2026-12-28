@@ -4,7 +4,8 @@ use windows::Win32::{
         Imaging::{
             CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
             GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
-            WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+            WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
+            WICDecodeMetadataCacheOnDemand,
         },
     },
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET},
@@ -120,7 +121,9 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8
 }
 
 /// Decodifica PNG directamente a un `ID2D1Bitmap1` en GPU (usado por la caché de imágenes).
-pub(crate) fn load_png_bitmap(context: &ID2D1DeviceContext, png: &[u8]) -> Option<ID2D1Bitmap1> {
+/// `level` divide cada lado por `2^level` al decodificar: una foto grande mostrada chica no ocupa
+/// memoria de más (y se ve mejor que achicándola al dibujar).
+pub(crate) fn load_png_bitmap(context: &ID2D1DeviceContext, png: &[u8], level: u32) -> Option<ID2D1Bitmap1> {
     if png.is_empty() {
         return None;
     }
@@ -142,7 +145,16 @@ pub(crate) fn load_png_bitmap(context: &ID2D1DeviceContext, png: &[u8]) -> Optio
                 WICBitmapPaletteTypeCustom,
             )
             .ok()?;
-        context.CreateBitmapFromWicBitmap(&converter, None).ok()
+        if level == 0 {
+            return context.CreateBitmapFromWicBitmap(&converter, None).ok();
+        }
+        let (mut w, mut h) = (0u32, 0u32);
+        converter.GetSize(&mut w, &mut h).ok()?;
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&converter, (w >> level).max(1), (h >> level).max(1), WICBitmapInterpolationModeFant)
+            .ok()?;
+        context.CreateBitmapFromWicBitmap(&scaler, None).ok()
     }
 }
 

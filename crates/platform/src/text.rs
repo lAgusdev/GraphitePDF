@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, hash::Hash};
 
 use windows::{
     Win32::{
@@ -46,15 +46,50 @@ type LayoutKey = (String, u32, u8, u32);
 type LabelKey = (String, u32, bool, TextAlign, u32, u32);
 
 const MAX_CACHED_FORMATS: usize = 48;
-const MAX_CACHED_LAYOUTS: usize = 96;
+const MAX_CACHED_LAYOUTS: usize = 192;
 const MAX_CACHED_LABELS: usize = 256;
+
+/// Caché de dos generaciones: al llenarse, lo que no se volvió a usar desde la vez anterior se
+/// descarta. Vaciarla entera haría que una página con muchos textos los rehaga todos en cada cuadro.
+struct GenCache<K, V> {
+    recent: HashMap<K, V>,
+    old: HashMap<K, V>,
+    cap: usize,
+}
+
+impl<K: Hash + Eq, V: Clone> GenCache<K, V> {
+    fn new(cap: usize) -> Self {
+        Self { recent: HashMap::new(), old: HashMap::new(), cap }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        if let Some(v) = self.recent.get(key) {
+            return Some(v.clone());
+        }
+        let (k, v) = self.old.remove_entry(key)?;
+        self.insert(k, v.clone());
+        Some(v)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.recent.len() >= self.cap {
+            self.old = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.recent = HashMap::new();
+        self.old = HashMap::new();
+    }
+}
 
 /// Motor DirectWrite encapsulado en `platform`, con cachés de formatos y layouts.
 pub(crate) struct TextEngine {
     factory: IDWriteFactory,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
-    layouts: RefCell<HashMap<LayoutKey, IDWriteTextLayout>>,
-    labels: RefCell<HashMap<LabelKey, IDWriteTextLayout>>,
+    layouts: RefCell<GenCache<LayoutKey, IDWriteTextLayout>>,
+    labels: RefCell<GenCache<LabelKey, IDWriteTextLayout>>,
 }
 
 thread_local! {
@@ -82,8 +117,8 @@ impl TextEngine {
         Ok(Self {
             factory,
             formats: RefCell::new(HashMap::new()),
-            layouts: RefCell::new(HashMap::new()),
-            labels: RefCell::new(HashMap::new()),
+            layouts: RefCell::new(GenCache::new(MAX_CACHED_LAYOUTS)),
+            labels: RefCell::new(GenCache::new(MAX_CACHED_LABELS)),
         })
     }
 
@@ -156,17 +191,13 @@ impl TextEngine {
             w.to_bits(),
             h.to_bits(),
         );
-        if let Some(l) = self.labels.borrow().get(&key) {
-            return Some(l.clone());
+        if let Some(l) = self.labels.borrow_mut().get(&key) {
+            return Some(l);
         }
         let format = self.format(size, bold, align, false)?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe { self.factory.CreateTextLayout(&utf16, &format, w, h) }.ok()?;
-        let mut cache = self.labels.borrow_mut();
-        if cache.len() >= MAX_CACHED_LABELS {
-            cache.clear();
-        }
-        cache.insert(key, layout.clone());
+        self.labels.borrow_mut().insert(key, layout.clone());
         Some(layout)
     }
 
@@ -192,8 +223,8 @@ impl TextEngine {
             flags,
             (max_width.max(0.0) * 100.0).round() as u32,
         );
-        if let Some(l) = self.layouts.borrow().get(&key) {
-            return Some(l.clone());
+        if let Some(l) = self.layouts.borrow_mut().get(&key) {
+            return Some(l);
         }
         let format = self.format(size, bold, TextAlign::Left, max_width > 0.0)?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
@@ -214,11 +245,7 @@ impl TextEngine {
                 }
             }
         }
-        let mut cache = self.layouts.borrow_mut();
-        if cache.len() >= MAX_CACHED_LAYOUTS {
-            cache.clear();
-        }
-        cache.insert(key, layout.clone());
+        self.layouts.borrow_mut().insert(key, layout.clone());
         Some(layout)
     }
 }
@@ -332,6 +359,36 @@ pub fn text_range_rects(
             .collect()
     })
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keeps_what_is_still_in_use() {
+        let mut c = GenCache::new(4);
+        for k in 0..100 {
+            if c.get(&k).is_none() {
+                c.insert(k, k);
+            }
+            // La clave 0 se usa siempre: nunca se pierde aunque pasen muchas otras
+            assert_eq!(c.get(&0), Some(0));
+        }
+        assert!(c.recent.len() + c.old.len() <= 8);
+        // Un conjunto que entra en la caché no se rehace en cada vuelta
+        let mut c = GenCache::new(4);
+        let mut misses = 0;
+        for _ in 0..10 {
+            for k in 0..4 {
+                if c.get(&k).is_none() {
+                    misses += 1;
+                    c.insert(k, k);
+                }
+            }
+        }
+        assert_eq!(misses, 4);
+    }
 }
 
 /// Una línea de un texto ajustado por DirectWrite.

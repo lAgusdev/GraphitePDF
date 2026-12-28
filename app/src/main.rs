@@ -56,6 +56,18 @@ impl WindowHandler for GraphiteApp {
         self.ui.on_wake()
     }
 
+    fn on_focus_change(&mut self, focused: bool) -> bool {
+        self.ui.on_focus_change(focused)
+    }
+
+    fn on_minimized(&mut self, minimized: bool) {
+        self.ui.on_minimized(minimized);
+    }
+
+    fn on_touch_cancel(&mut self) -> bool {
+        self.ui.on_touch_cancel()
+    }
+
     fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> bool {
         self.ui.on_files_dropped(paths)
     }
