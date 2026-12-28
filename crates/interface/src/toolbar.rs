@@ -27,7 +27,7 @@ use crate::{
         draw_tool_icon, draw_undo_icon, draw_icon, draw_icon_sized, Icon,
     },
     notebook::{ClipboardContent, NotebookTab, Selection},
-    template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_line_color},
+    template_modal::{TemplateModal, TemplateModalAction, paper_bg_color, paper_dot_color, paper_line_color},
     theme::Theme,
 };
 
@@ -591,14 +591,13 @@ impl UiState {
             .unwrap_or(16.0);
 
         let (bg_tx, bg_rx) = mpsc::channel();
-        let first_title = lang.tr("Cuaderno 1", "Notebook 1").to_string();
         let library_missing = library.is_none();
         let mut ui = Self {
             theme,
             lang,
-            screen: Screen::Notebook(0),
+            screen: Screen::Home,
             presentation_mode: false,
-            tabs: vec![NotebookTab::blank(first_title, default_template, default_paper)],
+            tabs: Vec::new(),
             default_template,
             default_paper,
             active_tool: Tool::Pen,
@@ -679,7 +678,7 @@ impl UiState {
             pages_anim: 0.0,
             pages_scroll: 0.0,
             page_drag: None,
-            next_notebook_num: 2,
+            next_notebook_num: 1,
             tab_scroll_start: 0,
             pending_open_paths: Vec::new(),
             pdf_cache_prune_needed: false,
@@ -3740,10 +3739,17 @@ impl UiState {
 
     // --- Layout de la isla flotante (pill) centrada: 5 herramientas + separador + Deshacer / Rehacer + Pegar o Capturar ---
 
+    /// Cuando la ventana ocupa menos de 3/4 de la pantalla (o el área del documento es angosta),
+    /// ocultamos el texto de las herramientas en la píldora superior para que entre cómodamente.
+    fn compact_top_pill(&self) -> bool {
+        let mon_w = platform::monitor_logical_width();
+        self.last_width < mon_w * 0.75 || self.doc_w() < 840.0
+    }
+
     fn pill_rect(&self) -> Rect {
-        let pill_w = 712.0;
+        let pill_w = if self.compact_top_pill() { 352.0 } else { 712.0 };
         Rect {
-            x: (self.doc_x() + (self.doc_w() - pill_w) / 2.0).max(16.0),
+            x: (self.doc_x() + (self.doc_w() - pill_w) / 2.0).max(self.doc_x() + 12.0),
             y: HEADER_H + 14.0,
             w: pill_w,
             h: 50.0,
@@ -3752,18 +3758,28 @@ impl UiState {
 
     fn tool_rect(&self, idx: usize) -> Rect {
         let pill = self.pill_rect();
-        Rect {
-            x: pill.x + 10.0 + (idx as f32) * 114.0,
-            y: pill.y + 6.0,
-            w: 108.0,
-            h: 38.0,
+        if self.compact_top_pill() {
+            Rect {
+                x: pill.x + 8.0 + (idx as f32) * 42.0,
+                y: pill.y + 6.0,
+                w: 38.0,
+                h: 38.0,
+            }
+        } else {
+            Rect {
+                x: pill.x + 10.0 + (idx as f32) * 114.0,
+                y: pill.y + 6.0,
+                w: 108.0,
+                h: 38.0,
+            }
         }
     }
 
     fn undo_btn_rect(&self) -> Rect {
         let pill = self.pill_rect();
+        let ox = if self.compact_top_pill() { 228.0 } else { 586.0 };
         Rect {
-            x: pill.x + 586.0,
+            x: pill.x + ox,
             y: pill.y + 6.0,
             w: 36.0,
             h: 38.0,
@@ -3772,8 +3788,9 @@ impl UiState {
 
     fn redo_btn_rect(&self) -> Rect {
         let pill = self.pill_rect();
+        let ox = if self.compact_top_pill() { 266.0 } else { 626.0 };
         Rect {
-            x: pill.x + 626.0,
+            x: pill.x + ox,
             y: pill.y + 6.0,
             w: 36.0,
             h: 38.0,
@@ -3783,8 +3800,9 @@ impl UiState {
     /// Botón contextual a la derecha de Deshacer/Rehacer: Capturar recorte en PDFs, Pegar en cuadernos.
     fn pill_extra_btn_rect(&self) -> Rect {
         let pill = self.pill_rect();
+        let ox = if self.compact_top_pill() { 304.0 } else { 666.0 };
         Rect {
-            x: pill.x + 666.0,
+            x: pill.x + ox,
             y: pill.y + 6.0,
             w: 36.0,
             h: 38.0,
@@ -4258,61 +4276,119 @@ impl UiState {
         Rect { x: m.x + m.w - 112.0, y: m.y + m.h - 48.0, w: 92.0, h: 32.0 }
     }
 
-    // --- Layout de la pantalla de Inicio (Home): 3 tarjetas + Carpetas (izq) + Abiertos/Recientes (der) ---
+    // --- Layout adaptable de la pantalla de Inicio (Home): tarjetas (1 fila o 2x2) + Carpetas + Abiertos/Recientes ---
+
+    fn home_content_w(&self) -> f32 {
+        (self.last_width - 40.0).clamp(360.0, 700.0)
+    }
+
+    fn home_compact(&self) -> bool {
+        self.home_content_w() < 620.0
+    }
 
     fn home_origin_x(&self) -> f32 {
-        (self.last_width * 0.5 - 350.0).max(24.0)
+        ((self.last_width - self.home_content_w()) * 0.5).max(20.0)
+    }
+
+    fn home_folders_w(&self) -> f32 {
+        if self.home_content_w() < 540.0 { 138.0 } else { 184.0 }
+    }
+
+    fn home_col_gap(&self) -> f32 {
+        if self.home_content_w() < 540.0 { 14.0 } else { 24.0 }
+    }
+
+    fn home_right_x(&self) -> f32 {
+        self.home_origin_x() + self.home_folders_w() + self.home_col_gap()
+    }
+
+    fn home_right_w(&self) -> f32 {
+        (self.home_content_w() - self.home_folders_w() - self.home_col_gap()).max(180.0)
+    }
+
+    fn home_body_y(&self) -> f32 {
+        if self.home_compact() { 326.0 } else { 288.0 }
+    }
+
+    fn home_action_rects(&self) -> (Rect, Rect, Rect, Rect) {
+        let ox = self.home_origin_x();
+        let cw = self.home_content_w();
+        if self.home_compact() {
+            let gap = 10.0;
+            let w = (cw - gap) * 0.5;
+            let h = 62.0;
+            let y1 = 180.0;
+            let y2 = y1 + h + gap;
+            (
+                Rect { x: ox, y: y1, w, h },
+                Rect { x: ox + w + gap, y: y1, w, h },
+                Rect { x: ox, y: y2, w, h },
+                Rect { x: ox + w + gap, y: y2, w, h },
+            )
+        } else {
+            let gap = if cw >= 690.0 { 17.0 } else { 10.0 };
+            let small_gap = 10.0;
+            let small_w = if cw >= 690.0 { 106.0 } else { 90.0 };
+            let big_w = ((cw - small_w * 2.0 - gap * 2.0 - small_gap) * 0.5).max(160.0);
+            let y = 184.0;
+            let h = 84.0;
+            (
+                Rect { x: ox, y, w: big_w, h },
+                Rect { x: ox + big_w + gap, y, w: big_w, h },
+                Rect { x: ox + (big_w + gap) * 2.0, y, w: small_w, h },
+                Rect { x: ox + (big_w + gap) * 2.0 + small_w + small_gap, y, w: small_w, h },
+            )
+        }
     }
 
     fn home_new_card(&self) -> Rect {
-        let ox = self.home_origin_x();
-        Rect { x: ox, y: 184.0, w: 222.0, h: 84.0 }
+        self.home_action_rects().0
     }
 
     fn home_pdf_card(&self) -> Rect {
-        let ox = self.home_origin_x();
-        Rect { x: ox + 239.0, y: 184.0, w: 222.0, h: 84.0 }
+        self.home_action_rects().1
     }
 
     fn home_import_card(&self) -> Rect {
-        let ox = self.home_origin_x();
-        Rect { x: ox + 478.0, y: 184.0, w: 106.0, h: 84.0 }
+        self.home_action_rects().2
     }
 
     fn home_export_card(&self) -> Rect {
-        let ox = self.home_origin_x();
-        Rect { x: ox + 594.0, y: 184.0, w: 106.0, h: 84.0 }
+        self.home_action_rects().3
     }
 
     fn home_folder_all_rect(&self) -> Rect {
-        let ox = self.home_origin_x();
-        Rect { x: ox, y: 318.0, w: 184.0, h: 32.0 }
+        Rect {
+            x: self.home_origin_x(),
+            y: self.home_body_y() + 30.0,
+            w: self.home_folders_w(),
+            h: 32.0,
+        }
     }
 
     fn home_tree_row_rect(&self, slot: usize) -> Rect {
-        let ox = self.home_origin_x();
         Rect {
-            x: ox,
-            y: 354.0 + (slot as f32) * 32.0,
-            w: 184.0,
+            x: self.home_origin_x(),
+            y: self.home_body_y() + 66.0 + (slot as f32) * 32.0,
+            w: self.home_folders_w(),
             h: 28.0,
         }
     }
 
     fn home_new_folder_rect(&self) -> Rect {
-        let ox = self.home_origin_x();
         let rows = self.visible_folder_tree().len();
         Rect {
-            x: ox,
-            y: 354.0 + (rows as f32) * 32.0 + 6.0,
-            w: 184.0,
+            x: self.home_origin_x(),
+            y: self.home_body_y() + 66.0 + (rows as f32) * 32.0 + 6.0,
+            w: self.home_folders_w(),
             h: 30.0,
         }
     }
 
     fn home_folder_back_rect(&self) -> Rect {
-        let rx = self.home_origin_x() + 208.0;
-        Rect { x: rx + 412.0, y: 284.0, w: 80.0, h: 26.0 }
+        let rx = self.home_right_x();
+        let rw = self.home_right_w();
+        Rect { x: rx + rw - 80.0, y: self.home_body_y() - 4.0, w: 80.0, h: 26.0 }
     }
 
     /// Desplazamiento vertical de la columna derecha del Inicio (solo dentro de una carpeta).
@@ -4337,47 +4413,45 @@ impl UiState {
     }
 
     fn home_subfolder_card(&self, slot: usize) -> Rect {
-        let rx = self.home_origin_x() + 208.0;
         Rect {
-            x: rx,
-            y: 318.0 + (slot as f32) * 44.0 - self.home_col_scroll(),
-            w: 492.0,
+            x: self.home_right_x(),
+            y: self.home_body_y() + 30.0 + (slot as f32) * 44.0 - self.home_col_scroll(),
+            w: self.home_right_w(),
             h: 38.0,
         }
     }
 
     fn home_tab_card(&self, slot: usize) -> Rect {
-        let rx = self.home_origin_x() + 208.0;
         let sub_offset = if self.selected_folder.is_some() {
             (self.direct_subfolders().len() as f32) * 44.0
         } else {
             0.0
         };
         Rect {
-            x: rx,
-            y: 318.0 + sub_offset + (slot as f32) * 44.0 - self.home_col_scroll(),
-            w: 492.0,
+            x: self.home_right_x(),
+            y: self.home_body_y() + 30.0 + sub_offset + (slot as f32) * 44.0 - self.home_col_scroll(),
+            w: self.home_right_w(),
             h: 38.0,
         }
     }
 
     fn home_recents_start_y(&self) -> f32 {
+        let list_y = self.home_body_y() + 30.0;
         if self.selected_folder.is_some() {
             let subs = self.direct_subfolders().len() as f32;
             let tabs = self.visible_home_tab_indices().len() as f32;
-            318.0 + (subs + tabs) * 44.0
+            list_y + (subs + tabs) * 44.0
         } else {
             let tabs_h = (self.visible_home_tab_indices().len().max(1) as f32) * 44.0;
-            318.0 + tabs_h + 36.0
+            list_y + tabs_h + 36.0
         }
     }
 
     fn home_recent_card(&self, idx: usize) -> Rect {
-        let rx = self.home_origin_x() + 208.0;
         Rect {
-            x: rx,
+            x: self.home_right_x(),
             y: self.home_recents_start_y() + (idx as f32) * 44.0 - self.home_col_scroll(),
-            w: 492.0,
+            w: self.home_right_w(),
             h: 38.0,
         }
     }
@@ -4740,7 +4814,7 @@ impl UiState {
                 }
                 for i in 0..self.home_recents_count() {
                     let r = self.home_recent_card(i);
-                    if r.y >= 286.0 && r.contains(x, y) {
+                    if r.y >= self.home_body_y() - 2.0 && r.contains(x, y) {
                         let ren_r = Rect { x: r.x + r.w - 114.0, y: r.y + 7.0, w: 24.0, h: 24.0 };
                         if ren_r.contains(x, y) {
                             return Some(HoverTarget::HomeRecentRename(i));
@@ -7386,7 +7460,8 @@ impl UiState {
             }
         }
 
-        // 2. Isla flotante (pill) centrada: ícono + gap claro + texto, con mayor padding
+        // 2. Isla flotante (pill) centrada: con texto en ventana normal, solo íconos en ventana angosta (< 3/4)
+        let compact_pill = self.compact_top_pill();
         let pill = self.pill_rect();
         draw_soft_shadow(painter, pill, 25.0, t.is_dark);
         painter.fill_rounded_rect(pill, 25.0, t.pill_bg);
@@ -7408,52 +7483,64 @@ impl UiState {
             } else {
                 t.text_primary
             };
-            let label = self.dynamic_tool_label(tool);
-            let icon_w = 20.0;
-            let gap = 6.0;
-            let text_w: f32 = label
-                .chars()
-                .map(|c| match c {
-                    'i' | 'í' | 'l' | 't' | 'f' | 'r' => 4.2,
-                    'm' | 'w' | 'M' | 'W' => 9.5,
-                    _ => 6.7,
-                })
-                .sum();
-            let content_w = icon_w + gap + text_w;
-            let start_x = r.x + ((r.w - content_w) * 0.5).max(8.0);
-            let icon_rect = Rect {
-                x: start_x,
-                y: r.y + (r.h - 22.0) * 0.5,
-                w: icon_w,
-                h: 22.0,
-            };
-            draw_tool_icon(
-                painter,
-                tool,
-                self.active_pen_style,
-                self.active_shape,
-                icon_rect,
-                fg,
-            );
-            let label_rect = Rect {
-                x: start_x + icon_w + gap,
-                y: r.y,
-                w: (r.x + r.w - (start_x + icon_w + gap)).max(20.0),
-                h: r.h,
-            };
-            painter.draw_text(
-                label,
-                label_rect,
-                12.0,
-                is_active,
-                TextAlign::Left,
-                fg,
-            );
+            if compact_pill {
+                draw_tool_icon(
+                    painter,
+                    tool,
+                    self.active_pen_style,
+                    self.active_shape,
+                    r,
+                    fg,
+                );
+            } else {
+                let label = self.dynamic_tool_label(tool);
+                let icon_w = 20.0;
+                let gap = 6.0;
+                let text_w: f32 = label
+                    .chars()
+                    .map(|c| match c {
+                        'i' | 'í' | 'l' | 't' | 'f' | 'r' => 4.2,
+                        'm' | 'w' | 'M' | 'W' => 9.5,
+                        _ => 6.7,
+                    })
+                    .sum();
+                let content_w = icon_w + gap + text_w;
+                let start_x = r.x + ((r.w - content_w) * 0.5).max(8.0);
+                let icon_rect = Rect {
+                    x: start_x,
+                    y: r.y + (r.h - 22.0) * 0.5,
+                    w: icon_w,
+                    h: 22.0,
+                };
+                draw_tool_icon(
+                    painter,
+                    tool,
+                    self.active_pen_style,
+                    self.active_shape,
+                    icon_rect,
+                    fg,
+                );
+                let label_rect = Rect {
+                    x: start_x + icon_w + gap,
+                    y: r.y,
+                    w: (r.x + r.w - (start_x + icon_w + gap)).max(20.0),
+                    h: r.h,
+                };
+                painter.draw_text(
+                    label,
+                    label_rect,
+                    12.0,
+                    is_active,
+                    TextAlign::Left,
+                    fg,
+                );
+            }
         }
 
         // Separador + botones Deshacer y Rehacer dentro de la pill principal
+        let sep_x = if compact_pill { pill.x + 221.0 } else { pill.x + 579.0 };
         painter.fill_rounded_rect(
-            Rect { x: pill.x + 579.0, y: pill.y + 12.0, w: 1.0, h: 26.0 },
+            Rect { x: sep_x, y: pill.y + 12.0, w: 1.0, h: 26.0 },
             0.0,
             t.separator,
         );
@@ -7494,6 +7581,10 @@ impl UiState {
         draw_icon(painter, if is_pdf { Icon::Capture } else { Icon::Paste }, er, extra_fg);
 
         let pill_tip = match self.hover {
+            Some(HoverTarget::Tool(tool)) if compact_pill => ALL_TOOLS
+                .iter()
+                .position(|&x| x == tool)
+                .map(|idx| (self.tool_rect(idx), self.dynamic_tool_label(tool))),
             Some(HoverTarget::UndoBtn) => Some((ur, self.lang.tr("Deshacer (Ctrl+Z)", "Undo (Ctrl+Z)"))),
             Some(HoverTarget::RedoBtn) => Some((rr, self.lang.tr("Rehacer (Ctrl+Y)", "Redo (Ctrl+Y)"))),
             Some(HoverTarget::CaptureBtn) => Some((er, self.lang.tr("Capturar recorte del PDF", "Capture PDF snip"))),
@@ -8653,28 +8744,41 @@ impl UiState {
     fn draw_home_view(&self, painter: &Painter, _w: f32) {
         let t = self.theme;
         let ox = self.home_origin_x();
+        let cw = self.home_content_w();
+        let compact = self.home_compact();
+        let fw = self.home_folders_w();
+        let body_y = self.home_body_y();
 
         // Encabezado del Menú de Inicio
         painter.draw_text(
             "GraphitePDF",
-            Rect { x: ox, y: 100.0, w: 700.0, h: 36.0 },
-            26.0,
+            Rect { x: ox, y: 100.0, w: cw, h: 36.0 },
+            if compact { 23.0 } else { 26.0 },
             true,
             TextAlign::Left,
             t.text_primary,
         );
-        painter.draw_text(
+        let subtitle = if compact {
+            self.lang.tr(
+                "Arrastrá para organizar · clic derecho o ✎ para renombrar",
+                "Drag to organize · right-click or ✎ to rename",
+            )
+        } else {
             self.lang.tr(
                 "Arrastrá cuadernos o carpetas para organizar · clic derecho o ✎ para renombrar",
                 "Drag notebooks or folders to organize · right-click or ✎ to rename",
-            ),
-            Rect { x: ox, y: 138.0, w: 700.0, h: 22.0 },
-            13.0,
+            )
+        };
+        painter.draw_text(
+            subtitle,
+            Rect { x: ox, y: 138.0, w: cw, h: 22.0 },
+            if compact { 12.0 } else { 13.0 },
             false,
             TextAlign::Left,
             t.text_muted,
         );
 
+        let l = self.lang;
         // Tarjeta: Nuevo cuaderno
         let new_card = self.home_new_card();
         draw_soft_shadow(painter, new_card, 12.0, t.is_dark);
@@ -8685,34 +8789,64 @@ impl UiState {
         };
         painter.fill_rounded_rect(new_card, 12.0, new_bg);
         painter.stroke_rounded_rect(new_card, 12.0, t.accent, 1.5);
-        draw_home_icon(
-            painter,
-            0,
-            Rect { x: new_card.x + 14.0, y: new_card.y + 16.0, w: 22.0, h: 24.0 },
-            t.accent,
-        );
-        let l = self.lang;
-        painter.draw_text(
-            l.tr("Nuevo cuaderno", "New notebook"),
-            Rect { x: new_card.x + 42.0, y: new_card.y + 16.0, w: new_card.w - 54.0, h: 24.0 },
-            14.5,
-            true,
-            TextAlign::Left,
-            t.text_primary,
-        );
-        let new_sub = if let Some(fname) = self.selected_folder_name() {
-            format!("{}: {}", l.tr("En", "In"), truncate_ellipsis(&fname, 20))
+        if compact {
+            draw_icon_sized(
+                painter,
+                Icon::NewNotebook,
+                Rect { x: new_card.x + 12.0, y: new_card.y + 10.0, w: 20.0, h: 22.0 },
+                18.0,
+                t.accent,
+            );
+            painter.draw_text(
+                l.tr("Nuevo cuaderno", "New notebook"),
+                Rect { x: new_card.x + 36.0, y: new_card.y + 10.0, w: new_card.w - 44.0, h: 22.0 },
+                13.0,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            let new_sub = if let Some(fname) = self.selected_folder_name() {
+                format!("{}: {}", l.tr("En", "In"), truncate_ellipsis(&fname, 16))
+            } else {
+                l.tr("Hoja A4 nueva", "New A4 sheet").to_string()
+            };
+            painter.draw_text(
+                &new_sub,
+                Rect { x: new_card.x + 12.0, y: new_card.y + 35.0, w: new_card.w - 22.0, h: 18.0 },
+                11.5,
+                false,
+                TextAlign::Left,
+                if self.selected_folder.is_some() { t.accent } else { t.text_muted },
+            );
         } else {
-            l.tr("Hoja A4 en nueva pestaña", "A4 sheet in new tab").to_string()
-        };
-        painter.draw_text(
-            &new_sub,
-            Rect { x: new_card.x + 14.0, y: new_card.y + 48.0, w: new_card.w - 28.0, h: 22.0 },
-            12.5,
-            false,
-            TextAlign::Left,
-            if self.selected_folder.is_some() { t.accent } else { t.text_muted },
-        );
+            draw_home_icon(
+                painter,
+                0,
+                Rect { x: new_card.x + 14.0, y: new_card.y + 16.0, w: 22.0, h: 24.0 },
+                t.accent,
+            );
+            painter.draw_text(
+                l.tr("Nuevo cuaderno", "New notebook"),
+                Rect { x: new_card.x + 42.0, y: new_card.y + 16.0, w: new_card.w - 54.0, h: 24.0 },
+                14.5,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            let new_sub = if let Some(fname) = self.selected_folder_name() {
+                format!("{}: {}", l.tr("En", "In"), truncate_ellipsis(&fname, 20))
+            } else {
+                l.tr("Hoja A4 en nueva pestaña", "A4 sheet in new tab").to_string()
+            };
+            painter.draw_text(
+                &new_sub,
+                Rect { x: new_card.x + 14.0, y: new_card.y + 48.0, w: new_card.w - 28.0, h: 22.0 },
+                12.5,
+                false,
+                TextAlign::Left,
+                if self.selected_folder.is_some() { t.accent } else { t.text_muted },
+            );
+        }
 
         // Tarjeta: Abrir PDF
         let pdf_card = self.home_pdf_card();
@@ -8724,30 +8858,56 @@ impl UiState {
         };
         painter.fill_rounded_rect(pdf_card, 12.0, pdf_bg);
         painter.stroke_rounded_rect(pdf_card, 12.0, t.border, 1.0);
-        draw_home_icon(
-            painter,
-            1,
-            Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 16.0, w: 22.0, h: 24.0 },
-            t.text_primary,
-        );
-        painter.draw_text(
-            l.tr("Abrir PDF", "Open PDF"),
-            Rect { x: pdf_card.x + 42.0, y: pdf_card.y + 16.0, w: pdf_card.w - 54.0, h: 24.0 },
-            14.5,
-            true,
-            TextAlign::Left,
-            t.text_primary,
-        );
-        painter.draw_text(
-            l.tr("Vincular PDF para anotar", "Link PDF to annotate"),
-            Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 48.0, w: pdf_card.w - 28.0, h: 22.0 },
-            12.5,
-            false,
-            TextAlign::Left,
-            t.text_muted,
-        );
+        if compact {
+            draw_icon_sized(
+                painter,
+                Icon::OpenDocument,
+                Rect { x: pdf_card.x + 12.0, y: pdf_card.y + 10.0, w: 20.0, h: 22.0 },
+                18.0,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Abrir PDF", "Open PDF"),
+                Rect { x: pdf_card.x + 36.0, y: pdf_card.y + 10.0, w: pdf_card.w - 44.0, h: 22.0 },
+                13.0,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Anotar un PDF", "Annotate a PDF"),
+                Rect { x: pdf_card.x + 12.0, y: pdf_card.y + 35.0, w: pdf_card.w - 22.0, h: 18.0 },
+                11.5,
+                false,
+                TextAlign::Left,
+                t.text_muted,
+            );
+        } else {
+            draw_home_icon(
+                painter,
+                1,
+                Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 16.0, w: 22.0, h: 24.0 },
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Abrir PDF", "Open PDF"),
+                Rect { x: pdf_card.x + 42.0, y: pdf_card.y + 16.0, w: pdf_card.w - 54.0, h: 24.0 },
+                14.5,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Vincular PDF para anotar", "Link PDF to annotate"),
+                Rect { x: pdf_card.x + 14.0, y: pdf_card.y + 48.0, w: pdf_card.w - 28.0, h: 22.0 },
+                12.5,
+                false,
+                TextAlign::Left,
+                t.text_muted,
+            );
+        }
 
-        // Dos cuadrados verticales lado a lado: Importar (izq) y Exportar (der)
+        // Tarjetas: Importar y Exportar (verticales en ventana ancha, 2.ª fila compacta en 2×2)
         let imp_card = self.home_import_card();
         draw_soft_shadow(painter, imp_card, 12.0, t.is_dark);
         let imp_bg = if self.hover == Some(HoverTarget::HomeImportNotebooks) {
@@ -8757,19 +8917,45 @@ impl UiState {
         };
         painter.fill_rounded_rect(imp_card, 12.0, imp_bg);
         painter.stroke_rounded_rect(imp_card, 12.0, t.border, 1.0);
-        draw_import_icon(
-            painter,
-            Rect { x: imp_card.x, y: imp_card.y + 14.0, w: imp_card.w, h: 30.0 },
-            t.text_primary,
-        );
-        painter.draw_text(
-            l.tr("Importar", "Import"),
-            Rect { x: imp_card.x + 6.0, y: imp_card.y + 48.0, w: imp_card.w - 12.0, h: 24.0 },
-            13.0,
-            true,
-            TextAlign::Center,
-            t.text_primary,
-        );
+        if compact {
+            draw_icon_sized(
+                painter,
+                Icon::Import,
+                Rect { x: imp_card.x + 12.0, y: imp_card.y + 10.0, w: 20.0, h: 22.0 },
+                18.0,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Importar", "Import"),
+                Rect { x: imp_card.x + 36.0, y: imp_card.y + 10.0, w: imp_card.w - 44.0, h: 22.0 },
+                13.0,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Cuadernos o .zip", "Notebooks or .zip"),
+                Rect { x: imp_card.x + 12.0, y: imp_card.y + 35.0, w: imp_card.w - 22.0, h: 18.0 },
+                11.5,
+                false,
+                TextAlign::Left,
+                t.text_muted,
+            );
+        } else {
+            draw_import_icon(
+                painter,
+                Rect { x: imp_card.x, y: imp_card.y + 14.0, w: imp_card.w, h: 30.0 },
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Importar", "Import"),
+                Rect { x: imp_card.x + 6.0, y: imp_card.y + 48.0, w: imp_card.w - 12.0, h: 24.0 },
+                13.0,
+                true,
+                TextAlign::Center,
+                t.text_primary,
+            );
+        }
 
         let exp_card = self.home_export_card();
         draw_soft_shadow(painter, exp_card, 12.0, t.is_dark);
@@ -8780,24 +8966,50 @@ impl UiState {
         };
         painter.fill_rounded_rect(exp_card, 12.0, exp_bg);
         painter.stroke_rounded_rect(exp_card, 12.0, t.border, 1.0);
-        draw_export_icon(
-            painter,
-            Rect { x: exp_card.x, y: exp_card.y + 14.0, w: exp_card.w, h: 30.0 },
-            t.text_primary,
-        );
-        painter.draw_text(
-            l.tr("Exportar", "Export"),
-            Rect { x: exp_card.x + 6.0, y: exp_card.y + 48.0, w: exp_card.w - 12.0, h: 24.0 },
-            13.0,
-            true,
-            TextAlign::Center,
-            t.text_primary,
-        );
+        if compact {
+            draw_icon_sized(
+                painter,
+                Icon::Export,
+                Rect { x: exp_card.x + 12.0, y: exp_card.y + 10.0, w: 20.0, h: 22.0 },
+                18.0,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Exportar", "Export"),
+                Rect { x: exp_card.x + 36.0, y: exp_card.y + 10.0, w: exp_card.w - 44.0, h: 22.0 },
+                13.0,
+                true,
+                TextAlign::Left,
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Respaldo .zip", ".zip backup"),
+                Rect { x: exp_card.x + 12.0, y: exp_card.y + 35.0, w: exp_card.w - 22.0, h: 18.0 },
+                11.5,
+                false,
+                TextAlign::Left,
+                t.text_muted,
+            );
+        } else {
+            draw_export_icon(
+                painter,
+                Rect { x: exp_card.x, y: exp_card.y + 14.0, w: exp_card.w, h: 30.0 },
+                t.text_primary,
+            );
+            painter.draw_text(
+                l.tr("Exportar", "Export"),
+                Rect { x: exp_card.x + 6.0, y: exp_card.y + 48.0, w: exp_card.w - 12.0, h: 24.0 },
+                13.0,
+                true,
+                TextAlign::Center,
+                t.text_primary,
+            );
+        }
 
         // --- Columna izquierda: Árbol expandible de carpetas ---
         painter.draw_text(
             l.tr("Carpetas", "Folders"),
-            Rect { x: ox, y: 288.0, w: 184.0, h: 22.0 },
+            Rect { x: ox, y: body_y, w: fw, h: 22.0 },
             13.0,
             true,
             TextAlign::Left,
@@ -8948,16 +9160,19 @@ impl UiState {
         }
 
         // --- Columna derecha: en raíz muestra Abiertos/Recientes; dentro de una carpeta muestra vista tipo Drive ---
-        let rx = ox + 208.0;
+        let rx = self.home_right_x();
+        let rw = self.home_right_w();
+        let list_y = body_y + 30.0;
         let visible_tabs = self.visible_home_tab_indices();
         let rec_y = self.home_recents_start_y();
+        let title_max_chars = (((rw - 134.0) / 7.2).floor() as usize).max(10);
 
         if let Some(folder_name) = self.selected_folder_name() {
             // Vista tipo Google Drive dentro de la carpeta (sin títulos "Abiertos ahora" ni "Recientes")
-            let header = truncate_ellipsis(&folder_name, 38);
+            let header = truncate_ellipsis(&folder_name, (((rw - 92.0) / 7.8).floor() as usize).max(10));
             painter.draw_text(
                 &header,
-                Rect { x: rx, y: 286.0, w: 400.0, h: 24.0 },
+                Rect { x: rx, y: body_y - 2.0, w: (rw - 88.0).max(80.0), h: 24.0 },
                 14.5,
                 true,
                 TextAlign::Left,
@@ -8980,7 +9195,8 @@ impl UiState {
 
             let subs = self.direct_subfolders();
             // La columna se desplaza con la rueda dentro de la carpeta
-            painter.push_clip(Rect { x: rx - 4.0, y: 314.0, w: 504.0, h: (self.last_height - 314.0).max(10.0) });
+            let clip_y = list_y - 4.0;
+            painter.push_clip(Rect { x: rx - 4.0, y: clip_y, w: rw + 12.0, h: (self.last_height - clip_y).max(10.0) });
             for (slot, sub) in subs.iter().enumerate() {
                 let sr = self.home_subfolder_card(slot);
                 let sub_hover = matches!(
@@ -9004,10 +9220,11 @@ impl UiState {
                     if sub_drop { t.accent } else { t.border },
                     if sub_drop { 2.0 } else { 1.0 },
                 );
-                let label = format!("📁  {}", truncate_ellipsis(&sub.name, 38));
+                let sub_max = (((sr.w - 84.0) / 7.5).floor() as usize).max(10);
+                let label = format!("📁  {}", truncate_ellipsis(&sub.name, sub_max));
                 painter.draw_text(
                     &label,
-                    Rect { x: sr.x + 14.0, y: sr.y, w: sr.w - 84.0, h: sr.h },
+                    Rect { x: sr.x + 14.0, y: sr.y, w: (sr.w - 84.0).max(40.0), h: sr.h },
                     13.0,
                     true,
                     TextAlign::Left,
@@ -9036,10 +9253,10 @@ impl UiState {
                     || self.hover == Some(HoverTarget::HomeTabRename(tab_idx));
                 painter.fill_rounded_rect(r, 9.0, if row_hover { t.btn_hover } else { t.card_bg });
                 painter.stroke_rounded_rect(r, 9.0, t.border, 1.0);
-                let title = truncate_ellipsis(&tab.title, 40);
+                let title = truncate_ellipsis(&tab.title, title_max_chars);
                 painter.draw_text(
                     &title,
-                    Rect { x: r.x + 14.0, y: r.y, w: r.w - 134.0, h: r.h },
+                    Rect { x: r.x + 14.0, y: r.y, w: (r.w - 134.0).max(40.0), h: r.h },
                     13.0,
                     true,
                     TextAlign::Left,
@@ -9068,10 +9285,10 @@ impl UiState {
                     || self.hover == Some(HoverTarget::HomeRecentRename(i));
                 painter.fill_rounded_rect(r, 9.0, if row_hover { t.btn_hover } else { t.card_bg });
                 painter.stroke_rounded_rect(r, 9.0, t.border, 1.0);
-                let title = truncate_ellipsis(&entry.title, 40);
+                let title = truncate_ellipsis(&entry.title, title_max_chars);
                 painter.draw_text(
                     &title,
-                    Rect { x: r.x + 14.0, y: r.y, w: r.w - 134.0, h: r.h },
+                    Rect { x: r.x + 14.0, y: r.y, w: (r.w - 134.0).max(40.0), h: r.h },
                     13.0,
                     false,
                     TextAlign::Left,
@@ -9102,7 +9319,7 @@ impl UiState {
                         "Esta carpeta está vacía. Creá un cuaderno o arrastrá archivos acá.",
                         "This folder is empty. Create a notebook or drop files here.",
                     ),
-                    Rect { x: rx, y: 324.0, w: 492.0, h: 28.0 },
+                    Rect { x: rx, y: list_y + 6.0, w: rw, h: 28.0 },
                     12.5,
                     false,
                     TextAlign::Left,
@@ -9113,7 +9330,7 @@ impl UiState {
             // Vista raíz ("Todos los archivos"): Abiertos ahora + Recientes
             painter.draw_text(
                 l.tr("Abiertos ahora", "Open now"),
-                Rect { x: rx, y: 288.0, w: 492.0, h: 22.0 },
+                Rect { x: rx, y: body_y, w: rw, h: 22.0 },
                 13.0,
                 true,
                 TextAlign::Left,
@@ -9123,7 +9340,7 @@ impl UiState {
             if visible_tabs.is_empty() {
                 painter.draw_text(
                     l.tr("No hay pestañas abiertas.", "No open tabs."),
-                    Rect { x: rx, y: 318.0, w: 492.0, h: 32.0 },
+                    Rect { x: rx, y: list_y, w: rw, h: 32.0 },
                     12.5,
                     false,
                     TextAlign::Left,
@@ -9137,10 +9354,10 @@ impl UiState {
                         || self.hover == Some(HoverTarget::HomeTabRename(tab_idx));
                     painter.fill_rounded_rect(r, 9.0, if row_hover { t.btn_hover } else { t.card_bg });
                     painter.stroke_rounded_rect(r, 9.0, t.border, 1.0);
-                    let title = truncate_ellipsis(&tab.title, 40);
+                    let title = truncate_ellipsis(&tab.title, title_max_chars);
                     painter.draw_text(
                         &title,
-                        Rect { x: r.x + 14.0, y: r.y, w: r.w - 134.0, h: r.h },
+                        Rect { x: r.x + 14.0, y: r.y, w: (r.w - 134.0).max(40.0), h: r.h },
                         13.0,
                         true,
                         TextAlign::Left,
@@ -9166,7 +9383,7 @@ impl UiState {
 
             painter.draw_text(
                 l.tr("Recientes", "Recent"),
-                Rect { x: rx, y: rec_y - 28.0, w: 492.0, h: 22.0 },
+                Rect { x: rx, y: rec_y - 28.0, w: rw, h: 22.0 },
                 13.0,
                 true,
                 TextAlign::Left,
@@ -9179,7 +9396,7 @@ impl UiState {
                         "Los PDFs y .notebook que abras o guardes aparecerán acá.",
                         "PDFs and notebooks you open or save will appear here.",
                     ),
-                    Rect { x: rx, y: rec_y, w: 492.0, h: 28.0 },
+                    Rect { x: rx, y: rec_y, w: rw, h: 28.0 },
                     12.5,
                     false,
                     TextAlign::Left,
@@ -9192,10 +9409,10 @@ impl UiState {
                         || self.hover == Some(HoverTarget::HomeRecentRename(i));
                     painter.fill_rounded_rect(r, 9.0, if row_hover { t.btn_hover } else { t.card_bg });
                     painter.stroke_rounded_rect(r, 9.0, t.border, 1.0);
-                    let title = truncate_ellipsis(&entry.title, 40);
+                    let title = truncate_ellipsis(&entry.title, title_max_chars);
                     painter.draw_text(
                         &title,
-                        Rect { x: r.x + 14.0, y: r.y, w: r.w - 134.0, h: r.h },
+                        Rect { x: r.x + 14.0, y: r.y, w: (r.w - 134.0).max(40.0), h: r.h },
                         13.0,
                         false,
                         TextAlign::Left,
@@ -9327,15 +9544,16 @@ fn draw_page_template(
     let sx = rect.w / src_w;
     let sy = rect.h / src_h;
     let line_col = paper_line_color(paper);
+    let dot_col = paper_dot_color(paper);
     // Misma geometría que en el PDF exportado
     let g = template.geometry(src_w, src_h);
     let width = (sx.min(sy)).clamp(0.4, 1.0);
     for ((x1, y1), (x2, y2)) in g.lines {
         painter.draw_line_round(rect.x + x1 * sx, rect.y + y1 * sy, rect.x + x2 * sx, rect.y + y2 * sy, width, line_col);
     }
-    let dot_r = (1.1 * sx.min(sy)).clamp(0.5, 2.2);
+    let dot_r = (1.35 * sx.min(sy)).clamp(0.75, 2.5);
     for (x, y) in g.dots {
-        painter.fill_circle(rect.x + x * sx, rect.y + y * sy, dot_r, line_col);
+        painter.fill_circle(rect.x + x * sx, rect.y + y * sy, dot_r, dot_col);
     }
 }
 

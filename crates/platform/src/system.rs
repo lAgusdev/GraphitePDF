@@ -60,3 +60,45 @@ pub fn set_current_thread_background() {
         );
     }
 }
+
+/// Activa o desactiva el modo EcoQoS (Eficiencia) para todo el proceso.
+/// Se activa al minimizar para que Windows mueva el proceso a núcleos de eficiencia
+/// con consumo mínimo, y se restaura al volver a mostrar la ventana.
+pub(crate) fn set_process_eco_qos(enable: bool) {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if enable { PROCESS_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
+/// Recorta el working set del proceso (`SetProcessWorkingSetSizeEx(-1, -1, 0)`):
+/// le indica al administrador de memoria de Windows que devuelva al sistema las páginas inactivas
+/// cuando la ventana está minimizada (similar a la suspensión de apps UWP/WinUI).
+pub(crate) fn trim_process_working_set() {
+    use windows::Win32::System::Memory::{
+        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}

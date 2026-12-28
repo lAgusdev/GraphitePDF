@@ -305,6 +305,14 @@ pub fn draw_page_design_icon(
             painter.draw_line_round(box_r.x + 1.5, cy - 2.2, box_r.x + box_r.w - 1.5, cy - 2.2, 1.0, line_c);
             painter.draw_line_round(box_r.x + 1.5, cy + 2.2, box_r.x + box_r.w - 1.5, cy + 2.2, 1.0, line_c);
         }
+        3 => {
+            // Punteada
+            for dy in [-3.0_f32, 0.0, 3.0] {
+                for dx in [-3.0_f32, 0.0, 3.0] {
+                    painter.fill_circle(cx + dx, cy + dy, 0.85, line_c);
+                }
+            }
+        }
         _ => {} // Lisa
     }
 }

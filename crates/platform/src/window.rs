@@ -101,6 +101,25 @@ pub fn window_is_maximized() -> bool {
     main_hwnd().is_some_and(|hwnd| unsafe { IsZoomed(hwnd).as_bool() })
 }
 
+/// Ancho lógico (DIPs) del monitor donde está la ventana principal (para adaptar la UI al tamaño de pantalla).
+pub fn monitor_logical_width() -> f32 {
+    let Some(hwnd) = main_hwnd() else { return 1280.0 };
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+            let w = (mi.rcWork.right - mi.rcWork.left).max(640) as f32;
+            return w / scale;
+        }
+    }
+    1280.0
+}
+
 /// Ejecuta minimizar, maximizar/restaurar o cerrar sobre la ventana principal.
 pub fn send_window_command(cmd: WindowCommand) {
     let Some(hwnd) = main_hwnd() else { return };
@@ -331,8 +350,8 @@ const REFINE_TIMER_ID: usize = 4;
 const IDLE_TRIM_TIMER_ID: usize = 5;
 const REFINE_DELAY_MS: u32 = 40;
 const IDLE_TRIM_DELAY_MS: u32 = 3000;
-const MIN_WINDOW_W: f32 = 760.0;
-const MIN_WINDOW_H: f32 = 520.0;
+const MIN_WINDOW_W: f32 = 480.0;
+const MIN_WINDOW_H: f32 = 400.0;
 
 fn current_modifiers() -> Modifiers {
     unsafe {
@@ -395,6 +414,7 @@ struct WindowState {
     anim_timer_running: bool,
     app_timer_running: bool,
     refine_timer_running: bool,
+    minimized: bool,
     is_fullscreen: bool,
     saved_style: isize,
     saved_placement: WINDOWPLACEMENT,
@@ -561,6 +581,9 @@ impl WindowState {
     }
 
     fn paint(&mut self, hwnd: HWND) {
+        if self.minimized {
+            return;
+        }
         let scale = self.dpi / 96.0;
         let logical_w = self.width_px as f32 / scale;
         let logical_h = self.height_px as f32 / scale;
@@ -603,10 +626,46 @@ impl WindowState {
         self.sync_app_timer(hwnd);
     }
 
-    fn on_minimize(&mut self) {
+    fn on_minimize(&mut self, hwnd: HWND) {
+        if self.minimized {
+            return;
+        }
+        self.minimized = true;
+        // Detenemos todos los temporizadores visuales mientras está minimizada (0% CPU)
+        unsafe {
+            let _ = KillTimer(Some(hwnd), HOLD_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), REFINE_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), IDLE_TRIM_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), APP_TIMER_ID);
+        }
+        self.anim_timer_running = false;
+        self.app_timer_running = false;
+        self.refine_timer_running = false;
+
+        // Liberamos cachés Direct2D, texto y el backbuffer del swap chain (1x1 ahorra 16–32 MB de VRAM/RAM)
         self.d2d.clear_cache();
+        self.d2d.detach_target();
+        let _ = self.gpu.resize(1, 1);
         crate::text::clear_caches();
         self.gpu.trim();
+
+        // Modo eficiencia + recorte del working set de Windows (RAM mínima en segundo plano)
+        crate::system::set_process_eco_qos(true);
+        crate::system::trim_process_working_set();
+    }
+
+    fn on_restore_or_resize(&mut self, hwnd: HWND, width: u32, height: u32) {
+        let was_minimized = self.minimized;
+        if was_minimized {
+            self.minimized = false;
+            crate::system::set_process_eco_qos(false);
+        }
+        self.resize(width, height);
+        if was_minimized {
+            self.sync_anim_timer(hwnd);
+            self.sync_app_timer(hwnd);
+        }
     }
 
     fn logical_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
@@ -1155,10 +1214,10 @@ impl WindowState {
             self.set_dpi(dpi);
         }
         if d.minimized {
-            self.on_minimize();
+            self.on_minimize(hwnd);
         }
         if let Some((w, h)) = d.size {
-            self.resize(w, h);
+            self.on_restore_or_resize(hwnd, w, h);
         }
         if d.wake {
             let changed = self.handler.on_wake();
@@ -1294,6 +1353,7 @@ pub fn run_window(title: &str, handler: impl WindowHandler + 'static) -> Result<
         anim_timer_running: false,
         app_timer_running: false,
         refine_timer_running: false,
+        minimized: false,
         is_fullscreen: false,
         saved_style: 0,
         saved_placement: WINDOWPLACEMENT::default(),
@@ -1427,9 +1487,9 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 with_state(hwnd, |s| {
                     if minimized {
-                        s.on_minimize();
+                        s.on_minimize(hwnd);
                     } else {
-                        s.resize(width, height);
+                        s.on_restore_or_resize(hwnd, width, height);
                         WindowState::invalidate(hwnd);
                     }
                 });

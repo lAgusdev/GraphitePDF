@@ -33,5 +33,6 @@ pub use text::{
 };
 pub use window::{
     CursorKind, InkTrailStyle, Key, Modifiers, MouseEvent, WindowCommand, WindowHandler,
-    run_window, send_window_command, set_window_dark_mode, wake_ui, window_is_maximized,
+    monitor_logical_width, run_window, send_window_command, set_window_dark_mode, wake_ui,
+    window_is_maximized,
 };

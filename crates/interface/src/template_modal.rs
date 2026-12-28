@@ -236,15 +236,21 @@ impl TemplateModal {
                     }
                 }
                 PageTemplate::Dotted => {
-                    let step = 12.0;
-                    let mut y = sheet.y + step;
-                    while y <= sheet.y + sheet.h - 6.0 {
-                        let mut x = sheet.x + step;
-                        while x <= sheet.x + sheet.w - 6.0 {
-                            painter.fill_circle(x, y, 1.1, line_col);
-                            x += step;
+                    let dot_col = match self.paper {
+                        PagePaper::Dark => Color::from_hex_alpha(0xFFFFFF, 0.52),
+                        PagePaper::Light => Color::from_hex_alpha(0x18181B, 0.50),
+                    };
+                    let step = 11.0;
+                    let cols = ((sheet.w - 14.0) / step).floor().max(1.0) as usize;
+                    let rows = ((sheet.h - 14.0) / step).floor().max(1.0) as usize;
+                    let start_x = sheet.x + (sheet.w - (cols as f32) * step) * 0.5;
+                    let start_y = sheet.y + (sheet.h - (rows as f32) * step) * 0.5;
+                    for r in 0..=rows {
+                        let y = start_y + (r as f32) * step;
+                        for c in 0..=cols {
+                            let x = start_x + (c as f32) * step;
+                            painter.fill_circle(x, y, 1.5, dot_col);
                         }
-                        y += step;
                     }
                 }
             }
@@ -351,5 +357,12 @@ pub fn paper_line_color(paper: PagePaper) -> Color {
     match paper {
         PagePaper::Dark => Color::from_hex_alpha(0xFFFFFF, 0.13),
         PagePaper::Light => Color::from_hex_alpha(0x18181B, 0.14),
+    }
+}
+
+pub fn paper_dot_color(paper: PagePaper) -> Color {
+    match paper {
+        PagePaper::Dark => Color::from_hex_alpha(0xFFFFFF, 0.34),
+        PagePaper::Light => Color::from_hex_alpha(0x18181B, 0.34),
     }
 }
